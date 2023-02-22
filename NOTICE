@@ -1,0 +1,78 @@
+peachq
+Copyright (c) 2025-2026 TimeStored Ltd
+
+peachq is licensed under the Business Source License 1.1 (see LICENSE).
+Individuals may use it in production for their own personal purposes.
+Production use by or for a company or other organisation requires a
+commercial license: https://peachq.org/license
+
+Each version becomes available under the MIT License two years from the
+date it is published.
+
+Portions of peachq derive from rayforce, Copyright (c) 2023-2026 Anton
+Kundenko and the rayforce contributors, licensed under the MIT License.
+Files carrying the rayforce copyright header remain under the MIT License;
+its full text follows at the end of this file.
+
+qlib/q/qunit.q and the peachq documentation are licensed under the MIT
+License.
+
+Third-party components in third_party/ are licensed under their own terms,
+found in each component's directory.
+
+This product bundles third-party software under the following terms.
+
+--------------------------------------------------------------------------------
+q parser (src/qlang/parse/) — derived from kparser
+--------------------------------------------------------------------------------
+kparser
+Copyright 2026 Charlie Skelton
+
+Licensed under the Apache License, Version 2.0.
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+    http://www.apache.org/licenses/LICENSE-2.0
+
+--------------------------------------------------------------------------------
+Compiled into q — the release archives
+--------------------------------------------------------------------------------
+yyjson, picohttpparser, zlib, lz4, md4c, xxhash, rapidhash, libffi, re2 and
+fmt (third_party/) are compiled into q. A release archive carries each one's
+licence beside q as LICENSE-<component>.txt.
+
+--------------------------------------------------------------------------------
+DuckDB, with its httpfs and aws extensions — the `-duckdb` release archives only
+--------------------------------------------------------------------------------
+The fat archives (peachq-<platform>-duckdb.*) bundle, unmodified, the DuckDB
+shared library and the httpfs and aws extensions published by the DuckDB
+project (github.com/duckdb/duckdb, duckdb/duckdb-httpfs, duckdb/duckdb-aws).
+
+Copyright 2018-2025 Stichting DuckDB Foundation
+
+All three are licensed under the MIT License; the full text ships beside them
+as LICENSE-duckdb.txt. The standard archives contain none of this software.
+
+--------------------------------------------------------------------------------
+rayforce — MIT License
+--------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2025 Anton Kundenko <singaraiona@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
