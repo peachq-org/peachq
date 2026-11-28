@@ -143,10 +143,11 @@ assertKnown:{ [actual; expectedFilename; msg]
     assertEquals[actual; getKnown expectedFilename; saveActual[actual; expectedFilename; msg]] };
 
 // Write actual under actualPath as the binary a later run is compared to, and beside it the .txt a reviewer reads:
-// the msg lines, then the rendering under a widened console.
-// @return the log message: the first msg line, as the .txt carries it
+// the msg lines, then the rendering under a widened console. Under useKnownMemoryStorage it only sets actualDict.
+// @return the log message: the first msg line, as the .txt carries it; the whole msg under useKnownMemoryStorage
 saveActual:{ [actual; expectedFilename; msg]
     fn:`$$[":"=first p:string expectedFilename; 1 _ p; p];
+    if[.qunit.useKnownMemoryStorage; .Q.dd[`.qunit.actualDict;fn] set actual; :msg];
     .Q.dd[actualPath;currentNamespaceBeingTested,fn] set actual;
     c:system "c"; system "c 2000 2000"; s:render actual; setConsole c;
     ln:$[count msg; "\n" vs msg; ()];
@@ -219,11 +220,17 @@ assertKnownRun:{ [func; arg]
     expectedFilename:testName,"_",cleanName (func;arg);
     assertKnown[value (func;arg); hsym `$expectedFilename; "knownRun:",-3!(func;arg)]};
 
-// Get a known binary file.
+/ 1b: known values go to and come from actualDict / expectedDict, keyed as the file would be named; the caller persists them
+useKnownMemoryStorage:0b;
+setUseKnownMemoryStorage:{[useIt] p:useKnownMemoryStorage; useKnownMemoryStorage::useIt; p};
+resetActualDict:{[] .qunit.actualDict:``!(::;::); };
+setExpectedDict:{[eDict] .qunit.expectedDict:eDict };
+
+// Get a known binary file, or under useKnownMemoryStorage its entry in expectedDict.
 // @param expectedFilename - Symbol - With filename containing binary kdb data with expected result.
 getKnown:{ [expectedFilename]
     fn:`$$[":"=first p:string expectedFilename; 1 _ p; p];
-    f:.Q.dd[expectedPath;currentNamespaceBeingTested,fn];
+    f:$[.qunit.useKnownMemoryStorage; .Q.dd[`.qunit.expectedDict;fn]; .Q.dd[expectedPath;currentNamespaceBeingTested,fn]];
     @[get; f; {$[.qunit.ignoreAllExceptions;`;`$"couldNotFindExpectedFilename ",x]}]};
 
 // Assert that executing a given function causes an error to be thrown
