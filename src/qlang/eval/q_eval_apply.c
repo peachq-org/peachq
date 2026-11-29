@@ -43,6 +43,7 @@
 #include "ops/ops.h"
 #include "core/pool.h"       /* the worker count that decides a float pair's DAG */
 #include "table/sym.h"
+#include "core/pardbg.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -665,7 +666,7 @@ static int dag_pays(ray_t* l, ray_t* r, int lc, int rc) {
     int64_t n = lc ? q_count(l) : q_count(r);
     if (lc && rc && q_count(r) != n) return 0;
     ray_pool_t* pool = ray_pool_get();
-    return pool && pool->n_active > 0 && n >= 2 * RAY_PARALLEL_THRESHOLD;
+    return pool && pool->n_active > 0 && n >= 2 * ray_pardbg_min(RAY_PARALLEL_THRESHOLD);
 }
 
 static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r) {

@@ -23,6 +23,7 @@
 
 #include "ops/internal.h"
 #include "ops/rowsel.h"
+#include "core/pardbg.h"
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 
 /* ============================================================================
@@ -232,7 +233,7 @@ ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred) {
     int64_t nrows = ray_table_nrows(input);
 
     /* Fall back to sequential for tiny inputs or degenerate tables */
-    if (nrows <= RAY_PARALLEL_THRESHOLD || ncols <= 0)
+    if (nrows <= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) || ncols <= 0)
         return exec_filter_seq(input, pred, ncols, pass_count);
 
     /* VLA guard: cap at 256 columns for stack safety (256*16 = 4KB).

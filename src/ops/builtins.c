@@ -45,6 +45,7 @@ static inline double clear_neg_zero(double v) {
 #include "core/profile.h"
 #include "mem/sys.h"
 #include "lang/format.h"
+#include "core/pardbg.h"
 
 #include <string.h>
 #include <inttypes.h>
@@ -831,7 +832,7 @@ static ray_t* cast_vec_numeric_fast(ray_t* val, ray_t* vec, int8_t out_type) {
      *                       safely fall through to the per-atom slow
      *                       path with `vec` still valid */
 
-    if (pool && n2 >= CAST_PAR_MIN_ELEMS && ray_pool_total_workers(pool) >= 2) {
+    if (pool && n2 >= ray_pardbg_min(CAST_PAR_MIN_ELEMS) && ray_pool_total_workers(pool) >= 2) {
         cast_par_ctx_t pctx = { .src = src_p, .dst = dst_p,
                                 .in_type = in_type, .out_type = out_type };
         /* Probe the worker on a single element to verify the pair is

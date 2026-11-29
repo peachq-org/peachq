@@ -23,6 +23,7 @@
 
 #include "ops/internal.h"
 #include "ops/hash.h"
+#include "core/pardbg.h"
 #include "lang/internal.h"  /* sym_id_runtime, sym_domain_rep (sym-domain Phase 2) */
 #include "ops/ops.h"         /* ray_graph_new / ray_join / ray_asof_join / ray_execute */
 
@@ -317,7 +318,7 @@ static join_radix_part_t* join_radix_partition(ray_pool_t* pool, int64_t nrows,
     /* Step 1: Histogram — count rows per partition per worker.
      * n_workers must match dispatch: 1 when running serially so that the
      * single hist/scatter call covers all rows (chunk = nrows / 1). */
-    uint32_t n_workers = (pool && nrows > RAY_PARALLEL_THRESHOLD) ? pool->n_workers + 1 : 1;
+    uint32_t n_workers = (pool && nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) ? pool->n_workers + 1 : 1;
     ray_t* hist_hdr;
     uint32_t* histograms = (uint32_t*)scratch_calloc(&hist_hdr,
                              (size_t)n_workers * n_parts * sizeof(uint32_t));
@@ -330,7 +331,7 @@ static join_radix_part_t* join_radix_partition(ray_pool_t* pool, int64_t nrows,
         .nrows = nrows,
         .histograms = histograms,
     };
-    if (pool && nrows > RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch_n(pool, join_radix_hist_fn, &hctx, n_workers);
     else
         join_radix_hist_fn(&hctx, 0, 0, 1);
@@ -397,7 +398,7 @@ static join_radix_part_t* join_radix_partition(ray_pool_t* pool, int64_t nrows,
         .nrows = nrows, .n_workers = n_workers,
         .had_error = 0,
     };
-    if (pool && nrows > RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch_n(pool, join_radix_scatter_fn, &sctx, n_workers);
     else
         join_radix_scatter_fn(&sctx, 0, 0, 1);
@@ -918,7 +919,7 @@ ray_t* exec_join(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_t
     _Atomic(uint8_t)* matched_right = NULL;
 
     /* ── Radix-partitioned path (large joins) ──────────────────────── */
-    if (right_rows > RAY_PARALLEL_THRESHOLD) {
+    if (right_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
         /* Build on the smaller side for INNER joins (radix path).  Other
          * join types stay build-on-right (LEFT/FULL/ANTI are asymmetric — a
          * swap would change their result).  SWAP_MARGIN ≥ 1: require LEFT
@@ -1210,7 +1211,7 @@ chained_ht_fallback:;
             .asp_bits   = asp_bits,
             .asp_key_max = asp_key_max,
         };
-        if (pool && right_rows > RAY_PARALLEL_THRESHOLD)
+        if (pool && right_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, join_build_fn, &bctx, right_rows);
         else
             join_build_fn(&bctx, 0, 0, right_rows);
@@ -1426,7 +1427,7 @@ join_gather:;
                 mgctx.esz[si] = col_esz(col);
                 si++;
             }
-            if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
+            if (pool && pair_count > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                 ray_pool_dispatch(pool, multi_gather_fn, &mgctx, pair_count);
             else
                 multi_gather_fn(&mgctx, 0, 0, pair_count);
@@ -1440,7 +1441,7 @@ join_gather:;
                     .idx = l_idx, .src_col = col, .dst_col = l_out_cols[si],
                     .esz = col_esz(col), .nullable = l_nullable,
                 };
-                if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
+                if (pool && pair_count > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                     ray_pool_dispatch(pool, gather_fn, &gctx, pair_count);
                 else
                     gather_fn(&gctx, 0, 0, pair_count);
@@ -1457,7 +1458,7 @@ join_gather:;
                 mgctx.dsts[i] = (char*)ray_data(r_out_cols[i]);
                 mgctx.esz[i] = col_esz(r_out_cols[i]);
             }
-            if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
+            if (pool && pair_count > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                 ray_pool_dispatch(pool, multi_gather_fn, &mgctx, pair_count);
             else
                 multi_gather_fn(&mgctx, 0, 0, pair_count);
@@ -1467,7 +1468,7 @@ join_gather:;
                     .idx = r_idx, .src_col = r_src_cols[i], .dst_col = r_out_cols[i],
                     .esz = col_esz(r_src_cols[i]), .nullable = r_nullable,
                 };
-                if (pool && pair_count > RAY_PARALLEL_THRESHOLD)
+                if (pool && pair_count > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                     ray_pool_dispatch(pool, gather_fn, &gctx, pair_count);
                 else
                     gather_fn(&gctx, 0, 0, pair_count);
@@ -1613,7 +1614,7 @@ ray_t* exec_antijoin(ray_graph_t* g, ray_op_t* op,
             .asp_bits   = NULL,
             .asp_key_max = 0,
         };
-        if (pool && right_rows > RAY_PARALLEL_THRESHOLD)
+        if (pool && right_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, join_build_fn, &bctx, right_rows);
         else
             join_build_fn(&bctx, 0, 0, right_rows);
@@ -1675,7 +1676,7 @@ ray_t* exec_antijoin(ray_graph_t* g, ray_op_t* op,
                 .idx = out_idx, .src_col = col, .dst_col = new_col,
                 .esz = col_esz(col), .nullable = false,
             };
-            if (pool && out_count > RAY_PARALLEL_THRESHOLD)
+            if (pool && out_count > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                 ray_pool_dispatch(pool, gather_fn, &gctx, out_count);
             else
                 gather_fn(&gctx, 0, 0, out_count);

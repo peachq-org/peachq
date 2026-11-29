@@ -24,6 +24,7 @@
 #include "lang/internal.h"
 #include "lang/cal.h"    /* datetime_to_ns — the one datetime split */
 #include "ops/ops.h"
+#include "core/pardbg.h"
 #include "core/pool.h"   /* ray_pool_dispatch — xbar's parallel morsel loop */
 
 /* Arithmetic builtins (atom-only).
@@ -605,7 +606,7 @@ ray_t* ray_xbar_fn(ray_t* col, ray_t* bucket) {
         }
 
         ray_pool_t* pool = ray_pool_get();
-        if (pool && n >= 200000 && ray_pool_total_workers(pool) >= 2) {
+        if (pool && n >= ray_pardbg_min(200000) && ray_pool_total_workers(pool) >= 2) {
             xbar_par_ctx_t ctx = {
                 .out_type = out_type,
                 .in       = ray_data(col),

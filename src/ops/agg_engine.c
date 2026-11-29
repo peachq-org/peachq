@@ -2,6 +2,7 @@
 #include "ops/agg_engine.h"
 #include "ops/agg_registry.h"
 #include "ops/ops.h"
+#include "core/pardbg.h"
 #include "ops/internal.h"  /* col_vec_new, col_esz */
 #include "ops/rowsel.h"    /* ray_rowsel_meta, ray_rowsel_to_indices */
 #include "lang/internal.h" /* sym_domain_rep */
@@ -2345,7 +2346,7 @@ static ray_t* exec_group_v2_parallel_radix(
     /* Parallelize the scalar finalize over the output rows when ngroups is large
      * (the q10/high-card win).  Small ng (incl. every low-card shape) keeps the
      * trivial serial loop → zero dispatch overhead, no regression. */
-    bool par_fin = (pool && ng >= RAY_PARALLEL_THRESHOLD);
+    bool par_fin = (pool && ng >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
     if (par_fin) {
         uint8_t* saw_null = ray_calloc_raw((size_t)((size_t)nw * (n_aggs ? n_aggs : 1)) * (1));
         if (!saw_null) { par_fin = false; }
@@ -2482,7 +2483,7 @@ static ray_t* exec_group_v2_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     int64_t eff_n = sel ? n_sel : nrows;
 
     ray_pool_t* pool = ray_pool_get();
-    if (pool && eff_n >= RAY_PARALLEL_THRESHOLD) {
+    if (pool && eff_n >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
         /* Per-worker memory budget gate: dense parallel allocates a full
          * total_slots*(block + first_row) slab per worker.  Low-card (the perf
          * target) has tiny total_slots → always within budget → dense parallel.

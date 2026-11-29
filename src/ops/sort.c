@@ -26,6 +26,7 @@
 #include "ops/ops.h"
 #include "ops/idxop.h"
 #include "mem/sys.h"
+#include "core/pardbg.h"
 
 /* --------------------------------------------------------------------------
  * Sort comparator: compare two row indices across all sort keys.
@@ -256,7 +257,7 @@ double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n) {
     if (n <= 1) return 0.0;
 
     int64_t total_unsorted;
-    if (pool && n > SMALL_POOL_THRESHOLD) {
+    if (pool && n > ray_pardbg_min(SMALL_POOL_THRESHOLD)) {
         uint32_t nw = ray_pool_total_workers(pool);
         int64_t pw[nw];
         memset(pw, 0, (size_t)nw * sizeof(int64_t));
@@ -270,7 +271,7 @@ double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n) {
         /* Check cross-task boundaries (each task starts at a TASK_GRAIN
          * boundary; the sortedness_fn only checks within [start+1, end)
          * so boundaries between adjacent tasks are missed). */
-        int64_t grain = RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+        int64_t grain = ray_pardbg_task_grain();
         for (int64_t b = grain; b < n; b += grain) {
             if (keys[b] < keys[b - 1])
                 total_unsorted++;
@@ -312,7 +313,7 @@ uint8_t compute_key_nbytes(ray_pool_t* pool, const uint64_t* keys,
                             int64_t n, uint8_t type_max) {
     if (n <= 1) return 1;
     uint64_t diff;
-    if (pool && n > SMALL_POOL_THRESHOLD) {
+    if (pool && n > ray_pardbg_min(SMALL_POOL_THRESHOLD)) {
         uint32_t nw = ray_pool_total_workers(pool);
         uint64_t pw_or[nw];
         memset(pw_or, 0, nw * sizeof(uint64_t));
@@ -968,7 +969,7 @@ static void packed_pass(const uint64_t* src, uint64_t* dst, int64_t n,
 
 /* True when one worker sorts n rows: the pool is skipped below its dispatch threshold, or has no second worker. */
 static bool sort_is_serial(int64_t n) {
-    ray_pool_t* pool = n >= SMALL_POOL_THRESHOLD ? ray_pool_get() : NULL;
+    ray_pool_t* pool = n >= ray_pardbg_min(SMALL_POOL_THRESHOLD) ? ray_pool_get() : NULL;
     return !pool || ray_pool_total_workers(pool) < 2;
 }
 
@@ -1453,7 +1454,7 @@ static void strsort_build_keys(ray_strkey_t* out, int64_t n_live,
                                 int parts) {
     strsort_build_ctx_t c = { out, indices, elems, pool, parts };
     ray_pool_t* p = ray_pool_get();
-    if (p && n_live >= RAY_PARALLEL_THRESHOLD) {
+    if (p && n_live >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
         ray_pool_dispatch(p, strsort_build_fn, &c, n_live);
     } else {
         strsort_build_fn(&c, 0, 0, n_live);
@@ -1852,7 +1853,7 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
         const char* pool;
         str_resolve(col, &elems, &pool);
         ray_pool_t* pool_p = ray_pool_get();
-        bool go_parallel = (pool_p && n_live >= RAY_PARALLEL_THRESHOLD);
+        bool go_parallel = (pool_p && n_live >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
 
         /* --- Cheap max-len probe (one pass over len fields). ---
          * Chooses how many 8-byte parts to pack per key.  Everything
@@ -2074,7 +2075,7 @@ uint32_t* build_enum_rank(ray_t* col, int64_t nrows, ray_t** hdr_out) {
 
     uint32_t max_id = 0;
     ray_pool_t* pool = ray_pool_get();
-    bool par = pool && nrows > 100000;
+    bool par = pool && nrows > ray_pardbg_min(100000);
     enum_scan_ctx_t ectx = { .data = data, .type = type, .attrs = attrs };
     if (par) {
         uint32_t nw = ray_pool_total_workers(pool);
@@ -2497,7 +2498,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                 }
 
                 /* Skip pool for small arrays - dispatch overhead dominates */
-                ray_pool_t* sk_pool = (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                ray_pool_t* sk_pool = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool : NULL;
 
                 /* Encode keys (needed by all paths) */
                 ray_t *keys_hdr;
@@ -2579,7 +2580,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                                     total_not_rev += pd_nr[t];
                                 }
                                 /* Check cross-task boundaries */
-                                int64_t grain = RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+                                int64_t grain = ray_pardbg_task_grain();
                                 uint64_t key_mask_s =
                                     (key_bits < 64) ? ((1ULL << key_bits) - 1) : ~0ULL;
                                 for (int64_t b = grain; b < nrows; b += grain) {
@@ -2684,7 +2685,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                 uint16_t total_bits = 0;
                 bool fits = true;
 
-                ray_pool_t* mk_prescan_pool = (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                ray_pool_t* mk_prescan_pool = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool : NULL;
                 if (has_wide_key) {
                     /* RAY_STR / RAY_GUID can't be packed into a composite
                      * uint64 key. Force the rank-then-compose fallback. */
@@ -2866,7 +2867,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                             uint8_t rcomp_nbytes = (uint8_t)((rank_total + 7) / 8);
                             if (rcomp_nbytes < 1) rcomp_nbytes = 1;
                             ray_pool_t* rk_pool =
-                                (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                                (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool : NULL;
                             ray_t* rkeys_hdr;
                             uint64_t* rkeys = (uint64_t*)scratch_alloc(&rkeys_hdr,
                                                   (size_t)nrows * sizeof(uint64_t));
@@ -2925,7 +2926,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
 
                     uint8_t comp_nbytes = (total_bits + 7) / 8;
                     if (comp_nbytes < 1) comp_nbytes = 1;
-                    ray_pool_t* mk_pool = (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                    ray_pool_t* mk_pool = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool : NULL;
 
                     {
                         /* Encode composite keys */
@@ -3023,7 +3024,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
             }
 
             uint32_t n_chunks = n_workers;
-            if (pool && n_chunks > 1 && nrows > 1024) {
+            if (pool && n_chunks > 1 && nrows > ray_pardbg_min(1024)) {
                 sort_phase1_ctx_t p1ctx = {
                     .cmp_ctx = &cmp_ctx, .indices = indices, .tmp = tmp,
                     .nrows = nrows, .n_chunks = n_chunks,
@@ -3759,7 +3760,7 @@ sort_idx_ready:;
     }
 
     /* Pre-allocate all output columns, then do a single fused gather pass */
-    ray_pool_t* gather_pool = (gather_rows > RAY_PARALLEL_THRESHOLD) ? ray_pool_get() : NULL;
+    ray_pool_t* gather_pool = (gather_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) ? ray_pool_get() : NULL;
     ray_t* new_cols[ncols];
     int64_t col_names[ncols];
     for (int64_t c = 0; c < ncols; c++) {
@@ -4074,7 +4075,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
      * handles arbitrarily wide tables — avoids a VLA stack blow-up
      * and matches the pre-regression xasc behavior which supported
      * any column count via gather_by_idx. */
-    ray_pool_t* gather_pool = (nrows > RAY_PARALLEL_THRESHOLD)
+    ray_pool_t* gather_pool = (nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                               ? ray_pool_get() : NULL;
 
     ray_t* nc_hdr = NULL;

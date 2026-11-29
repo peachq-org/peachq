@@ -44,6 +44,7 @@
 #include "table/dict.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
+#include "core/pardbg.h"
 
 #include <string.h>
 #include <math.h>
@@ -4534,7 +4535,7 @@ static int try_count_simple_compare(ray_t* tbl, ray_t* where_expr, int64_t* out_
         .counts = counts,
     };
     int64_t nrows = col->len;
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch(pool, count_compare_task, &ctx, nrows);
     else
         count_compare_task(&ctx, 0, 0, nrows);
@@ -9015,7 +9016,7 @@ by_dict_done:
                                     if (cc >= 0 && cc < cd.n_distinct) code_to_gid[cc] = (int32_t)gi;
                                 }
                                 ray_pool_t* dg_pool = ray_pool_get();
-                                if (dg_pool && nrows >= 200000 && ray_pool_total_workers(dg_pool) >= 2) {
+                                if (dg_pool && nrows >= ray_pardbg_min(200000) && ray_pool_total_workers(dg_pool) >= 2) {
                                     dictgid_ctx_t dctx = { scan_codes, code_to_gid, cd.n_distinct, row_gid };
                                     ray_pool_dispatch(dg_pool, dictgid_fn, &dctx, nrows);
                                 } else {
@@ -9075,7 +9076,7 @@ by_dict_done:
                      * table is read-only and row_gid writes are disjoint, so
                      * workers need no synchronisation (mirrors the int path). */
                     ray_pool_t* str_pool = ray_pool_get();
-                    if (str_pool && nrows >= 200000 &&
+                    if (str_pool && nrows >= ray_pardbg_min(200000) &&
                         ray_pool_total_workers(str_pool) >= 2) {
                         rgid_probe_str_ctx_t spctx = {
                             .slot_gid_p1 = slot_gid_p1,
@@ -9182,7 +9183,7 @@ by_dict_done:
                      * overhead — the hash is read-only at this point so
                      * workers don't need to synchronise. */
                     ray_pool_t* pool = ray_pool_get();
-                    if (pool && nrows >= 200000 && ray_pool_total_workers(pool) >= 2) {
+                    if (pool && nrows >= ray_pardbg_min(200000) && ray_pool_total_workers(pool) >= 2) {
                         rgid_probe_ctx_t pctx = {
                             .hk_keys       = hk_keys,
                             .hk_gid_p1     = use_i64_gid ? NULL : hk_gid_p1,
@@ -9326,12 +9327,11 @@ by_dict_done:
                     ray_pool_t* idx_pool = ray_pool_get();
                     int64_t total = 0;
                     int parallel_idx_done = 0;
-                    if (idx_pool && nrows >= 200000 &&
+                    if (idx_pool && nrows >= ray_pardbg_min(200000) &&
                         ray_pool_total_workers(idx_pool) >= 2 &&
                         n_groups > 0 && n_groups <= 65536)
                     {
-                        int64_t grain = (int64_t)RAY_DISPATCH_MORSELS *
-                                        RAY_MORSEL_ELEMS;
+                        int64_t grain = ray_pardbg_task_grain();
                         int64_t n_tasks = (nrows + grain - 1) / grain;
                         if (n_tasks > 65536) {
                             n_tasks = 65536;
@@ -12507,7 +12507,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         }
 
         ray_pool_t* pool = ray_pool_get();
-        if (pool && left_nrows >= 2048) {
+        if (pool && left_nrows >= ray_pardbg_min(2048)) {
             ray_pool_dispatch(pool, wj_scan_fn, &wctx, left_nrows);
         } else {
             wj_scan_fn(&wctx, 0, 0, left_nrows);

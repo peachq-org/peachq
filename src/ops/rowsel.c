@@ -29,6 +29,7 @@
 #include "ops/rowsel.h"
 #include "ops/ops.h"
 #include "core/pool.h"
+#include "core/pardbg.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -152,7 +153,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
         .popcount  = popcount,
     };
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch(pool, rowsel_pass1_fn, &p1, (int64_t)n_segs);
     else
         rowsel_pass1_fn(&p1, 0, 0, (int64_t)n_segs);
@@ -225,7 +226,7 @@ ray_t* ray_rowsel_from_pred(ray_t* pred) {
             .seg_offsets = seg_offsets,
             .idx         = ray_rowsel_idx(block),
         };
-        if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+        if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, rowsel_pass2_fn, &p2, (int64_t)n_segs);
         else
             rowsel_pass2_fn(&p2, 0, 0, (int64_t)n_segs);
@@ -453,7 +454,7 @@ ray_t* ray_rowsel_to_indices(ray_t* sel) {
         .nrows        = nrows,
     };
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch(pool, rowsel_to_idx_fn, &ctx, (int64_t)n_segs);
     else
         rowsel_to_idx_fn(&ctx, 0, 0, (int64_t)n_segs);

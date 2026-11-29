@@ -24,6 +24,7 @@
 #include "ops/internal.h"
 #include "ops/hash.h"
 #include "ops/rowsel.h"
+#include "core/pardbg.h"
 #include "lang/internal.h"  /* for ray_median_dbl_inplace */
 #include "lang/format.h"    /* ray_type_name */
 #include "table/domain.h"   /* sym-domain resolution (ray_sym_domain_count) */
@@ -791,7 +792,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
 
     /* Small-input fast path: per-row dispatch overhead would dwarf the
      * actual work. */
-    if (!pool || len < (1 << 16)) {
+    if (!pool || len < ray_pardbg_min(1 << 16)) {
         int64_t cnt = cd_seq_count(in_type, input->attrs, base, len);
         if (cnt < 0) return ray_error("oom", NULL);
         return ray_i64(cnt);
@@ -813,7 +814,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
      * reserved.  A worker may execute different tasks in the two passes
      * (the dispatch ring is work-stealing); the row range tied to a task
      * is fixed when ray_pool_dispatch_n fills the ring. */
-    int64_t grain = (int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+    int64_t grain = ray_pardbg_task_grain();
     if (grain <= 0) grain = 8192;
     int64_t n_tasks_64 = (len + grain - 1) / grain;
     if (n_tasks_64 <= 0) n_tasks_64 = 1;
@@ -1180,7 +1181,7 @@ static ray_t* count_distinct_per_group_parallel(
      * `start / grain` inside the worker fn matches the row range the
      * dispatch hands out.  Mirrors pool.c's TASK_GRAIN (8 morsels of
      * 1024 rows each) and MAX_RING_CAP (65536) clamping logic. */
-    int64_t grain = (int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+    int64_t grain = ray_pardbg_task_grain();
     int64_t n_tasks = (n_rows + grain - 1) / grain;
     if (n_tasks > 65536) {
         n_tasks = 65536;
@@ -1582,7 +1583,7 @@ ray_t* ray_median_per_group_buf(ray_t* src,
     };
 
     ray_pool_t* pool = ray_pool_get();
-    bool par = pool && n_groups >= 8 && total >= 4096;
+    bool par = pool && n_groups >= 8 && total >= ray_pardbg_min(4096);
     if (par) {
         /* dispatch_n's task ring is capped at MAX_RING_CAP (65536); when
          * n_groups exceeds that, fall back to elements-based dispatch
@@ -1860,7 +1861,7 @@ ray_t* ray_topk_per_group_buf(ray_t* src,
     };
 
     ray_pool_t* pool = ray_pool_get();
-    bool par = pool && n_groups >= 8 && total >= 4096;
+    bool par = pool && n_groups >= 8 && total >= ray_pardbg_min(4096);
     if (par) {
         /* See ray_median_per_group_buf for the rationale on the
          * dispatch_n vs dispatch split. */
@@ -2097,7 +2098,7 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
 
     ray_pool_t* pool = ray_pool_get();
-    if (pool && scan_n >= RAY_PARALLEL_THRESHOLD) {
+    if (pool && scan_n >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
         uint32_t nw = ray_pool_total_workers(pool);
         ray_t* accs_hdr;
         reduce_acc_t* accs = (reduce_acc_t*)scratch_calloc(&accs_hdr, nw * sizeof(reduce_acc_t));
@@ -2139,7 +2140,7 @@ ray_t* exec_reduction_runs(ray_op_t* op, ray_t* input, const int64_t* lens, int6
     bool pooled = ray_pool_get() != NULL;
     ray_t* out = ray_list_new(n > 0 ? n : 1);
     for (int64_t j = 0, off = 0; j < n && !RAY_IS_ERR(out); off += lens[j], j++) {
-        if (pooled && lens[j] >= RAY_PARALLEL_THRESHOLD) { ray_release(out); return NULL; }
+        if (pooled && lens[j] >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) { ray_release(out); return NULL; }
         reduce_acc_t acc;
         reduce_acc_init(&acc);
         reduce_range(input, off, off + lens[j], &acc, has_nulls, NULL);
@@ -6132,7 +6133,7 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
          * of which range it actually covered.  Force serial execution
          * when FIRST/LAST is in play; the DA path (which does track
          * per-slot row bounds) is still preferred when we have keys. */
-        uint32_t sc_n = (sc_pool && nrows >= RAY_PARALLEL_THRESHOLD && !has_first_last)
+        uint32_t sc_n = (sc_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && !has_first_last)
                         ? ray_pool_total_workers(sc_pool) : 1;
 
         ray_t* sc_hdr;
@@ -6507,7 +6508,7 @@ da_path:;
         if (da_eligible) {
             da_fits = true;
             ray_pool_t* mm_pool = ray_pool_get();
-            uint32_t mm_n = (mm_pool && nrows >= RAY_PARALLEL_THRESHOLD)
+            uint32_t mm_n = (mm_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                             ? ray_pool_total_workers(mm_pool) : 1;
             /* VLA bounded by worker count — max ~2KB per key even on 256-core systems. */
             int64_t mm_mins[mm_n], mm_maxs[mm_n];
@@ -6659,7 +6660,7 @@ da_path:;
             }
 
             ray_pool_t* da_pool = ray_pool_get();
-            uint32_t da_n_workers = (da_pool && nrows >= RAY_PARALLEL_THRESHOLD)
+            uint32_t da_n_workers = (da_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                                     ? ray_pool_total_workers(da_pool) : 1;
 
             /* Check memory budget — need one accumulator set per worker.
@@ -6900,7 +6901,7 @@ da_path:;
                     for (uint32_t s = 0; s < n_slots; s++)
                         merged->count[s] += wa->count[s];
                 }
-            } else if (da_n_workers > 1 && n_slots >= 1024 && da_pool) {
+            } else if (da_n_workers > 1 && n_slots >= ray_pardbg_min(1024) && da_pool) {
                 /* Parallel merge: dispatch over disjoint slot ranges */
                 da_merge_ctx_t merge_ctx = {
                     .accums        = accums,
@@ -7916,7 +7917,7 @@ ht_path:;
      * across all input sizes (measured), so there is no separate
      * size-gated shortcut here. */
 
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD && n_total > 1) {
+    if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && n_total > 1) {
         /* Filtered (rowsel/match_idx) group-bys are allowed on the parallel
          * paths: both radix_v2_phase1_fn and radix_phase1_fn honour c->rowsel
          * (skip non-passing rows during scatter), so partitioned data holds
@@ -9861,7 +9862,7 @@ bool pivot_ingest_run(pivot_ingest_t* out,
 
     ray_pool_t* pool = ray_pool_get();
     uint32_t n_total = pool ? ray_pool_total_workers(pool) : 1;
-    bool parallel_ok = (pool && n_scan >= RAY_PARALLEL_THRESHOLD && n_total > 1);
+    bool parallel_ok = (pool && n_scan >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && n_total > 1);
 
     if (!parallel_ok) {
         /* Sequential single-HT path — allocate the HT in its own scratch

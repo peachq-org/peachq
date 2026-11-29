@@ -25,6 +25,7 @@
 #include "lang/internal.h"  /* sym_domain_rep (sym-domain Phase 2) */
 #include "lang/format.h"    /* ray_type_name */
 #include "ops/rowsel.h"
+#include "core/pardbg.h"
 #include "ops/idxop.h"      /* RAY_IDX_CHUNK_ZONE per-morsel zone-skip */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1603,7 +1604,7 @@ static void expr_full_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t e
     rowsel_builder_t* sb = NULL;
     uint32_t local_base_seg = 0;
     if (c->sel_builders) {
-        const int64_t grain = (int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+        const int64_t grain = ray_pardbg_task_grain();
         _Static_assert((RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS) % RAY_MORSEL_ELEMS == 0,
                        "TASK_GRAIN must be a whole number of morsels");
         assert(start % grain == 0 &&
@@ -1773,7 +1774,7 @@ static ray_t* expr_eval_full_parted(const ray_expr_t* expr, int64_t nrows) {
             .out_data = (char*)ray_data(out) + global_off * esz,
             .out_type = expr->out_type,
         };
-        if (pool && seg_len >= RAY_PARALLEL_THRESHOLD)
+        if (pool && seg_len >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, expr_full_fn, &ctx, seg_len);
         else
             expr_full_fn(&ctx, 0, 0, seg_len);
@@ -1813,7 +1814,7 @@ ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
     };
 
     ray_pool_t* pool = ray_pool_get();
-    if (pool && nrows >= RAY_PARALLEL_THRESHOLD)
+    if (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
         ray_pool_dispatch(pool, expr_full_fn, &ctx, nrows);
     else
         expr_full_fn(&ctx, 0, 0, nrows);
@@ -1865,9 +1866,9 @@ ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
 static rowsel_builder_t* pred_sel_builders_alloc(int64_t nrows, ray_pool_t* pool,
                                                  bool* parallel,
                                                  uint32_t* n_builders_out) {
-    const int64_t grain  = (int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+    const int64_t grain  = ray_pardbg_task_grain();
     int64_t       n_segs = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
-    bool          par    = (pool && nrows >= RAY_PARALLEL_THRESHOLD);
+    bool          par    = (pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
 
     uint32_t n_builders = par ? (uint32_t)((nrows + grain - 1) / grain) : 1u;
     if (par && n_builders > RAY_POOL_MAX_TASKS) return NULL;
@@ -1936,7 +1937,7 @@ static void pred_sel_worker(void* vctx, uint32_t worker_id,
     uint8_t* scratch = (uint8_t*)scratch_alloc(&scratch_hdr, RAY_MORSEL_ELEMS);
     if (!scratch) return;
 
-    const int64_t grain = (int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+    const int64_t grain = ray_pardbg_task_grain();
     _Static_assert((RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS) % RAY_MORSEL_ELEMS == 0,
                    "TASK_GRAIN must be a whole number of morsels");
     assert(start % grain == 0 && "pred-sel: task start not grain/morsel aligned");
@@ -2977,7 +2978,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             if (!r_scalar && !r_is_str) { ray_release(result); return ray_error("type", "expr eval: string comparison right operand must be a str column, got %s", ray_type_name(rhs->type)); }
 
             ray_pool_t* pool = ray_pool_get();
-            if (pool && len >= RAY_PARALLEL_THRESHOLD) {
+            if (pool && len >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
                 par_binary_str_ctx_t ctx = {
                     .op = op, .lhs = lhs, .rhs = rhs, .result = result,
                     .l_scalar = l_scalar, .r_scalar = r_scalar,
@@ -3097,7 +3098,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
     }
 
     ray_pool_t* pool = ray_pool_get();
-    if (pool && len >= RAY_PARALLEL_THRESHOLD) {
+    if (pool && len >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) {
         par_binary_ctx_t ctx = {
             .op = op, .out_type = out_type,
             .lhs = lhs, .rhs = rhs, .result = result,

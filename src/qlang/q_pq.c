@@ -45,6 +45,7 @@
 #include "qlang/eval/q_profile.h"
 #include "qlang/eval/q_eval.h" /* q_eval_apply_ranks — the .pq.i.valence native */
 #include "lang/env.h"          /* ray_fn_unary — the native values */
+#include "core/pardbg.h"
 #include "lang/eval.h"         /* RAY_FN_NONE — no dispatch attrs on those values; the restricted and blocked modes */
 #include <stdio.h>
 #include <string.h>
@@ -132,7 +133,8 @@ static ray_t* pq_loaded_fn(ray_t* x) {
 static void pq_set_pq(void)      { q_conn_pq_register(); q_provider_pq_register(); q_console_pq_register(); q_fmt_pq_register();
                                    q_ctx_pq_register(); q_tls_pq_register(); q_syntax_pq_register();
                                    q_outline_pq_register(); q_profile_pq_register();
-                                   pq_bind(".pq.i.loaded", pq_loaded_fn); pq_bind(".pq.i.valence", q_eval_apply_ranks); }
+                                   pq_bind(".pq.i.loaded", pq_loaded_fn); pq_bind(".pq.i.valence", q_eval_apply_ranks);
+                                   pq_bind(".pq.dbg.par", ray_pardbg_par_fn); }
 static void pq_set_str(void)     { q_strfmt_register(); q_strns_register(); }
 static void pq_set_termbox(void) { q_termbox_register(); q_beep_register(); }
 static const struct { const char* name; void (*bind)(void); } PQ_SETS[] = {
