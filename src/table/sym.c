@@ -45,6 +45,8 @@ typedef struct {
     int64_t* segs;   /* length nsegs; NULL for non-dotted entries */
 } sym_segs_t;
 
+typedef _Atomic(uint64_t) sym_word_t;
+
 typedef struct {
     /* Hash table: each bucket stores (hash32 << 32) | (id + 1), 0 = empty */
     uint64_t*  buckets;
@@ -67,6 +69,11 @@ typedef struct {
      *   bit is clear. */
     uint64_t*   dotted;       /* (str_cap + 63) / 64 words */
     uint64_t*   scanned;      /* (str_cap + 63) / 64 words */
+    /* bit set = the spelling holds a '.', set at commit.  Read with no lock, so growth copies into a new table and
+     * retires the old one until destroy; word 0 is a table's own word count, the bound its reader checks. */
+    sym_word_t* _Atomic has_dot;
+    sym_word_t*         has_dot_retired[32];
+    int                 has_dot_nretired;
     sym_segs_t* segments;     /* length str_cap */
 
     /* Arena for string atoms — avoids per-string buddy allocator calls */
@@ -75,6 +82,15 @@ typedef struct {
 
 static sym_table_t g_sym;
 static _Atomic(bool) g_sym_inited = false;
+
+static sym_word_t* has_dot_table(uint32_t words, sym_word_t* from) {
+    sym_word_t* t = (sym_word_t*)ray_sys_alloc((size_t)(words + 1) * sizeof(sym_word_t));
+    if (!t) return NULL;
+    memset((void*)t, 0, (size_t)(words + 1) * sizeof(sym_word_t));
+    if (from) memcpy((void*)(t + 1), (void*)(from + 1), (size_t)atomic_load(&from[0]) * sizeof(sym_word_t));
+    atomic_store(&t[0], words);
+    return t;
+}
 
 /* Spinlock protecting g_sym mutations in ray_sym_intern */
 static _Atomic(int) g_sym_lock = 0;
@@ -146,13 +162,16 @@ ray_err_t ray_sym_init(void) {
     uint32_t bm_words = (g_sym.str_cap + 63) / 64;
     g_sym.dotted = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
     g_sym.scanned = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
+    g_sym.has_dot = has_dot_table(bm_words, NULL);
     g_sym.segments = (sym_segs_t*)ray_sys_alloc((size_t)g_sym.str_cap * sizeof(sym_segs_t));
-    if (!g_sym.dotted || !g_sym.scanned || !g_sym.segments) {
+    if (!g_sym.dotted || !g_sym.scanned || !g_sym.has_dot || !g_sym.segments) {
         if (g_sym.dotted) ray_sys_free(g_sym.dotted);
         if (g_sym.scanned) ray_sys_free(g_sym.scanned);
+        if (g_sym.has_dot) ray_sys_free(g_sym.has_dot);
         if (g_sym.segments) ray_sys_free(g_sym.segments);
         g_sym.dotted = NULL;
         g_sym.scanned = NULL;
+        g_sym.has_dot = NULL;
         g_sym.segments = NULL;
         ray_arena_destroy(g_sym.arena);
         g_sym.arena = NULL;
@@ -179,11 +198,12 @@ ray_err_t ray_sym_init(void) {
         ray_arena_destroy(g_sym.arena);
         ray_sys_free(g_sym.segments);
         ray_sys_free(g_sym.scanned);
+        ray_sys_free(g_sym.has_dot);
         ray_sys_free(g_sym.dotted);
         ray_sys_free(g_sym.strings);
         ray_sys_free(g_sym.buckets);
         g_sym.arena = NULL;
-        g_sym.segments = NULL; g_sym.scanned = NULL; g_sym.dotted = NULL;
+        g_sym.segments = NULL; g_sym.scanned = NULL; g_sym.has_dot = NULL; g_sym.dotted = NULL;
         g_sym.strings = NULL; g_sym.buckets = NULL;
         atomic_store_explicit(&g_sym_inited, false, memory_order_release);
         return RAY_ERR_OOM;
@@ -210,6 +230,8 @@ void ray_sym_destroy(void) {
 
     if (g_sym.segments) ray_sys_free(g_sym.segments);
     if (g_sym.scanned)  ray_sys_free(g_sym.scanned);
+    if (g_sym.has_dot)  ray_sys_free(g_sym.has_dot);
+    while (g_sym.has_dot_nretired > 0) ray_sys_free(g_sym.has_dot_retired[--g_sym.has_dot_nretired]);
     if (g_sym.dotted)   ray_sys_free(g_sym.dotted);
     ray_sys_free(g_sym.strings);
     ray_sys_free(g_sym.buckets);
@@ -304,6 +326,14 @@ static bool sym_grow_str_cap(uint32_t new_cap) {
     memset(new_segments + old_cap, 0,
            (size_t)(new_cap - old_cap) * sizeof(sym_segs_t));
     g_sym.segments = new_segments;
+
+    if (new_bm_words > atomic_load(&g_sym.has_dot[0])) {
+        int full = g_sym.has_dot_nretired == (int)(sizeof g_sym.has_dot_retired / sizeof *g_sym.has_dot_retired);
+        sym_word_t* t = full ? NULL : has_dot_table(new_bm_words, g_sym.has_dot);
+        if (!t) return false;
+        g_sym.has_dot_retired[g_sym.has_dot_nretired++] = g_sym.has_dot;
+        atomic_store_explicit(&g_sym.has_dot, t, memory_order_release);
+    }
 
     g_sym.str_cap = new_cap;
     return true;
@@ -479,6 +509,8 @@ static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len) {
     ray_t* s = ray_arena_str(g_sym.arena, str, len);
     if (!s) return -1;
     g_sym.strings[new_id] = s;
+    if (len && memchr(str, '.', len))
+        atomic_fetch_or_explicit(&g_sym.has_dot[1 + (new_id >> 6)], (uint64_t)1 << (new_id & 63), memory_order_relaxed);
     g_sym.str_count++;
 
     /* Insert into hash table.
@@ -699,6 +731,13 @@ bool ray_sym_is_dotted(int64_t sym_id) {
     if (sym_id < 0 || (uint32_t)sym_id >= g_sym.str_count) return false;
     uint64_t word = g_sym.dotted[(uint32_t)sym_id >> 6];
     return (word >> ((uint32_t)sym_id & 63)) & 1;
+}
+
+bool ray_sym_has_dot(int64_t sym_id) {
+    if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return false;
+    sym_word_t* bm = atomic_load_explicit(&g_sym.has_dot, memory_order_acquire);
+    if (sym_id < 0 || !bm || (uint64_t)sym_id >> 6 >= atomic_load_explicit(&bm[0], memory_order_relaxed)) return false;
+    return (atomic_load_explicit(&bm[1 + (sym_id >> 6)], memory_order_relaxed) >> (sym_id & 63)) & 1;
 }
 
 int ray_sym_segs(int64_t sym_id, const int64_t** out_segs) {

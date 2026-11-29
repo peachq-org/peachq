@@ -129,6 +129,9 @@ int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
  * load) and gates the slow path in env lookup/set. */
 bool ray_sym_is_dotted(int64_t sym_id);
 
+/* Whether the spelling holds a '.' anywhere: `.ns`, `a.` and `a..b` too, which is_dotted leaves unsplit.  Lock-free. */
+bool ray_sym_has_dot(int64_t sym_id);
+
 /* Returns segment count (>=2 if dotted, 0 otherwise).  *out_segs is set to
  * an interned sym_id array of length `nsegs` (valid for the lifetime of the
  * sym table). */

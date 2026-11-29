@@ -335,18 +335,12 @@ static ray_t* seq_eval(ray_t** e, int64_t n) {
     return r;
 }
 
-/* ray_sym_str is BORROWED (PLAN.md register, 2026-07-30) — no release here */
-static int sym_compound(int64_t id) {
-    ray_t* s = ray_sym_str(id);
-    return s && ray_str_len(s) > 0 && memchr(ray_str_ptr(s), '.', (size_t)ray_str_len(s)) != NULL;
-}
-
 /* THE locality law (function-notation.md "Name scope", owner ruling 2026-09-11): a name with no dot is local iff the
  * running lambda's frame holds it — its params and parse-time locals, seeded by lambda_call — else the write is
  * global; a compound name is relative to the K-tree, never local (basics/syntax.md:623).  The depth gate keeps a
  * script load (floor raised) and a view recalc global. */
 static int write_is_local(int64_t sym) {
-    return q_eval_apply_frame_depth() > 0 && q_env_local_get(sym) != NULL && !sym_compound(sym);
+    return q_eval_apply_frame_depth() > 0 && q_env_local_get(sym) != NULL && !ray_sym_has_dot(sym);
 }
 
 /* An Amend whose d is a bare local, standing as the running lambda's last statement: nothing reads the local after
@@ -531,7 +525,7 @@ int q_eval_fn_value(ray_t* x) {
 /* a pattern target's names are locals, as `n:` is; a compound name stays the global its spelling makes it */
 static void lam_scan_local(int64_t sym, void* ctx) {
     lam_scan_t* s = ctx;
-    if (!sym_compound(sym)) sym_add(&s->loc, sym, &s->oom);
+    if (!ray_sym_has_dot(sym)) sym_add(&s->loc, sym, &s->oom);
 }
 
 static void lam_scan_con(ray_t* n, lam_scan_t* s) {
@@ -564,7 +558,7 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
     q_assign_head_t asg = k == 3 ? q_parse_assign_head(e[0], NULL, NULL) : Q_HEAD_NONE;
     if (asg == Q_HEAD_ASSIGN || asg == Q_HEAD_GLOBAL) {
         if (nameref(e[1])) {
-            int global = asg == Q_HEAD_GLOBAL || sym_compound(e[1]->i64);
+            int global = asg == Q_HEAD_GLOBAL || ray_sym_has_dot(e[1]->i64);
             sym_add(global ? &s->glb : &s->loc, e[1]->i64, &s->oom);
         } else if (asg == Q_HEAD_ASSIGN && q_pattern_supported(e[1])) {
             q_pattern_names(e[1], lam_scan_local, s);

@@ -1353,11 +1353,9 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
      * re-seeded.  All-or-nothing: a half-seeded frame would let a local fall through to the global */
     ray_t* locals = c[LAM_LOCALS];
     int64_t nl = locals ? q_count(locals) : 0;
-    ray_t* empty = nl ? ray_list_new(0) : NULL;
-    ray_err_t se = nl && !empty ? RAY_ERR_OOM : RAY_OK;
+    ray_err_t se = RAY_OK;
     for (int64_t i = 0; i < nl && se == RAY_OK; i++)
-        se = q_env_local_set(ray_read_sym(ray_data(locals), i, RAY_SYM, locals->attrs), empty);   /* retains */
-    if (empty) ray_release(empty);
+        se = q_env_local_init(ray_read_sym(ray_data(locals), i, RAY_SYM, locals->attrs));
     if (se != RAY_OK) { q_env_frame_pop(); ray_release(binds); return q_err(QE_WSFULL); }
     for (int64_t i = 0, nb = binds ? q_count(binds) : 0; i < nb; i += 2) {
         ray_t** b = (ray_t**)ray_data(binds);
