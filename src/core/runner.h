@@ -24,4 +24,11 @@ ray_run_plan_t ray_run_plan(int64_t rows, int64_t par_min);
 /* Returns once every task of the plan has run.  From inside a dispatch the caller runs them all itself. */
 void ray_run(const ray_run_plan_t* plan, ray_run_fn fn, void* ctx);
 
+/* a task body that answers a predicate of its rows [start, end), under the same rules as a ray_run_fn */
+typedef int (*ray_run_rows_fn)(void* ctx, int64_t start, int64_t end);
+
+/* fn over every row of `rows` as ray_run_plan(rows, par_min) cuts them, or over all of them at once when there is no
+ * room for the per-task answers; 1 when any call answered nonzero, else 0. */
+int ray_run_any(int64_t rows, int64_t par_min, ray_run_rows_fn fn, void* ctx);
+
 #endif /* RAY_RUNNER_H */
