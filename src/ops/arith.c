@@ -328,11 +328,8 @@ ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
                          ray_type_name(a->type), ray_type_name(b->type));
     /* Null propagation */
     if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return null_for_promoted(a, b);
-    if (is_float_op(a, b)) {
-        double r = as_f64(a) - as_f64(b);
-        if (r == 0.0) r = 0.0; /* normalize -0.0 to +0.0 */
-        return make_typed_float(promote_float_type(a->type, b->type), r);
-    }
+    if (is_float_op(a, b))
+        return make_typed_float(promote_float_type(a->type, b->type), as_f64(a) - as_f64(b));
     int8_t rt = promote_int_type(a, b);
     return make_typed_int(rt, wrap_sub64(as_i64(a), as_i64(b)));
 }

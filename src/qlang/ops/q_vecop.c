@@ -594,7 +594,7 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
     if (c->rt == RAY_I32) { FLR_W(int32_t, NULL_I32); return any; }
     switch (c->op) {
         case VO_ADD: FLT_OP(x + y); break;
-        case VO_SUB: FLT_OP(x - y == 0.0 ? 0.0 : x - y); break;   /* ray_sub_fn's -0.0 normalization */
+        case VO_SUB: FLT_OP(x - y); break;
         case VO_MUL: FLT_OP(x * y); break;
         case VO_IDIV: FLT_OP(y == 0.0 ? NAN : floor(x / y)); break;
         case VO_MOD: FLT_OP(y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
