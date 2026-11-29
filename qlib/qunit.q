@@ -287,6 +287,11 @@ assertNotEmpty:{ [actual; msg]  assertThat[count actual;>;0; msg]};
 // @return the names deleted
 deleteGlobalTables:{ [] t:tables[]; if[count t; ![`.;();0b;t]]; t};
 
+// delete every global of the root namespace (tables, values, functions), never a namespace such as .qunit; the null
+// name a context may hold is kept, and with nothing to delete it deletes nothing, for the reason above
+// @return the names deleted
+deleteGlobals:{ [] g:(key `.) except `; if[count g; ![`.;();0b;g]]; g};
+
 // Call niladic f until check holds for its result, for up to 10 seconds. An error signalled by f or check counts as
 // not yet. Polls back off from 10ms, doubling up to 200ms; no sleep asked for ends past the deadline.
 // @param f niladic function polled for a result
