@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "qlang/q_ops.h"   /* q_family_t */
 
 typedef enum { Q_MONADIC = 1, Q_DYADIC = 2 } q_valence_t;
 
@@ -95,6 +96,9 @@ const struct q_op* q_registry_row_of(const ray_t* value, q_valence_t valence);
  * dyadic entry, and answering NULL there drops the row's `family` and with it
  * the container lift the per-item apply needs (`sum each t`). */
 const struct q_op* q_registry_operand_row(const ray_t* value);
+
+/* A Q_OPS[] row's family, derived once at q_registry_init; Q_FAM_UNSET for NULL, any other row, or a cold registry. */
+q_family_t q_registry_family(const struct q_op* row);
 
 /* True iff sym_id is a manifest row (any valence, values or not), a syntax word or, once sealed, a q.q builtin `.q`
  * name.  O(1), for the lexical assign gates — what they make of it is theirs.  False before q_registry_init. */

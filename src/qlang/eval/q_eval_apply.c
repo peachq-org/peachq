@@ -1960,7 +1960,7 @@ static int64_t map_deferred(ray_t* fv, const q_op_t* row, q_car_kind_t kind, ray
  * whole — only a one-valence row lifts by family. */
 static int lifts_atomic(const ray_t* fv, const q_op_t* row, int64_t n) {
     if (!row) return 0;
-    int fam = row->family && strcmp(row->family, "atomic") == 0;
+    int fam = q_registry_family(row) == Q_FAM_ATOMIC;
     if (n == 1) return fv->type == RAY_UNARY && (row->mon.atomic || (fam && row->dyad.kind == QK_NONE));
     return n == 2 && fv->type == RAY_BINARY && fam;
 }
@@ -2008,9 +2008,9 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
         return n == 1 ? atomic1((ray_unary_fn)(uintptr_t)fv->i64, args[0])
                       : atomic2((ray_binary_fn)(uintptr_t)fv->i64, row, args[0], args[1]);
 
-    const char* fam = row ? row->family : NULL;
-    if (fam) {
-        if (strcmp(fam, "aggregate") == 0) {
+    q_family_t fam = q_registry_family(row);
+    if (fam != Q_FAM_UNSET) {
+        if (fam == Q_FAM_AGGREGATE) {
             /* the fold group folds `()` to `()`: a list with no type has no identity (owner ruling 2026-11-05,
              * #87); avg keeps `avg 0#0`, its SQL-compat 0n */
             if (n == 1 && row->nested == QNEST_FOLD && q_type_is_empty_list(args[0])) return ray_list_new(0);
@@ -2026,7 +2026,7 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
             if (n == 2 && (is_container(args[0]) || is_container(args[1]) ||
                            (row->nested && (q_index_any_nested_item(args[0]) || q_index_any_nested_item(args[1])))))
                 return agg2(fv, row, args[0], args[1]);
-        } else if (strcmp(fam, "map") == 0) {
+        } else if (fam == Q_FAM_MAP) {
             /* a map is uniform (maps.md:390): `sums ()` is `()` */
             if (n == 1 && q_type_is_empty_list(args[0])) return ray_list_new(0);
             if (n == 1 && (is_container(args[0]) ||
@@ -2037,7 +2037,7 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
             if (n == 2 && args[0]->type < 0 &&
                 (is_container(args[1]) || q_index_any_nested_item(args[1])))
                 return map1(fv, row, args[0], args[1]);
-        } else if (strcmp(fam, "index") == 0) {
+        } else if (fam == Q_FAM_INDEX) {
             /* as for `atomic`, a two-valence row's family describes the DYAD —
              * the monadic sibling (`#:` count, `_:` floor) derives no index */
             if (n == 1 && row->dyad.kind == QK_NONE && is_container(args[0]))
@@ -2078,9 +2078,10 @@ static int fixed_verb(ray_t* fv, const q_op_t* row, int64_t n) {
 
 /* The keyword-HOF row a binary application routes to the native adverb arms by (finding 3): the row's and not its
  * q.q lambda value's, however the lambda was reached (infix, `.`, a variable).  NULL for any other application. */
-static const q_op_t* hof_row(ray_t* fv, const q_op_t* row, q_car_kind_t kind, int64_t n) {
+static inline const q_op_t* hof_row(ray_t* fv, const q_op_t* row, q_car_kind_t kind, int64_t n) {
     if (n != 2) return NULL;
-    if (!row && kind == Q_EVAL_CAR_LAMBDA) row = q_registry_row_of(fv, Q_DYADIC);
+    /* a keyword-HOF lambda is q.q's, so boot-marked (asserted at registration): a user lambda skips the probe */
+    if (!row && kind == Q_EVAL_CAR_LAMBDA && car_slots(fv)[LAM_BOOT]) row = q_registry_row_of(fv, Q_DYADIC);
     return row && row->adverb_hof && row->lex == QLEX_KW ? row : NULL;
 }
 

@@ -130,6 +130,13 @@ typedef enum {
                      * nested lists" rule (ref/dev.md, ref/var.md, ref/avg.md) */
 } q_nested_law;
 
+/* a `family` spelling as a value; Q_FAM_UNSET = no family (an alias row) or a spelling outside the vocabulary */
+typedef enum {
+    Q_FAM_UNSET = 0, Q_FAM_ATOMIC, Q_FAM_MAP, Q_FAM_AGGREGATE, Q_FAM_INDEX,
+    Q_FAM_ROWID, Q_FAM_STRUCTURAL, Q_FAM_IRREGULAR, Q_FAM_NONE
+} q_family_t;
+q_family_t q_ops_family_of(const char* family);
+
 typedef struct q_op {
     const char*  name;          /* q surface spelling — the lookup key + registry provenance */
     q_lex_class  lex;           /* how the scanner treats the token (QLEX_* above) */
