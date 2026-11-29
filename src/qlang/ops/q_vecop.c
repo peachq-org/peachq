@@ -1,11 +1,12 @@
 /* q_vecop.c — the typed elementwise loops behind q_vecop.h.
  *
- * Three lanes carry every pair this file admits: BYTE (the 1-byte tags, whose
+ * Three lanes carry every numeric pair this file admits: BYTE (the 1-byte tags, whose
  * only null is the char blank, and no tolerance), INT (int64, nulls as NULL_I64)
  * and DBL (double, nulls as NaN).  A same-type temporal rides INT on its own
  * PAYLOAD — a common unit would buy nothing and overflow i64 past year 2292.
- * A symbol rides INT for = and <> alone, as its interned id.
- * Each operand is brought to its lane's width a run at a time — an already-wide
+ * A symbol rides INT for = and <> alone, as its interned id.  A guid pair rides a fourth, GUID, for = and <> alone,
+ * as its sixteen bytes, the scalar kernel's memcmp: a null is all zero bytes, so a null equals a null
+ * (basics/comparison.md:187).  Each operand is brought to its lane's width a run at a time — an already-wide
  * vector in place, a narrow one widened into stack scratch, an atom read once —
  * and one loop per operand shape decides that run.  Which lane a pair
  * lands on is not a preference: it reproduces the kernels' own split, so the
@@ -60,7 +61,7 @@ typedef enum {
     VO_ADD, VO_SUB, VO_MUL, VO_IDIV, VO_MOD, VO_DIV, VO_XEXP, VO_XLOG, VO_XBAR
 } vop_t;
 typedef enum { VU_NONE = 0, VU_ABS, VU_NEG, VU_FLOOR, VU_CEIL, VU_FLT } vuop_t;
-typedef enum { LN_BYTE = 1, LN_INT, LN_DBL } lane_t;
+typedef enum { LN_BYTE = 1, LN_INT, LN_DBL, LN_GUID } lane_t;
 
 static vop_t op_of(ray_t* (*f)(ray_t*, ray_t*)) {
     uintptr_t p = (uintptr_t)f;
@@ -101,6 +102,7 @@ static int lane_tag(int8_t t) { return q_type_is_num_tag(t) || t == RAY_CHARV ||
 static int sym_lane(vop_t op, ray_t* v, int8_t t, int vec) {
     return t == RAY_SYM && (op == VO_EQ || op == VO_NE) && (!vec || ray_sym_vec_domain(v) == ray_sym_runtime_domain());
 }
+static int guid_lane(vop_t op, int8_t t) { return t == RAY_GUID && (op == VO_EQ || op == VO_NE); }
 static int answers_bool(vop_t op) { return op >= VO_LT && op <= VO_NE; }
 
 /* ===== operand widening ==================================================
@@ -181,7 +183,7 @@ typedef struct {
     const void* p;
     int8_t t;
     uint8_t attrs;                         /* a symbol vector's id width */
-    union { double d; int64_t j; uint8_t b; } a;
+    union { double d; int64_t j; uint8_t b; uint8_t g[16]; } a;
 } arg_t;
 
 static arg_t arg_make(ray_t* v, int8_t tag, int vec, lane_t ln) {
@@ -190,6 +192,7 @@ static arg_t arg_make(ray_t* v, int8_t tag, int vec, lane_t ln) {
     switch (ln) {
         case LN_BYTE: o.a.b = tag == RAY_BOOL ? (v->b8 ? 1 : 0) : v->u8; break;
         case LN_INT: o.a.j = tag == RAY_SYM ? v->i64 : atom_j(v); break;
+        case LN_GUID: memcpy(o.a.g, ray_guid_bytes(v), 16); break;
         default: o.a.d = atom_f(v); break;
     }
     return o;
@@ -436,6 +439,16 @@ static int sel_dbl_body(const vctx_t* c, int64_t i0, int64_t m) {
 }
 #undef NUL_LEAST
 
+static int guid_body(const vctx_t* c, int64_t i0, int64_t m) {
+    size_t sx = c->x.p ? 16 : 0, sy = c->y.p ? 16 : 0;
+    const uint8_t* px = c->x.p ? (const uint8_t*)c->x.p + i0 * 16 : c->x.a.g;
+    const uint8_t* py = c->y.p ? (const uint8_t*)c->y.p + i0 * 16 : c->y.a.g;
+    uint8_t* d = (uint8_t*)c->out + i0;
+    uint8_t ne = c->op == VO_NE;
+    for (int64_t i = 0; i < m; i++, px += sx, py += sy) d[i] = (uint8_t)(memcmp(px, py, 16) == 0) ^ ne;
+    return 0;
+}
+
 /* ===== the arithmetic lane ===============================================
  * The plain integer tags + - * read on INT.  A char is out (its 0x20 null is
  * in-band, and the byte lane's own reading of it is not arithmetic's); a float
@@ -675,7 +688,9 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
     if (n <= 0) return NULL;                           /* so does the empty's carried type */
     if (op == VO_XBAR) return xbar_binary(x, y, xt, yt);
     if (is_arith(op)) return arith_binary(f, op, x, y, xt, yt, xv, yv, n);
-    if (!(lane_tag(xt) || sym_lane(op, x, xt, xv)) || !(lane_tag(yt) || sym_lane(op, y, yt, yv))) return NULL;
+    if (!(lane_tag(xt) || sym_lane(op, x, xt, xv) || guid_lane(op, xt)) ||
+        !(lane_tag(yt) || sym_lane(op, y, yt, yv) || guid_lane(op, yt)))
+        return NULL;
     /* Across a type difference the lanes take the plain numerics only.  A
      * cross-type temporal pair keeps the kernel's own reading (the pairs
      * q_type_cmp_as narrows arrive here already one type); a char beside a
@@ -687,7 +702,8 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
     lane_t ln;
     if (answers_bool(op)) {
         rt = RAY_BOOL;
-        if (byte_tag(xt) && byte_tag(yt)) ln = LN_BYTE;
+        if (xt == RAY_GUID) ln = LN_GUID;
+        else if (byte_tag(xt) && byte_tag(yt)) ln = LN_BYTE;
         else if (op == VO_EQ || op == VO_NE) ln = (q_type_is_float_tag(xt) || q_type_is_float_tag(yt)) ? LN_DBL : LN_INT;
         else ln = (int_tag(xt) && int_tag(yt)) ? LN_INT : LN_DBL;
     } else {
@@ -696,7 +712,8 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
         ln = byte_tag(rt) ? LN_BYTE : q_type_is_float_tag(rt) ? LN_DBL : LN_INT;
     }
 
-    vctx_t c = {.body = ln == LN_BYTE ? sel_byte_body : ln == LN_INT ? sel_int_body : sel_dbl_body, .op = op, .rt = rt};
+    vctx_t c = {.body = ln == LN_BYTE ? sel_byte_body : ln == LN_INT ? sel_int_body : ln == LN_DBL ? sel_dbl_body : guid_body,
+                .op = op, .rt = rt};
     c.tol = (op == VO_MIN || op == VO_MAX) ? 0 : (q_type_is_float_tag(xt) || q_type_is_float_tag(yt));
     c.bnul = xt == RAY_CHARV ? 0x20 : 0x100;
     c.x = arg_make(x, xt, xv, ln);

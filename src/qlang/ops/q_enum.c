@@ -16,6 +16,8 @@
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — the one int-family widen (R2 construction) */
 #include "table/dict.h"        /* ray_dict_slots — keyed-target halves at deref */
 #include "table/sym.h"
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include "qlang/io/q_io.h"     /* q_io_file_path */
 #include "qlang/net/q_wirefile.h" /* q_wirefile_domain_extend — the one domain-file writer */
 #include <assert.h>
@@ -452,6 +454,26 @@ static int64_t enum_pos_of_id(ray_t* d, int64_t id) {
     return id == 0 ? NULL_I64 : -1;
 }
 
+typedef struct {
+    const int64_t* p;
+    uint8_t* o;
+    ray_t* d;
+    ray_t* y;                              /* NULL: every row meets the one position c */
+    int64_t c;
+    uint8_t ne;
+} enum_cmp_t;
+
+static void enum_cmp_rows(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    (void)task;
+    const enum_cmp_t* r = ctx;
+    if (!r->y) {
+        for (int64_t i = start; i < end; i++) r->o[i] = (uint8_t)((r->p[i] == r->c) ^ r->ne);
+        return;
+    }
+    for (int64_t i = start; i < end; i++)
+        r->o[i] = (uint8_t)((r->p[i] == enum_pos_of_id(r->d, ray_vec_get_sym_id(r->y, i))) ^ r->ne);
+}
+
 /* Position-space comparison (owner amendment 2026-08-22): the sym CONSTANT
  * translates into the enum's position space — one domain lookup — and the
  * raw stored positions are scanned IN PLACE: no gather, no column-length
@@ -479,11 +501,10 @@ ray_t* q_enum_cmp(ray_t* e, ray_t* y, int op) {
         if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
         out->len = n;
         uint8_t* o = (uint8_t*)ray_data(out);
-        int64_t c = yatom ? enum_pos_of_id(d, y->i64) : 0;
-        for (int64_t i = 0; i < n; i++) {
-            if (!yatom) c = enum_pos_of_id(d, ray_vec_get_sym_id(y, i));
-            o[i] = (uint8_t)((p[i] == c) ^ op);
-        }
+        enum_cmp_t r = {.p = p, .o = o, .d = d, .y = yatom ? NULL : y, .c = yatom ? enum_pos_of_id(d, y->i64) : 0,
+                        .ne = (uint8_t)op};
+        ray_run_plan_t plan = ray_run_plan(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
+        ray_run(&plan, enum_cmp_rows, &r);
         if (eatom && yatom) { int64_t b = o[0]; ray_release(out); return ray_bool((int32_t)b); }
         return out;
     }

@@ -26,6 +26,8 @@
 #include "lang/internal.h"
 #include "core/types.h"
 #include "core/pool.h"
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include "core/rand.h"      /* ray_rand_below — the roll draw */
 #include "mem/sys.h"
 #include "ops/hash.h"
@@ -2766,6 +2768,48 @@ ray_t* ray_til_fn(ray_t* x) {
     return vec;
 }
 
+typedef struct {
+    ray_t* x;
+    const char* src;
+    char* dst;
+    int64_t len;
+    int esz;
+    bool nulls;
+} rev_t;
+
+#define REV_COPY(W)                                                                                \
+    for (int64_t i = start; i < end; i++) memcpy(r->dst + i * (W), r->src + (r->len - 1 - i) * (W), (W))
+
+/* Under nulls a NaN is rewritten as ray_vec_set_null writes it, as gather_rows does, so any NaN payload lands as the
+ * one canonical null. */
+static int rev_rows(void* ctx, int64_t start, int64_t end) {
+    const rev_t* r = ctx;
+    switch (r->esz) {
+        case 1: REV_COPY(1); break;
+        case 2: REV_COPY(2); break;
+        case 4: REV_COPY(4); break;
+        case 8: REV_COPY(8); break;
+        case 16: REV_COPY(16); break;
+        default: REV_COPY(r->esz); break;
+    }
+    if (!r->nulls) return 0;
+    int any = 0;
+    int8_t t = r->x->type;
+    if (t == RAY_F64 || t == RAY_DATETIME) {
+        double* d = (double*)r->dst;
+        for (int64_t i = start; i < end; i++)
+            if (d[i] != d[i]) { d[i] = NULL_F64; any = 1; }
+    } else if (t == RAY_F32) {
+        float* f = (float*)r->dst;
+        for (int64_t i = start; i < end; i++)
+            if (f[i] != f[i]) { f[i] = NULL_F32; any = 1; }
+    } else {
+        for (int64_t i = start; i < end && !any; i++) any = ray_vec_is_null(r->x, r->len - 1 - i);
+    }
+    return any;
+}
+#undef REV_COPY
+
 /* Shared eager kernel — called by the OP_REVERSE executor and ray_reverse_fn. */
 ray_t* reverse_vec_eager(ray_t* x) {
     int64_t len = x->len;
@@ -2805,19 +2849,11 @@ ray_t* reverse_vec_eager(ray_t* x) {
     result->len = len;
     int esz = ray_elem_size(vtype);
     if (vtype == RAY_SYM) esz = ray_sym_elem_size(vtype, x->attrs);
-    char* src = (char*)ray_data(x);
-    char* dst = (char*)ray_data(result);
-    bool has_nulls = (x->attrs & RAY_ATTR_HAS_NULLS) != 0;
-    if (has_nulls) {
-        for (int64_t i = 0; i < len; i++) {
-            memcpy(dst + i * esz, src + (len - 1 - i) * esz, esz);
-            if (ray_vec_is_null(x, len - 1 - i))
-                ray_vec_set_null(result, i, true);
-        }
-    } else {
-        for (int64_t i = 0; i < len; i++)
-            memcpy(dst + i * esz, src + (len - 1 - i) * esz, esz);
-    }
+    rev_t r = {.x = x, .src = ray_data(x), .dst = ray_data(result), .len = len, .esz = esz,
+               .nulls = (x->attrs & RAY_ATTR_HAS_NULLS) != 0};
+    /* a fresh vector has no index to drop, so with the sentinels written the attr is all ray_vec_set_null would add,
+     * set once after the join because a task never writes the shared header */
+    if (ray_run_any(len, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), rev_rows, &r)) result->attrs |= RAY_ATTR_HAS_NULLS;
     /* SYM ids copied verbatim — resolve over the source domain. */
     if (vtype == RAY_SYM) ray_sym_vec_adopt_domain(result, x);
     return result;
