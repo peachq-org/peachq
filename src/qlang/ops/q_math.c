@@ -149,13 +149,15 @@ ray_t* q_neg_wrap(ray_t* x) {
 }
 
 /* q `abs` (ref/abs.md:49-50, range keeps p m d z n u v t): a temporal with a negative count is its neg, any other
- * is itself; the numbers stay the base kernel's. */
+ * is itself; the numbers stay the base kernel's.  A char is its numeric value in range i, the blank 32 as neg reads
+ * it, never a null returned as itself (Dwkqvh). */
 ray_t* q_abs_wrap(ray_t* x) {
     if (x && temporal_tag((int8_t)-x->type)) {
         if (as_f64(x) < 0) return q_neg_wrap(x);
         ray_retain(x);
         return x;
     }
+    if (q_type_is_char_atom(x)) return ray_i32((int32_t)x->u8);
     return ray_abs_fn(x);
 }
 

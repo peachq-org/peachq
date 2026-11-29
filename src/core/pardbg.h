@@ -15,6 +15,8 @@ extern int64_t           ray_pardbg_task_rows;     /* core/runner.h's slice alon
 extern _Atomic(uint64_t) ray_pardbg_dispatches;
 extern _Atomic(uint64_t) ray_pardbg_tasks;
 extern _Atomic(uint64_t) ray_pardbg_parked;        /* dispatch calls made while workers exist and none is admitted */
+extern int64_t           ray_pardbg_no_replace;    /* PEACHQ_NO_REPLACE=1: the adverb site replaces nothing */
+extern _Atomic(uint64_t) ray_pardbg_replaced;      /* adverb applications answered by one direct call */
 
 void ray_pardbg_init(void);
 
