@@ -242,7 +242,7 @@
 .sql.i.phrase:{[a]
   none:(0#`)!0#`;
   if[()~a; :`barrier`renames!(0b;none)];
-  if[(11h=type a) and 1=count a; a:first a];
+  if[((type a) in 0 11h) and (1=count a) and -11h=type first a; a:first a];
   if[-11h=type a; :`barrier`renames!(0b;$[a=`i; (enlist `x)!enlist `i; none])];
   if[99h<>type a; :`barrier`renames!(`i in .sql.i.names[0b] a;none)];
   b:`i~/:value a; v:(value a) where not b;
@@ -434,7 +434,9 @@
       (g`rows;::)];
   rn:phrase`renames; rest:w`rest; q:tree;
   if[l`moved; q:@[tree;2;:;$[count rest; enlist rest; ()]];
-    if[count rn; q[4]:$[-11h=type q 4; first key rn; 11h=type q 4; key rn; @[q 4;key rn;:;key rn]]];
+    / exec's one column is a one-item general list, which enlist and amend collapse to a symbol vector: parse writes it
+    if[count rn; q[4]:$[-11h=type q 4; first key rn; 11h=type q 4; key rn; 0h=type q 4; (parse "exec ",string[first key rn]," from t") 4;
+      @[q 4;key rn;:;key rn]]];
     if[l`clear; q:5#q];
     if[(5>=count q) and (0=count rest) and (0b~q 3) and ()~q 4; q:(::)]];
   cl:(exec col from schema) except `i;
