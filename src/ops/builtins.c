@@ -32,6 +32,7 @@
 #include "lang/parse.h"
 #include "lang/cal.h"
 #include "core/pool.h"
+#include "core/runner.h"
 #include "core/types.h"
 #include "ops/ops.h"
 
@@ -2089,21 +2090,59 @@ ray_t* ray_nil_fn(ray_t* x) {
     return ray_bool(false);
 }
 
-/* (where bool-vec) -> indices of true values */
+typedef struct {
+    const uint8_t* b;
+    int64_t* offs;                         /* per task its count, then where its ones start; slot `tasks` the total */
+    int64_t* out;
+} where_t;
+
+static void where_count(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    const where_t* w = ctx;
+    int64_t c = 0;
+    for (int64_t i = start; i < end; i++) c += w->b[i] != 0;
+    w->offs[task] = c;
+}
+
+/* Each step stores before it decides, so it writes a row it may not keep: the loop stops once the task's ones are
+ * all written, which keeps that row inside the task's own range. */
+static void where_fill(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    const where_t* w = ctx;
+    int64_t j = w->offs[task], last = w->offs[task + 1];
+    for (int64_t i = start; i < end && j < last; i++) {
+        w->out[j] = i;
+        j += w->b[i] != 0;
+    }
+}
+
+/* (where bool-vec) -> indices of true values, counted then filled over the same plan */
 ray_t* ray_where_fn(ray_t* x) {
     if (!ray_is_vec(x) || x->type != RAY_BOOL)
         return ray_error("type", "where: argument must be a b8 vector, got %s", ray_type_name(x->type));
-    bool* data = (bool*)ray_data(x);
-    int64_t n = x->len;
-    /* Count trues */
+    int64_t n = x->len, one[2];
+    ray_run_plan_t plan = ray_run_plan(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
+    ray_t* offv = plan.tasks > 1 ? ray_vec_new(RAY_I64, (int64_t)plan.tasks + 1) : NULL;
+    if (offv && RAY_IS_ERR(offv)) {
+        ray_error_free(offv);
+        offv = NULL;
+    }
+    if (!offv) plan = (ray_run_plan_t){.rows = n, .grain = n, .tasks = 1};
+    where_t w = {.b = ray_data(x), .offs = offv ? ray_data(offv) : one};
+    ray_run(&plan, where_count, &w);
     int64_t cnt = 0;
-    for (int64_t i = 0; i < n; i++) if (data[i]) cnt++;
+    for (uint32_t t = 0; t <= plan.tasks; t++) {
+        int64_t c = t < plan.tasks ? w.offs[t] : 0;
+        w.offs[t] = cnt;
+        cnt += c;
+    }
     ray_t* result = ray_vec_new(RAY_I64, cnt);
-    if (RAY_IS_ERR(result)) return result;
-    int64_t* out = (int64_t*)ray_data(result);
-    int64_t j = 0;
-    for (int64_t i = 0; i < n; i++) if (data[i]) out[j++] = i;
+    if (RAY_IS_ERR(result)) {
+        if (offv) ray_release(offv);
+        return result;
+    }
     result->len = cnt;
+    w.out = ray_data(result);
+    if (cnt) ray_run(&plan, where_fill, &w);
+    if (offv) ray_release(offv);
     return result;
 }
 
