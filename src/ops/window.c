@@ -22,6 +22,7 @@
  */
 
 #include "ops/internal.h"
+#include "core/pardbg.h"
 #include "lang/internal.h"  /* sym_cell_runtime_id (sym-domain Phase 2) */
 
 /* ============================================================================
@@ -828,7 +829,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                     key_nbytes < 8) {
                     key_nbytes++;
                 }
-                ray_pool_t* sk_pool = (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                ray_pool_t* sk_pool = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool : NULL;
                 ray_t *keys_hdr;
                 uint64_t* keys = (uint64_t*)scratch_alloc(&keys_hdr,
                                     (size_t)nrows * sizeof(uint64_t));
@@ -876,7 +877,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 uint8_t total_bits = 0;
                 bool fits = true;
 
-                ray_pool_t* mk_prescan_pool2 = (nrows >= SMALL_POOL_THRESHOLD) ? pool2 : NULL;
+                ray_pool_t* mk_prescan_pool2 = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool2 : NULL;
                 if (n_sort <= MK_PRESCAN_MAX_KEYS && mk_prescan_pool2) {
                     uint32_t nw = ray_pool_total_workers(mk_prescan_pool2);
                     size_t pw_count = (size_t)nw * n_sort;
@@ -982,7 +983,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
 
                     uint8_t comp_nbytes = (total_bits + 7) / 8;
                     if (comp_nbytes < 1) comp_nbytes = 1;
-                    ray_pool_t* mk_pool = (nrows >= SMALL_POOL_THRESHOLD) ? pool2 : NULL;
+                    ray_pool_t* mk_pool = (nrows >= ray_pardbg_min(SMALL_POOL_THRESHOLD)) ? pool2 : NULL;
 
                     ray_t *keys_hdr;
                     uint64_t* keys = (uint64_t*)scratch_alloc(&keys_hdr,
@@ -1042,7 +1043,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
 
             ray_pool_t* pool = ray_pool_get();
             uint32_t nw = pool ? ray_pool_total_workers(pool) : 1;
-            if (pool && nw > 1 && nrows > 1024) {
+            if (pool && nw > 1 && nrows > ray_pardbg_min(1024)) {
                 sort_phase1_ctx_t p1ctx = {
                     .cmp_ctx = &cmp_ctx, .indices = indices, .tmp = tmp,
                     .nrows = nrows, .n_chunks = nw,

@@ -22,6 +22,7 @@
  */
 
 #include "core/pool.h"
+#include "core/pardbg.h"
 #include "mem/cow.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
@@ -36,7 +37,7 @@
 #endif
 
 /* Task granularity: RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS elements per task */
-#define TASK_GRAIN  ((int64_t)RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS)
+#define TASK_GRAIN  ray_pardbg_task_grain()
 
 /* Maximum ring capacity (power of 2) — mirrors RAY_POOL_MAX_TASKS in pool.h */
 #define MAX_RING_CAP  RAY_POOL_MAX_TASKS
@@ -297,6 +298,9 @@ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
         pool->tasks[slot].end = end;
     }
 
+    uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
+    if (n_wake) ray_pardbg_count(n_tasks);
+
     /* pending must be visible before the window opens; the task_limit
      * store-release publishes the ring fill AND pending to claimers. */
     atomic_store_explicit(&pool->pending, n_tasks, memory_order_relaxed);
@@ -310,7 +314,6 @@ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     ray_rc_sync = true;
 
     /* Wake worker threads */
-    uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
     for (uint32_t i = 0; i < n_wake; i++) {
         ray_sem_signal(&pool->work_ready);
     }
@@ -395,6 +398,9 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
         pool->tasks[slot].end = (int64_t)i + 1;
     }
 
+    uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
+    if (n_wake) ray_pardbg_count(n_tasks);
+
     atomic_store_explicit(&pool->pending, n_tasks, memory_order_relaxed);
     atomic_store_explicit(&pool->task_limit, base + n_tasks, memory_order_release);
 
@@ -402,7 +408,6 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     ray_rc_sync = true;
 
     /* Wake worker threads */
-    uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
     for (uint32_t i = 0; i < n_wake; i++) {
         ray_sem_signal(&pool->work_ready);
     }

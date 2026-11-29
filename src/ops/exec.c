@@ -29,6 +29,7 @@
 #include "ops/idxop.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
+#include "core/pardbg.h"
 #include "core/runtime.h"  /* __VM — filter-compaction projection keep-set */
 
 /* Global profiler instance (zero-initialized = inactive) */
@@ -1001,7 +1002,7 @@ static ray_t* exec_in(ray_graph_t* g, ray_op_t* op, ray_t* col, ray_t* set) {
     in_ctx.ob_base = 0;
 
     ray_pool_t* pool = ray_pool_get();
-    if (pool && col_len >= RAY_PARALLEL_THRESHOLD && !ray_is_atom(col))
+    if (pool && col_len >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && !ray_is_atom(col))
         ray_pool_dispatch(pool, exec_in_worker, &in_ctx, col_len);
     else
         exec_in_worker(&in_ctx, 0, 0, col_len);

@@ -34,6 +34,7 @@
 #include "qlang/q_pq.h"       /* q_pq_helpdb_register / q_pq_reset — the on-demand help-db door */
 #include "qlang/q_env.h"      /* q_env_init/destroy — the q K-tree lifecycle */
 #include "lang/eval.h"        /* ray_eval_set_remote_* teardown */
+#include "core/pardbg.h"
 #include <rayforce.h>
 #include <stdio.h>            /* fprintf, stderr — bootstrap diagnostics */
 #include <string.h>           /* memcpy, strchr, strlen — line split */
@@ -62,6 +63,7 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
      * restore the default so a later ray_runtime_create (same process) is
      * unaffected — the flag governs only the next builtin registration. */
     ray_set_load_rayfall_ns(false);
+    ray_pardbg_init();
     ray_runtime_t* rt = ray_runtime_create(argc, argv);
     ray_set_load_rayfall_ns(true);
     if (rt) {
