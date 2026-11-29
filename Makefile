@@ -144,9 +144,13 @@ DEPFLAGS = -MMD -MP
 # builds override: make RAY_MARCH=x86-64-v3
 RAY_MARCH ?= native
 
+# Never fuse a*b+c into one FMA: a fused result differs in its last bits by optimisation level and by whether the
+# CPU has FMA, so debug, release and q.exe disagreed on float mod, var, dev, wavg, cor, ema and mdev (Djkaem).
+FP_CONTRACT = -ffp-contract=off
+
 RELEASE_CFLAGS = -fPIC $(WARNS) -std=$(STD) -O2 -march=$(RAY_MARCH) \
   -funroll-loops -fomit-frame-pointer -fno-math-errno \
-  -fassociative-math -ffp-contract=fast -fno-signed-zeros -fno-trapping-math
+  -fassociative-math $(FP_CONTRACT) -fno-signed-zeros -fno-trapping-math
 
 UNAME_S := $(shell uname -s)
 # -ldl: OpenSSL is dlopen'd at runtime, never linked (see qlang/net/q_tls.c).
@@ -316,7 +320,7 @@ $(Q_TARGET): $(LIB_OBJ) $(Q_MAIN_OBJ) $(RE2_LIB) $(FMT_LIB) tools/kapi.syms
 RAY_WIN_MARCH ?= x86-64-v2
 RAY_WIN_JOBS  ?= 4
 WIN_OPT = -O2 -march=$(RAY_WIN_MARCH) -funroll-loops -fomit-frame-pointer \
-  -fno-math-errno -fassociative-math -ffp-contract=fast -fno-signed-zeros \
+  -fno-math-errno -fassociative-math $(FP_CONTRACT) -fno-signed-zeros \
   -fno-trapping-math
 WIN_CROSS  ?= x86_64-w64-mingw32-
 WIN_CC      = $(WIN_CROSS)gcc
