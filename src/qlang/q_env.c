@@ -834,6 +834,8 @@ typedef struct {
     int32_t  n, cap;
     uint8_t  barrier;
     int32_t  saved_view;
+    int32_t  nslot;             /* vals[0..nslot) are a lambda's slots, named by tab and never by keys */
+    const int64_t* tab;
     ray_t*   watch;
     int64_t  keys_in[ENV_FRAME_INLINE];
     ray_t*   vals_in[ENV_FRAME_INLINE];
@@ -847,6 +849,51 @@ static _Thread_local int64_t g_watch_hits;
 
 int32_t q_env_frame_depth(void) { return g_fdepth; }
 
+/* A lambda's name -> slot table: a header, (sym, slot) buckets (sym -1 when empty; at most half full, so a probe
+ * always ends), then the final slot of each declared name.  The names are the params then the locals, one slot
+ * each; a name declared twice answers by its LAST slot, and the table says it has one (SLOT_DUP). */
+enum { SLOT_MASK, SLOT_SHIFT, SLOT_NPARAM, SLOT_COUNT, SLOT_DUP, SLOT_HDR };
+
+static inline int64_t* slot_bucket(const int64_t* t, int64_t sym) {
+    for (uint64_t h = ((uint64_t)sym * 0x9E3779B97F4A7C15ull) >> t[SLOT_SHIFT];; h = (h + 1) & (uint64_t)t[SLOT_MASK]) {
+        const int64_t* b = t + SLOT_HDR + 2 * h;
+        if (b[0] < 0 || b[0] == sym) return (int64_t*)b;
+    }
+}
+
+static inline int32_t slot_of(const int64_t* t, int64_t sym) {
+    const int64_t* b = slot_bucket(t, sym);
+    return b[0] < 0 ? -1 : (int32_t)b[1];
+}
+
+ray_t* q_env_frame_slots_new(ray_t* params, ray_t* locals) {
+    int64_t np = params ? q_count(params) : 0, n = np + (locals ? q_count(locals) : 0);
+    int bits = 1;
+    while ((1ll << bits) < 2 * n) bits++;
+    int64_t cap = 1ll << bits, len = SLOT_HDR + 2 * cap + n;
+    ray_t* tab = ray_vec_new(RAY_I64, len);
+    if (!tab || RAY_IS_ERR(tab)) return tab;
+    tab->len = len;
+    int64_t* t = ray_data(tab);
+    t[SLOT_MASK] = cap - 1;
+    t[SLOT_SHIFT] = 64 - bits;
+    t[SLOT_NPARAM] = np;
+    t[SLOT_COUNT] = n;
+    t[SLOT_DUP] = 0;
+    for (int64_t i = 0; i < cap; i++) t[SLOT_HDR + 2 * i] = -1;
+    int64_t* last = t + SLOT_HDR + 2 * cap;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t sym = i < np ? ray_vec_get_sym_id(params, i) : ray_vec_get_sym_id(locals, i - np);
+        int64_t* b = slot_bucket(t, sym);
+        if (b[0] == sym) t[SLOT_DUP] = 1;
+        b[0] = sym;
+        b[1] = i;
+        last[i] = sym;
+    }
+    for (int64_t i = 0; i < n; i++) last[i] = slot_of(t, last[i]);
+    return tab;
+}
+
 int32_t q_env_frame_floor(int32_t floor) {
     int32_t prev = g_ffloor;
     g_ffloor = floor < 0 ? g_fdepth : floor;
@@ -859,12 +906,12 @@ int32_t q_env_frame_view(int32_t depth) {
     return prev;
 }
 
-ray_err_t q_env_frame_push(int barrier) {
-    if (g_fdepth >= ENV_FRAME_MAX) return RAY_ERR_OOM;
+static frame_t* frame_push(int barrier) {
+    if (g_fdepth >= ENV_FRAME_MAX) return NULL;
     if (g_fdepth == g_fcap) {
         int32_t nc = g_fcap ? g_fcap * 2 : 32;
         frame_t* nf = (frame_t*)ray_sys_alloc(sizeof(frame_t) * (size_t)nc);
-        if (!nf) return RAY_ERR_OOM;
+        if (!nf) return NULL;
         if (g_fdepth) memcpy(nf, g_frames, sizeof(frame_t) * (size_t)g_fdepth);
         /* re-point inline storage: frames moved */
         for (int32_t i = 0; i < g_fdepth; i++) {
@@ -880,9 +927,60 @@ ray_err_t q_env_frame_push(int barrier) {
     f->cap = ENV_FRAME_INLINE;
     f->n = 0;
     f->barrier = (uint8_t)(barrier != 0);
+    f->nslot = 0;
+    f->tab = NULL;
     f->watch = NULL;
     f->saved_view = g_fview;
     g_fview = Q_ENV_FRAME_VIEW_OFF;
+    return f;
+}
+
+ray_err_t q_env_frame_push(int barrier) { return frame_push(barrier) ? RAY_OK : RAY_ERR_OOM; }
+
+static void slot_put(ray_t** slot, ray_t* val) {
+    ray_retain_inline(val);
+    if (*slot) ray_release(*slot);
+    *slot = val;
+}
+
+static ray_err_t frame_reserve(frame_t* f, int32_t cap) {
+    int64_t* nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)cap);
+    ray_t**  nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*) * (size_t)cap);
+    if (!nk || !nv) {
+        if (nk) ray_sys_free(nk);
+        if (nv) ray_sys_free(nv);
+        return RAY_ERR_OOM;
+    }
+    memcpy(nk, f->keys, sizeof(int64_t) * (size_t)f->n);
+    memcpy(nv, f->vals, sizeof(ray_t*) * (size_t)f->n);
+    if (f->keys != f->keys_in) ray_sys_free(f->keys);
+    if (f->vals != f->vals_in) ray_sys_free(f->vals);
+    f->keys = nk; f->vals = nv; f->cap = cap;
+    return RAY_OK;
+}
+
+ray_err_t q_env_frame_push_slots(ray_t* tab, ray_t** args, int64_t nargs) {
+    const int64_t* t = ray_data(tab);
+    int64_t nparam = t[SLOT_NPARAM], nslot = t[SLOT_COUNT];
+    frame_t* f = frame_push(1);
+    if (!f) return RAY_ERR_LIMIT;
+    if (nslot > ENV_FRAME_INLINE && frame_reserve(f, (int32_t)nslot) != RAY_OK) {
+        q_env_frame_pop();
+        return RAY_ERR_OOM;
+    }
+    ray_t** v = f->vals;
+    if (RAY_UNLIKELY(t[SLOT_DUP])) {
+        const int64_t* last = t + SLOT_HDR + 2 * (t[SLOT_MASK] + 1);
+        memset(v, 0, sizeof(ray_t*) * (size_t)nslot);
+        for (int64_t i = 0; i < nargs; i++) slot_put(&v[last[i]], args[i]);
+        for (int64_t i = nparam; i < nslot; i++) slot_put(&v[last[i]], env_local_seed);
+    } else {
+        for (int64_t i = 0; i < nargs; i++) { ray_retain_inline(args[i]); v[i] = args[i]; }
+        for (int64_t i = nargs; i < nparam; i++) v[i] = NULL;
+        for (int64_t i = nparam; i < nslot; i++) { ray_retain_inline(env_local_seed); v[i] = env_local_seed; }
+    }
+    f->n = f->nslot = (int32_t)nslot;
+    f->tab = t;
     return RAY_OK;
 }
 
@@ -902,31 +1000,25 @@ static frame_t* local_frame(void) {
     return &g_frames[g_fview >= 0 && g_fview < g_fdepth - 1 ? g_fview : g_fdepth - 1];
 }
 
+static inline int32_t frame_find(const frame_t* f, int64_t sym) {
+    if (f->tab) {
+        int32_t s = slot_of(f->tab, sym);
+        if (s >= 0) return s;
+    }
+    for (int32_t i = f->nslot; i < f->n; i++)
+        if (f->keys[i] == sym) return i;
+    return -1;
+}
+
 ray_err_t q_env_local_set(int64_t sym, ray_t* val) {
     frame_t* f = local_frame();
     if (!f) return q_env_set(sym, val);
-    for (int32_t i = 0; i < f->n; i++) {
-        if (f->keys[i] != sym) continue;
-        ray_retain(val);
-        if (f->vals[i]) ray_release(f->vals[i]);
-        f->vals[i] = val;
+    int32_t at = frame_find(f, sym);
+    if (at >= 0) {
+        slot_put(&f->vals[at], val);
         return RAY_OK;
     }
-    if (f->n == f->cap) {
-        int32_t nc = f->cap * 2;
-        int64_t* nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)nc);
-        ray_t**  nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*) * (size_t)nc);
-        if (!nk || !nv) {
-            if (nk) ray_sys_free(nk);
-            if (nv) ray_sys_free(nv);
-            return RAY_ERR_OOM;
-        }
-        memcpy(nk, f->keys, sizeof(int64_t) * (size_t)f->n);
-        memcpy(nv, f->vals, sizeof(ray_t*) * (size_t)f->n);
-        if (f->keys != f->keys_in) ray_sys_free(f->keys);
-        if (f->vals != f->vals_in) ray_sys_free(f->vals);
-        f->keys = nk; f->vals = nv; f->cap = nc;
-    }
+    if (f->n == f->cap && frame_reserve(f, f->cap * 2) != RAY_OK) return RAY_ERR_OOM;
     f->keys[f->n] = sym;
     ray_retain_inline(val);
     f->vals[f->n] = val;
@@ -937,23 +1029,18 @@ ray_err_t q_env_local_set(int64_t sym, ray_t* val) {
 ray_t* q_env_local_get(int64_t sym) {
     frame_t* f = local_frame();
     if (!f) return NULL;
-    for (int32_t i = 0; i < f->n; i++)
-        if (f->keys[i] == sym) return f->vals[i];
-    return NULL;
+    int32_t at = frame_find(f, sym);
+    return at >= 0 ? f->vals[at] : NULL;
 }
-
-ray_err_t q_env_local_init(int64_t sym) { return q_env_local_set(sym, env_local_seed); }
 
 int q_env_local_take(int64_t sym, ray_t* cur) {
     frame_t* f = local_frame();
     if (!f || !cur) return 0;
-    for (int32_t i = 0; i < f->n; i++) {
-        if (f->keys[i] != sym || f->vals[i] != cur) continue;
-        f->vals[i] = RAY_NULL_OBJ;              /* the singleton is retain-free */
-        ray_release(cur);
-        return 1;
-    }
-    return 0;
+    int32_t at = frame_find(f, sym);
+    if (at < 0 || f->vals[at] != cur) return 0;
+    f->vals[at] = RAY_NULL_OBJ;                 /* the singleton is retain-free */
+    ray_release(cur);
+    return 1;
 }
 
 /* `skip_scopes` stops ABOVE the first lambda scope (a barrier frame): no local ever carries a dotted spelling
@@ -967,8 +1054,8 @@ static ray_t* frames_lookup_at(int64_t sym, int skip_scopes) {
     for (int32_t d = top; d >= g_ffloor; d--) {
         frame_t* f = &g_frames[d];
         if (skip_scopes && f->barrier) break;
-        for (int32_t i = 0; i < f->n; i++)
-            if (f->keys[i] == sym) return f->vals[i];
+        int32_t at = frame_find(f, sym);
+        if (at >= 0) return f->vals[at];
         for (int64_t i = 0, n = f->watch ? q_count(f->watch) : 0; i < n; i++)
             if (ray_vec_get_sym_id(f->watch, i) == sym) { g_watch_hits++; break; }
         if (f->barrier) break;
@@ -977,12 +1064,24 @@ static ray_t* frames_lookup_at(int64_t sym, int skip_scopes) {
 }
 
 void q_env_frame_watch(ray_t* names) {
-    if (g_fdepth > 0) g_frames[g_fdepth - 1].watch = names && names->type == RAY_SYM ? names : NULL;
+    if (g_fdepth > 0 && !g_frames[g_fdepth - 1].tab)
+        g_frames[g_fdepth - 1].watch = names && names->type == RAY_SYM ? names : NULL;
 }
 
 int64_t q_env_frame_watch_hits(void) { return g_watch_hits; }
 
-static ray_t* frames_lookup(int64_t sym) { return frames_lookup_at(sym, 0); }
+/* a running lambda's own frame answers by one probe, miss included: it is a barrier, and it holds nothing but its
+ * slots until a name is written beside them */
+static inline ray_t* frames_lookup(int64_t sym) {
+    if (g_fview == Q_ENV_FRAME_VIEW_OFF && g_fdepth > g_ffloor) {
+        const frame_t* f = &g_frames[g_fdepth - 1];
+        if (f->tab && f->n == f->nslot) {
+            int32_t s = slot_of(f->tab, sym);
+            return s >= 0 ? f->vals[s] : NULL;
+        }
+    }
+    return frames_lookup_at(sym, 0);
+}
 
 /* ---- resolution ---- */
 
@@ -1021,9 +1120,7 @@ static ray_t* walk_segs(ray_t* v, const env_name_t* e, int pos) {
     return v;
 }
 
-static ray_t* env_resolve(int64_t sym, int lib) {
-    ray_t* v = frames_lookup(sym);
-    if (v) { ray_retain_inline(v); return v; }
+static ray_t* env_resolve_global(int64_t sym, int lib) {
     env_name_t e;
     if (!env_name(sym, &e)) return NULL;
     if (e.kind == EN_ROOT) {
@@ -1039,7 +1136,8 @@ static ray_t* env_resolve(int64_t sym, int lib) {
     if (e.kind != EN_PLAIN) {
         base = ray_dict_probe_sym_borrowed(e.kind == EN_ABS ? env_ns : env_root, head);
     } else {
-        base = frames_lookup_at(head, e.n > 1);
+        /* an undotted name is its own head, which the caller already looked up */
+        base = e.n > 1 || head != sym ? frames_lookup_at(head, e.n > 1) : NULL;
         if (!base) {                                /* a global is BOUND to its context: no root search */
             ray_t* home = ENV_DEPTH ? ctx_home() : env_root;
             if (home) base = ray_dict_probe_sym_borrowed(home, head);
@@ -1053,11 +1151,16 @@ static ray_t* env_resolve(int64_t sym, int lib) {
         else r = walk_segs(base, &e, 1);
     }
     ray_t* miss = r || !lib ? NULL : env_lib_hook(sym, &e);
-    if (miss && !RAY_IS_ERR(miss)) { ray_release(miss); return env_resolve(sym, 0); }
+    if (miss && !RAY_IS_ERR(miss)) { ray_release(miss); return env_resolve_global(sym, 0); }
     return r ? r : miss;
 }
 
-ray_t* q_env_resolve(int64_t sym) { return env_resolve(sym, 1); }
+ray_t* q_env_resolve(int64_t sym) {
+    ray_t* v = frames_lookup(sym);
+    if (!v) return env_resolve_global(sym, 1);
+    ray_retain_inline(v);
+    return v;
+}
 
 /* ---- introspection: rosters and member listings ---- */
 

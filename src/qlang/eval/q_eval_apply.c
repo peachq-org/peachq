@@ -99,7 +99,7 @@ static ray_t* car_put(ray_t* c, int64_t i, ray_t* child) {
  * i64, locals symvec (q_eval_lambda_locals, params excluded), caret table i64vec
  * (the parser's node -> head-token offset pairs, NULL when none), slot patterns list (a destructured slot's pattern
  * tree, the generic null on a plain slot; NULL when no slot destructures), boot mark (non-NULL: parsed by the
- * always-on bootstrap)] — 5..7 are the
+ * always-on bootstrap), statement spans, the frame's name -> slot table (q_env_frame_slots_new)] — 5..7 are the
  * ref/value.md provenance slots, NULL until stamped: f/l by the parser
  * (q_eval_apply_lambda_origin), n by the first global assignment
  * (q_eval_apply_lambda_name).
@@ -107,7 +107,7 @@ static ray_t* car_put(ray_t* c, int64_t i, ray_t* child) {
  * globals belong to the namespace it was written in, not the one it is called
  * from (ref/value.md: the globals list of `.test.f` reads `` `test`d`e ``).
  * NULL slot = root. */
-enum { LAM_NAME = 5, LAM_FILE = 6, LAM_LINE = 7, LAM_LOCALS = 8, LAM_POS = 9, LAM_PATS = 10, LAM_BOOT = 11, LAM_SPANS = 12, LAM_SLOTS = 13 };
+enum { LAM_NAME = 5, LAM_FILE = 6, LAM_LINE = 7, LAM_LOCALS = 8, LAM_POS = 9, LAM_PATS = 10, LAM_BOOT = 11, LAM_SPANS = 12, LAM_SLOT_TABLE = 13, LAM_SLOTS = 14 };
 
 static void lam_local_add(int64_t sym, void* ctx) {
     ray_t** locals = ctx;
@@ -150,7 +150,8 @@ ray_t* q_eval_apply_lambda_new(ray_t* params, ray_t** body, int64_t nbody,
     ray_t* locals = q_eval_lambda_locals(params, b);
     for (int64_t i = 0, n = pats ? q_count(pats) : 0; i < n; i++)
         q_pattern_names(ray_list_get(pats, i), lam_local_add, &locals);
-    return car_put(c, LAM_LOCALS, locals);
+    c = car_put(c, LAM_LOCALS, locals);
+    return RAY_IS_ERR(c) ? c : car_put(c, LAM_SLOT_TABLE, q_env_frame_slots_new(params, locals));
 }
 
 static void owned_drop(ray_t* x) {
@@ -1346,17 +1347,9 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
     /* barrier frame: strictly-local resolution (function-notation.md) —
      * the body sees its params/locals and globals, never a caller frame */
     if (RAY_UNLIKELY(q_eval_stack_low())) { ray_release(binds); return q_err(QE_STACK); }
-    if (q_env_frame_push(1) != RAY_OK) { ray_release(binds); return q_err(QE_STACK); }
-    for (int64_t i = 0; i < n; i++)
-        q_env_local_set(ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs), args[i]);   /* retains */
-    /* every parse-time local starts as () (function-notation.md:155); the builder excluded the params, so none is
-     * re-seeded.  All-or-nothing: a half-seeded frame would let a local fall through to the global */
-    ray_t* locals = c[LAM_LOCALS];
-    int64_t nl = locals ? q_count(locals) : 0;
-    ray_err_t se = RAY_OK;
-    for (int64_t i = 0; i < nl && se == RAY_OK; i++)
-        se = q_env_local_init(ray_read_sym(ray_data(locals), i, RAY_SYM, locals->attrs));
-    if (se != RAY_OK) { q_env_frame_pop(); ray_release(binds); return q_err(QE_WSFULL); }
+    /* every local starts as () (function-notation.md:155) or the call fails: one left unseeded would read the global */
+    ray_err_t pe = q_env_frame_push_slots(c[LAM_SLOT_TABLE], args, n);
+    if (pe != RAY_OK) { ray_release(binds); return q_err(pe == RAY_ERR_LIMIT ? QE_STACK : QE_WSFULL); }
     for (int64_t i = 0, nb = binds ? q_count(binds) : 0; i < nb; i += 2) {
         ray_t** b = (ray_t**)ray_data(binds);
         if (q_env_local_set(b[i]->i64, b[i + 1]) != RAY_OK) { q_env_frame_pop(); ray_release(binds); return q_err(QE_WSFULL); }
