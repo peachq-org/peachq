@@ -247,8 +247,8 @@ static int64_t acc_rank(ray_t* fv) {
 }
 
 /* The manifest mono column: `f/` of a registered dyad IS its aggregate kernel
- * — `+/` joins the DAG as OP_SUM where a naive fold would materialize and go
- * scalar.  `\` reads its OWN column: `,` reduces to raze and scans to nothing,
+ * — `+/` is `sum`, one threaded reduction, where a naive fold would go item by
+ * item.  `\` reads its OWN column: `,` reduces to raze and scans to nothing,
  * so no spelling rule derives one from the other. */
 static const char* acc_mono_name(const q_op_t* frow, int keep) {
     return !frow ? NULL : (keep ? frow->mono_scan : frow->mono);
