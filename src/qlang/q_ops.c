@@ -625,6 +625,17 @@ const q_op_t* q_ops_table(int* n) {
     return Q_OPS;
 }
 
+q_family_t q_ops_family_of(const char* family) {
+    static const char* const names[] = {
+        [Q_FAM_ATOMIC] = "atomic", [Q_FAM_MAP] = "map", [Q_FAM_AGGREGATE] = "aggregate", [Q_FAM_INDEX] = "index",
+        [Q_FAM_ROWID] = "rowid", [Q_FAM_STRUCTURAL] = "structural", [Q_FAM_IRREGULAR] = "irregular",
+        [Q_FAM_NONE] = "none",
+    };
+    for (int f = Q_FAM_ATOMIC; family && f <= Q_FAM_NONE; f++)
+        if (!strcmp(family, names[f])) return (q_family_t)f;
+    return Q_FAM_UNSET;
+}
+
 int q_lex_is_kw_infix(const char* s, int len) {
     const q_op_t* r = q_ops_find(s, len);
     return r && r->lex == QLEX_KW && r->dyad.kind != QK_NONE;

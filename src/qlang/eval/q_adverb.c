@@ -280,7 +280,7 @@ static ray_t* acc_unary(ray_t* fv, const q_op_t* frow, ray_t* x, int keep) {
     ray_t* mv = acc_mono(frow, keep, &mrow);
     /* non-empty boxed lists take the native fold — the aggregate and running wrappers' boxed arms ride base call_fn plumbing
      * (finding 5).  `,`'s mono is the one structural row, and raze is the fold itself, so it takes them too */
-    int structural = mv && strcmp(mrow->family, "structural") == 0;
+    int structural = mv && q_registry_family(mrow) == Q_FAM_STRUCTURAL;
     if (mv && x->type == RAY_LIST && q_count(x) && !structural) mv = NULL;
     ray_t* r;
     /* raze owns its empties: `(,/)""` is `""` (owner 2026-10-04), so `,`'s identity `()` must not answer first */

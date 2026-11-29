@@ -886,7 +886,7 @@ static int by_is_agg(ray_t* x, ray_t* t, int lambda) {
     if (n < 2 || n > 3 || !e[0]) return 0;
     const q_op_t* row = e[0]->type == (n == 2 ? RAY_UNARY : RAY_BINARY)
                             ? q_registry_row_of(e[0], n == 2 ? Q_MONADIC : Q_DYADIC) : NULL;
-    if (!(row && row->family && strcmp(row->family, "aggregate") == 0) &&
+    if (q_registry_family(row) != Q_FAM_AGGREGATE &&
         !(n == 2 && e[0] == q_registry_lookup_name("count", 5, Q_MONADIC)) &&
         !(n == 2 && lambda && q_eval_apply_carrier_kind(e[0]) == Q_EVAL_CAR_LAMBDA && e[1] && e[1]->type == -RAY_SYM &&
           by_col_name(e[1]->i64, t)))
@@ -1940,7 +1940,7 @@ static ray_t* fby_grouped(ray_t* x, ray_t* y) {
     int cnt = f && f == q_registry_lookup_name("count", 5, Q_MONADIC);
     const q_op_t* row = f && f->type == RAY_UNARY ? q_registry_row_of(f, Q_MONADIC) : NULL;
     if (!d || !(ray_is_vec(d) || (cnt && (d->type == RAY_LIST || q_type_is_table(d)))) ||
-        !(cnt || (row && row->family && strcmp(row->family, "aggregate") == 0)) ||
+        !(cnt || q_registry_family(row) == Q_FAM_AGGREGATE) ||
         !m || q_count(d) != m || !((ray_is_vec(y) && y->type != RAY_STR) || q_type_is_table(y)))
         return NULL;
     ray_t *gid = NULL, *rows = NULL, *lens = NULL, *gidxs = NULL;
@@ -1998,8 +1998,8 @@ static int fby_pure(ray_t* t, ray_t* tbl) {
     if (n < 2) return 0;
     const q_op_t* row = n <= 3 && e[0] && (e[0]->type == RAY_UNARY || e[0]->type == RAY_BINARY)
                             ? q_registry_row_of(e[0], n == 2 ? Q_MONADIC : Q_DYADIC) : NULL;
-    if (!(row && row->family && (strcmp(row->family, "atomic") == 0 || strcmp(row->family, "aggregate") == 0)))
-        return 0;
+    q_family_t fam = q_registry_family(row);
+    if (fam != Q_FAM_ATOMIC && fam != Q_FAM_AGGREGATE) return 0;
     for (int64_t k = 1; k < n; k++)
         if (!fby_pure(e[k], tbl)) return 0;
     return 1;

@@ -106,6 +106,7 @@ static int        g_val_used = 0;
 static const q_op_t* g_ops_base;
 static int           g_ops_n;
 static int16_t       g_row_ent[REG_ROW_CAP][3];
+static uint8_t       g_row_fam[REG_ROW_CAP];
 
 /* the values that are a composition, projection or derived function, by carrier kind, scanned on every such
  * construction (q_registry_intern_carrier): head is the primitive at slot 0, which a match must share, else NULL */
@@ -179,6 +180,10 @@ static void idx_add_entry(int idx) {
     s->ent[e->valence] = (int16_t)idx;
     if (!e->alias_of) {   /* a QK_ALIAS name must not blank the target's verdict */
         val_slot_t* v = val_slot(e->value, e->valence, 1);
+        /* hof_row (q_eval_apply.c) probes only boot lambdas for a keyword-HOF row */
+        assert(!(e->valence == Q_DYADIC && e->row->adverb_hof && e->row->lex == QLEX_KW) ||
+               q_eval_apply_carrier_kind(e->value) != Q_EVAL_CAR_LAMBDA ||
+               q_eval_apply_lambda_is_boot((ray_t*)e->value));
         if (!v->aliased && !v->row) v->row = e->row;
         else if (v->row && v->row != e->row) {
             const q_op_t* keep = row_prefer(v->row, e->row, e->valence);
@@ -526,6 +531,7 @@ ray_err_t q_registry_init(void) {
     idx_reset();
     g_ops_base = ops;
     g_ops_n    = n;
+    for (int i = 0; i < n; i++) g_row_fam[i] = (uint8_t)q_ops_family_of(ops[i].family);
     /* internal (spelling-less) specials — ONE build loop over SPECIALS[]; the
      * failed-build error path is written once (RAY_FN_Q_LOWER stamped here). */
     for (int s = 0; s < SPEC_N; s++) {
@@ -768,6 +774,13 @@ ray_t* q_registry_kdb_op_value(int code, q_valence_t valence) {
 const q_op_t* q_registry_row_of(const ray_t* value, q_valence_t valence) {
     val_slot_t* s = val_slot(value, valence, 0);
     return s ? s->row : NULL;
+}
+
+q_family_t q_registry_family(const q_op_t* row) {
+    uintptr_t p = (uintptr_t)row, b = (uintptr_t)g_ops_base, off = p - b;
+    if (!row || !g_ops_base || p < b || off >= (uintptr_t)g_ops_n * sizeof *row || off % sizeof *row)
+        return Q_FAM_UNSET;
+    return (q_family_t)g_row_fam[off / sizeof *row];
 }
 
 const q_op_t* q_registry_operand_row(const ray_t* value) {
