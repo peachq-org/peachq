@@ -51,7 +51,7 @@ struct ray_pool {
     ray_thread_t*       threads;       /* worker thread handles [n_workers] */
     uint32_t           n_workers;     /* number of background threads */
     _Atomic(uint32_t)  n_active;      /* workers admitted at once, <= n_workers (q `\s`) */
-    _Atomic(uint32_t)  n_running;     /* workers admitted now */
+    _Atomic(uint32_t)  n_running;     /* workers admitted now, plus a late wake-up until it is turned away */
     _Atomic(uint32_t)  shutdown;
 
     /* SPMC task ring (single producer = main, multi consumer = workers + main).
@@ -95,6 +95,10 @@ ray_err_t ray_pool_create(ray_pool_t* pool, uint32_t n_workers);
 
 /* Shutdown and free all resources */
 void ray_pool_free(ray_pool_t* pool);
+
+/* Admit n of the workers at once (q `\s`; clamped to n_workers).  0 parks them all: every dispatch then runs on its
+ * caller alone, as in a pool created with no workers.  Call between dispatches, from the dispatching thread. */
+void ray_pool_admit(ray_pool_t* pool, uint32_t n);
 
 /* Dispatch fn over [0, total_elems) partitioned into morsel-sized tasks.
  * Blocks until all tasks complete. Main thread participates as worker 0. */
