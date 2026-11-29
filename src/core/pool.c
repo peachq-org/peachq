@@ -89,9 +89,9 @@ static void worker_loop(void* arg) {
         if (atomic_load_explicit(&pool->shutdown, memory_order_acquire))
             break;
 
-        /* A surplus wake-up must not raise concurrency past `\s`: leftover tokens outlive a short dispatch. */
-        if (atomic_fetch_add_explicit(&pool->n_running, 1, memory_order_acq_rel)
-                >= atomic_load_explicit(&pool->n_active, memory_order_relaxed)) {
+        /* A surplus wake-up must not raise concurrency past `\s`: leftover tokens outlive a short dispatch.
+         * Sequentially consistent, as ray_pool_admit's pair is: one of the two sees the other's write. */
+        if (atomic_fetch_add(&pool->n_running, 1) >= atomic_load(&pool->n_active)) {
             atomic_fetch_sub_explicit(&pool->n_running, 1, memory_order_acq_rel);
             continue;
         }
@@ -235,6 +235,13 @@ void ray_pool_free(ray_pool_t* pool) {
     ray_sem_destroy(&pool->work_ready);
     ray_sys_free(pool->tasks);
     memset(pool, 0, sizeof(*pool));
+}
+
+/* A worker admitted under the old count, woken late by a surplus token, has left before this returns: after
+ * admitting 0 no worker runs a task until workers are admitted again. */
+void ray_pool_admit(ray_pool_t* pool, uint32_t n) {
+    atomic_store(&pool->n_active, n < pool->n_workers ? n : pool->n_workers);
+    while (atomic_load(&pool->n_running) > 0) sched_yield();
 }
 
 /* --------------------------------------------------------------------------

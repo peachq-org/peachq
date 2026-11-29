@@ -1028,10 +1028,10 @@ static ray_t* h_e(const char* arg, size_t alen) {
 /* `\s` — secondary threads ARE the worker pool (owner ruling 2026-09-25): the launcher applies `-s N` as `\s N` while
  * g_launching is set, which sizes the pool, and its worker count is the ceiling `\s 0N` shows (`0W` = all cores but
  * one).  Later `\s N` lets N of those workers run at once — never a destroy + re-init, since a worker's heap dies
- * with its thread while values it allocated live on — and refuses a count past the ceiling, or 0 while workers exist:
- * switching between single- and multi-threaded is not designed yet.  A negative N (processes, .z.pd) is only
- * recorded for `\s` to report: it starts no threads, so until process peach exists peach runs in this process; at
- * runtime it is refused while worker threads exist. */
+ * with its thread while values it allocated live on — and refuses a count past the ceiling.  `\s 0` parks them all:
+ * every kernel then runs on the main thread, as in a process started without `-s`, until a later `\s N` re-admits
+ * them.  A negative N (processes, .z.pd) is only recorded for `\s` to report: it starts no threads, so until process
+ * peach exists peach runs in this process; at runtime it is refused while worker threads exist. */
 static ray_t* h_s(const char* arg, size_t alen) {
     ray_pool_t* pool = ray_pool_get();
     if (!pool) return q_err(QE_OOM);
@@ -1045,9 +1045,9 @@ static ray_t* h_s(const char* arg, size_t alen) {
         if (v > UINT32_MAX) return q_err(QE_THREADS);
         ray_pool_destroy();
         if (ray_pool_init(v < 0 ? 0 : (uint32_t)v) != RAY_OK) return q_err(QE_THREADS);
-    } else if (v < 0 ? pool->n_workers > 0 : (v > pool->n_workers || (v == 0 && pool->n_workers > 0)))
+    } else if (v < 0 ? pool->n_workers > 0 : v > pool->n_workers)
         return q_err(QE_THREADS);
-    if (v >= 0) pool->n_active = (uint32_t)v;
+    if (v >= 0) ray_pool_admit(pool, (uint32_t)v);
     g_s_procs = v < 0 ? (int32_t)v : 0;
     return NULL;
 }

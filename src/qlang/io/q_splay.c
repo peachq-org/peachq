@@ -22,7 +22,7 @@
 #include "qlang/eval/q_eval.h"       /* q_eval_apply_call_name — the partitioned database's q functions */
 #include "table/sym.h"               /* ray_sym_intern_runtime, ray_sym_str */
 #include "mem/heap.h"                /* attrs + ray_free_set_mapped_fn */
-#include "core/pool.h"               /* ray_pool_get — are the kernels' worker threads admitted (`\s`)? */
+#include "core/pool.h"               /* ray_pool_get — does the process have kernel worker threads (`-s`)? */
 #include "ops/idxop.h"               /* ray_index_set_maker / _torn — a p# index is built on its first use */
 #include <assert.h>
 #include <stdlib.h>
@@ -753,13 +753,13 @@ static ray_t* splay_zip(ray_t* path, const q_wf_colhdr* h) {
 /* does this file map (a region), or is it read to the heap? */
 static int splay_maps(const q_wf_colhdr* h) {
     ray_pool_t* pool = h->mappable && h->zipped ? ray_pool_get() : NULL;
-    return h->mappable && !(pool && pool->n_active > 0);
+    return h->mappable && !(pool && pool->n_workers > 0);   /* not n_active: the region outlives a `\s 0` */
 }
 
 /* THE first use of a file's bytes, for a splayed column and a vector file alike — the lanes: a map, a zip region
  * with block 0 inflated, or a decode (nested, string, symbol and 32-bit enum files).  The zip region is one
- * thread's: with worker threads admitted (`\s`) a kernel's second thread would read a block the first is still
- * filling, so a compressed file is decoded whole then. */
+ * thread's: in a process with worker threads (`-s`, parked by `\s 0` or not) a kernel's second thread would read a
+ * block the first is still filling, so a compressed file is decoded whole then. */
 static ray_t* splay_read(ray_t* path, const q_wf_colhdr* h) {
     if (splay_maps(h)) return h->zipped ? splay_zip(path, h) : splay_map(ray_str_ptr(path), h);
     ray_t* v = q_wirefile_read_column(path);
