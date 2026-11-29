@@ -13,6 +13,7 @@
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — all/any apply min/max */
 #include "lang/eval.h"     /* ray_sum_fn, ray_avg_fn, ray_mul_fn, ray_first_fn, ray_last_fn — engine arms */
 #include "lang/internal.h" /* atomic_map_binary, make_f64, is_list, is_numeric, as_f64 */
+#include "ops/agg_reduce.h" /* ray_reduce_vec — prd of a vector */
 #include <math.h>          /* isnan, sqrt — sentinel-null discipline, mdev/cov */
 #include <string.h>        /* memcpy — the width-generic scan store */
 
@@ -251,23 +252,7 @@ ray_t* q_prd_wrap(ray_t* x) {
     }
     if (!q_vec_is_num(x))
         return q_err(QE_TYPE);
-    int64_t n = q_count(x);
-    if (q_vec_is_float(x)) {
-        double acc = 1;
-        for (int64_t i = 0; i < n; i++) {
-            int nu; double v = q_velem_f(x, i, &nu);
-            if (!nu) acc *= v;                         /* nulls are 1s */
-        }
-        /* e in, e out (ref/prd.md) — width test, same axis as runscan_store_f */
-        if (ray_elem_size(x->type) == 4) return ray_f32((float)acc);
-        return make_f64(acc);
-    }
-    int64_t acc = 1;
-    for (int64_t i = 0; i < n; i++) {
-        int nu; double v = q_velem_f(x, i, &nu);
-        if (!nu) acc = (int64_t)((uint64_t)acc * (uint64_t)(int64_t)v);
-    }
-    return make_typed_int((int8_t)-agg_sum_type(x->type), acc);
+    return ray_reduce_vec(OP_PROD, x);
 }
 
 /* q `x wavg y` — weighted average (sum x*y) % sum x, pairs where EITHER side

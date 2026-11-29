@@ -229,7 +229,7 @@ static const agg_vtable_t AVG_F64 = {
     .merge = avg_f64_merge, .finalize = avg_f64_final,
 };
 
-/* ---- variance family, I64 (sumsq as int64 unsigned-wrap; formula as exec_reduction) -- */
+/* ---- variance family, I64 (sumsq as int64 unsigned-wrap; formula as reduction_result) -- */
 typedef struct { double sum; int64_t sumsq; int64_t cnt; } var_i64_state;
 static void var_i64_init(void* s) { var_i64_state* st = s; st->sum = 0; st->sumsq = 0; st->cnt = 0; }
 static void var_i64_update(void* base, size_t stride, const uint32_t* gids,

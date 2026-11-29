@@ -23,7 +23,8 @@
 
 #include "lang/internal.h"
 #include "ops/ops.h"
-#include "ops/internal.h"   /* exec_reduction — the eager vector aggregates */
+#include "ops/internal.h"
+#include "ops/agg_reduce.h" /* ray_reduce_vec — the eager vector aggregates */
 #include "ops/idxop.h"   /* RAY_IDX_CHUNK_ZONE fast path for min/max */
 #include "ops/agg_acc.h" /* ray_valid_t — the in-line sentinel test the parted lanes share with the engine */
 #include "ops/hash.h"    /* ray_hash_bytes — wide (STR) group-key hashing */
@@ -207,36 +208,6 @@ static ray_t* agg_parted_minmax(ray_t* x, int want_max) {
     return make_typed_int((int8_t)-base, best_i);
 }
 
-/* Flat F32 min/max: e keeps its width (ref/min.md, ref/max.md); starting at
- * the ±inf identity makes the empty/all-null result the real ±infinity for free. */
-static ray_t* agg_flat_f32_minmax(ray_t* x, int want_max) {
-    const float* d = (const float*)ray_data(x);
-    double best = want_max ? -INFINITY : INFINITY;
-    for (int64_t i = 0; i < x->len; i++) {
-        double v = d[i];
-        if (!isnan(v) && (want_max ? v > best : v < best)) best = v;
-    }
-    return ray_f32((float)best);
-}
-
-static ray_t* sum_result(int8_t in_type, int64_t sum) {
-    int8_t t = agg_sum_type(in_type);
-    return agg_sum_overflows(t, sum) ? ray_typed_null(-RAY_I32) : make_typed_int((int8_t)-t, sum);
-}
-
-/* The flat sum of a sentinel type.  A null is not branched round: every cell is added and the nulls counted beside
- * it, then their sentinels taken back out (exact: the arithmetic wraps), so a column whose flag only says "may hold
- * nulls" (every mapped one) sums at the plain loop's speed. */
-#define AGG_SUM_LIVE(T, SENT, x, has_nulls, sum) do { \
-        const T* d = (const T*)ray_data(x); \
-        int64_t n_ = (x)->len; \
-        if (has_nulls) { \
-            uint64_t all = 0, nulls = 0; \
-            for (int64_t i = 0; i < n_; i++) { all += (uint64_t)(int64_t)d[i]; nulls += d[i] == (T)(SENT); } \
-            sum = (int64_t)(all - nulls * (uint64_t)(int64_t)(T)(SENT)); \
-        } else { for (int64_t i = 0; i < n_; i++) sum += d[i]; } \
-    } while (0)
-
 ray_t* ray_sum_fn(ray_t* x) {
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_SUM);
     if (RAY_IS_PARTED(x->type)) return agg_parted_sum(x);
@@ -245,57 +216,7 @@ ray_t* ray_sum_fn(ray_t* x) {
         /* Canonical admission: numeric + TIME (duration); DATE/TIMESTAMP are
          * absolute points and SYM/STR/GUID are non-numeric → type error. */
         if (!agg_type_admitted(OP_SUM, x->type)) return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(x->type));
-        /* F32 keeps its width (ref/sum.md: domain e -> range e) — like every
-         * other narrow type it rides the flat path, not the DAG.  Accumulating
-         * in double then narrowing once is deliberate (better error than a
-         * float accumulator); unverifiable against kdb, do not "correct" it. */
-        if (x->type == RAY_F32) {
-            const float* d = (const float*)ray_data(x);
-            double s = 0.0;
-            for (int64_t i = 0; i < x->len; i++) if (!isnan(d[i])) s += d[i];
-            return ray_f32((float)s);
-        }
-        /* Narrow/temporal types need specific return constructors that the
-         * DAG executor doesn't provide — use scalar path for these. */
-        if (x->type == RAY_I32 || x->type == RAY_I16 || ray_is_bytelike(x->type) ||
-            x->type == RAY_BOOL ||
-            x->type == RAY_TIME || x->type == RAY_TIMESTAMP ||
-            x->type == RAY_MINUTE || x->type == RAY_SECOND ||
-            x->type == RAY_TIMESPAN) {
-            int64_t n = x->len;
-            bool has_nulls = (x->attrs & RAY_ATTR_HAS_NULLS) != 0;
-            int64_t sum = 0;
-            if (x->type == RAY_BOOL) {
-                uint8_t* d = (uint8_t*)ray_data(x);
-                for (int64_t i = 0; i < n; i++) sum += d[i] != 0;
-                return sum_result(x->type, sum);
-            } else if (x->type == RAY_I32) {
-                AGG_SUM_LIVE(int32_t, NULL_I32, x, has_nulls, sum);
-                return sum_result(x->type, sum);
-            } else if (x->type == RAY_I16) {
-                AGG_SUM_LIVE(int16_t, NULL_I16, x, has_nulls, sum);
-                return sum_result(x->type, sum);
-            } else if (ray_is_bytelike(x->type)) {
-                uint8_t* d = (uint8_t*)ray_data(x);
-                for (int64_t i = 0; i < n; i++) sum += d[i];   /* a byte has no null */
-                return sum_result(x->type, sum);
-            } else if (x->type == RAY_TIME) {
-                AGG_SUM_LIVE(int32_t, NULL_I32, x, has_nulls, sum);
-                return ray_time(sum);
-            } else if (x->type == RAY_MINUTE || x->type == RAY_SECOND) {
-                /* duration sums keep the type (the TIME rule; kdb sums
-                 * durations — OP_SUM admits them, absolute types reject). */
-                AGG_SUM_LIVE(int32_t, NULL_I32, x, has_nulls, sum);
-                return x->type == RAY_MINUTE ? ray_minute(sum) : ray_second(sum);
-            } else if (x->type == RAY_TIMESPAN) {
-                AGG_SUM_LIVE(int64_t, NULL_I64, x, has_nulls, sum);
-                return ray_timespan(sum);
-            } else {
-                AGG_SUM_LIVE(int64_t, NULL_I64, x, has_nulls, sum);
-                return ray_timestamp(sum);
-            }
-        }
-        return exec_reduction(NULL, &(ray_op_t){ .opcode = OP_SUM }, x);
+        return ray_reduce_vec(OP_SUM, x);
     }
     if (!is_list(x)) return ray_error("type", "sum expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -346,16 +267,7 @@ ray_t* ray_avg_fn(ray_t* x) {
         /* Canonical admission: numeric + temporal (→ F64); SYM/STR/GUID are
          * non-numeric → type error (the DAG path otherwise averaged raw ids). */
         if (!agg_type_admitted(OP_AVG, x->type)) return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(x->type));
-        /* F32 widens (ref/avg.md: domain e -> range f) on the flat path. */
-        if (x->type == RAY_F32) {
-            const float* d = (const float*)ray_data(x);
-            double s = 0.0;
-            int64_t cnt = 0;
-            for (int64_t i = 0; i < x->len; i++) if (!isnan(d[i])) { s += d[i]; cnt++; }
-            if (cnt == 0) return ray_typed_null(-RAY_F64);
-            return make_f64(s / (double)cnt);
-        }
-        return exec_reduction(NULL, &(ray_op_t){ .opcode = OP_AVG }, x);
+        return ray_reduce_vec(OP_AVG, x);
     }
     if (!is_list(x)) return ray_error("type", "avg expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -418,8 +330,7 @@ ray_t* ray_min_fn(ray_t* x) {
                 }
             }
         }
-        if (x->type == RAY_F32) return agg_flat_f32_minmax(x, 0);
-        return exec_reduction(NULL, &(ray_op_t){ .opcode = OP_MIN }, x);
+        return ray_reduce_vec(OP_MIN, x);
     }
     if (!is_list(x)) return ray_error("type", "min expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -482,8 +393,7 @@ ray_t* ray_max_fn(ray_t* x) {
                 }
             }
         }
-        if (x->type == RAY_F32) return agg_flat_f32_minmax(x, 1);
-        return exec_reduction(NULL, &(ray_op_t){ .opcode = OP_MAX }, x);
+        return ray_reduce_vec(OP_MAX, x);
     }
     if (!is_list(x)) return ray_error("type", "max expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -504,7 +414,7 @@ ray_t* ray_max_fn(ray_t* x) {
 }
 
 /* f — one of the four aggregates above — of each RUN of the vector x (run j is the lens[j] items after run j-1), as
- * an owned LIST of n atoms.  NULL: f, or a type f does not answer by exec_reduction's serial scan alone. */
+ * an owned LIST of n atoms.  NULL: f, or a type f does not answer by one scan of the run alone. */
 ray_t* ray_agg_runs(ray_unary_fn f, ray_t* x, const int64_t* lens, int64_t n) {
     uint16_t op = f == ray_sum_fn ? OP_SUM : f == ray_avg_fn ? OP_AVG : f == ray_min_fn ? OP_MIN : f == ray_max_fn ? OP_MAX : 0;
     int extreme = op == OP_MIN || op == OP_MAX;
@@ -513,7 +423,7 @@ ray_t* ray_agg_runs(ray_unary_fn f, ray_t* x, const int64_t* lens, int64_t n) {
     if (x->type != RAY_I64 && x->type != RAY_F64 &&
         !(extreme && (x->type == RAY_I32 || x->type == RAY_I16 || RAY_IS_TEMPORAL(x->type))))
         return NULL;
-    return exec_reduction_runs(&(ray_op_t){ .opcode = op }, x, lens, n);
+    return ray_reduce_runs(op, x, lens, n);
 }
 
 ray_t* ray_first_fn(ray_t* x) {
