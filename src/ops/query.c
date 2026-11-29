@@ -3510,7 +3510,7 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
                         st == RAY_F64  || RAY_IS_TEMPORAL32(st) ||
                         st == RAY_TIMESTAMP || RAY_IS_SYM(st));
         ray_pool_t* pool = ray_pool_get();
-        if (flat_ok && pool && ray_pool_total_workers(pool) >= 2 && n_groups >= 4) {
+        if (flat_ok && pool && ray_pool_admitted_total(pool) >= 2 && n_groups >= 4) {
             /* SYM distinct values per group are bounded by domain_count, so a
              * per-group HT sized 2*cnt (the group's ROW count) is wasteful — a
              * huge low-card group builds a multi-MB cache-busting table to find
@@ -9016,7 +9016,7 @@ by_dict_done:
                                     if (cc >= 0 && cc < cd.n_distinct) code_to_gid[cc] = (int32_t)gi;
                                 }
                                 ray_pool_t* dg_pool = ray_pool_get();
-                                if (dg_pool && nrows >= ray_pardbg_min(200000) && ray_pool_total_workers(dg_pool) >= 2) {
+                                if (dg_pool && nrows >= ray_pardbg_min(200000) && ray_pool_admitted_total(dg_pool) >= 2) {
                                     dictgid_ctx_t dctx = { scan_codes, code_to_gid, cd.n_distinct, row_gid };
                                     ray_pool_dispatch(dg_pool, dictgid_fn, &dctx, nrows);
                                 } else {
@@ -9077,7 +9077,7 @@ by_dict_done:
                      * workers need no synchronisation (mirrors the int path). */
                     ray_pool_t* str_pool = ray_pool_get();
                     if (str_pool && nrows >= ray_pardbg_min(200000) &&
-                        ray_pool_total_workers(str_pool) >= 2) {
+                        ray_pool_admitted_total(str_pool) >= 2) {
                         rgid_probe_str_ctx_t spctx = {
                             .slot_gid_p1 = slot_gid_p1,
                             .mask        = mask,
@@ -9183,7 +9183,7 @@ by_dict_done:
                      * overhead — the hash is read-only at this point so
                      * workers don't need to synchronise. */
                     ray_pool_t* pool = ray_pool_get();
-                    if (pool && nrows >= ray_pardbg_min(200000) && ray_pool_total_workers(pool) >= 2) {
+                    if (pool && nrows >= ray_pardbg_min(200000) && ray_pool_admitted_total(pool) >= 2) {
                         rgid_probe_ctx_t pctx = {
                             .hk_keys       = hk_keys,
                             .hk_gid_p1     = use_i64_gid ? NULL : hk_gid_p1,
@@ -9328,7 +9328,7 @@ by_dict_done:
                     int64_t total = 0;
                     int parallel_idx_done = 0;
                     if (idx_pool && nrows >= ray_pardbg_min(200000) &&
-                        ray_pool_total_workers(idx_pool) >= 2 &&
+                        ray_pool_admitted_total(idx_pool) >= 2 &&
                         n_groups > 0 && n_groups <= 65536)
                     {
                         int64_t grain = ray_pardbg_task_grain();

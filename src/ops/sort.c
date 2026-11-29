@@ -443,7 +443,7 @@ int64_t* radix_sort_run(ray_pool_t* pool,
                                 uint64_t* keys_tmp, int64_t* idx_tmp,
                                 int64_t n, uint8_t n_bytes,
                                 uint64_t** sorted_keys_out) {
-    uint32_t n_tasks = pool ? ray_pool_total_workers(pool) : 1;
+    uint32_t n_tasks = pool ? ray_pool_admitted_total(pool) : 1;
     if (n_tasks < 1) n_tasks = 1;
 
     ray_t *hist_hdr = NULL, *off_hdr = NULL;
@@ -579,7 +579,7 @@ static void packed_scatter_fn(void* arg, uint32_t wid, int64_t start, int64_t en
 uint64_t* packed_radix_sort_run(ray_pool_t* pool,
                                          uint64_t* data, uint64_t* tmp,
                                          int64_t n, uint8_t n_bytes) {
-    uint32_t n_tasks = pool ? ray_pool_total_workers(pool) : 1;
+    uint32_t n_tasks = pool ? ray_pool_admitted_total(pool) : 1;
     if (n_tasks < 1) n_tasks = 1;
 
     ray_t *hist_hdr = NULL, *off_hdr = NULL;
@@ -835,7 +835,7 @@ int64_t* msd_radix_sort_run(ray_pool_t* pool,
                                n, n_bytes, sorted_keys_out);
     }
 
-    uint32_t n_tasks = pool ? ray_pool_total_workers(pool) : 1;
+    uint32_t n_tasks = pool ? ray_pool_admitted_total(pool) : 1;
     if (n_tasks < 1) n_tasks = 1;
 
     /* Allocate histogram and offsets for MSD pass */
@@ -967,10 +967,10 @@ static void packed_pass(const uint64_t* src, uint64_t* dst, int64_t n,
     }
 }
 
-/* True when one worker sorts n rows: the pool is skipped below its dispatch threshold, or has no second worker. */
+/* True when one worker sorts n rows: the pool is skipped below its dispatch threshold, or admits no second worker. */
 static bool sort_is_serial(int64_t n) {
     ray_pool_t* pool = n >= ray_pardbg_min(SMALL_POOL_THRESHOLD) ? ray_pool_get() : NULL;
-    return !pool || ray_pool_total_workers(pool) < 2;
+    return !pool || ray_pool_admitted_total(pool) < 2;
 }
 
 /* idx receives the stable ascending grade of keys[0..n).  False = out of memory, idx undefined. */
@@ -1920,7 +1920,7 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                     strsort_aflag(keys, n_live, /*bp=*/0, parts_bytes,
                                   /*base_offset=*/0, elems, pool, parts);
                 } else {
-                    uint32_t n_tasks = ray_pool_total_workers(pool_p);
+                    uint32_t n_tasks = ray_pool_admitted_total(pool_p);
                     if (n_tasks < 1) n_tasks = 1;
 
                     ray_t* hist_hdr = NULL;
@@ -3011,7 +3011,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
             sort_insertion(&cmp_ctx, indices, nrows);
         } else {
             ray_pool_t* pool = ray_pool_get();
-            uint32_t n_workers = pool ? ray_pool_total_workers(pool) : 1;
+            uint32_t n_workers = pool ? ray_pool_admitted_total(pool) : 1;
 
             ray_t* tmp_hdr;
             int64_t* tmp = (int64_t*)scratch_alloc(&tmp_hdr,

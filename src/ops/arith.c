@@ -603,7 +603,7 @@ ray_t* ray_xbar_fn(ray_t* col, ray_t* bucket) {
         }
 
         ray_pool_t* pool = ray_pool_get();
-        if (pool && n >= ray_pardbg_min(200000) && ray_pool_total_workers(pool) >= 2) {
+        if (pool && n >= ray_pardbg_min(200000) && ray_pool_admitted_total(pool) >= 2) {
             xbar_par_ctx_t ctx = {
                 .out_type = out_type,
                 .in       = ray_data(col),

@@ -306,7 +306,7 @@ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     }
 
     uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
-    if (n_wake) ray_pardbg_count(n_tasks);
+    ray_pardbg_count(n_tasks, n_wake, pool->n_workers);
 
     /* pending must be visible before the window opens; the task_limit
      * store-release publishes the ring fill AND pending to claimers. */
@@ -406,7 +406,7 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     }
 
     uint32_t n_wake = atomic_load_explicit(&pool->n_active, memory_order_relaxed);
-    if (n_wake) ray_pardbg_count(n_tasks);
+    ray_pardbg_count(n_tasks, n_wake, pool->n_workers);
 
     atomic_store_explicit(&pool->pending, n_tasks, memory_order_relaxed);
     atomic_store_explicit(&pool->task_limit, base + n_tasks, memory_order_release);

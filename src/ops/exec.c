@@ -416,7 +416,7 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
 
     /* Partition by SOURCE range — indices can reference any row in [0, src_rows) */
     int64_t n_parts = (src_rows + PG_BSIZE - 1) >> PG_BSHIFT;
-    uint32_t nw = ray_pool_total_workers(pool);
+    uint32_t nw = ray_pool_admitted_total(pool);
 
     /* Allocate routing buffers */
     ray_t *hist_hdr = NULL, *off_hdr = NULL;

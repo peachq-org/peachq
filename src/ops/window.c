@@ -1042,7 +1042,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
             if (!tmp) { scratch_free(indices_hdr); indices_hdr = NULL; goto oom; }
 
             ray_pool_t* pool = ray_pool_get();
-            uint32_t nw = pool ? ray_pool_total_workers(pool) : 1;
+            uint32_t nw = pool ? ray_pool_admitted_total(pool) : 1;
             if (pool && nw > 1 && nrows > ray_pardbg_min(1024)) {
                 sort_phase1_ctx_t p1ctx = {
                     .cmp_ctx = &cmp_ctx, .indices = indices, .tmp = tmp,
