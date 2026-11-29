@@ -35,6 +35,8 @@
 #include "table/sym.h"
 #include "vec/vec.h"            /* ray_check_null_invariant (DEBUG null-model gate) */
 #include "core/profile.h"
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
 /* ray_lang_print, ray_cast_fn, etc. moved to ops/builtins.c */
@@ -999,6 +1001,48 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
  * Sorting builtins
  * ══════════════════════════════════════════ */
 
+typedef struct {
+    ray_t* vec;
+    const char* src;
+    char* dst;
+    const int64_t* idx;
+    uint8_t esz;
+    bool nulls;
+} gather_t;
+
+/* rows [i0, i1) copied by width; under nulls, NaNs re-canonicalised as ray_vec_set_null writes them, and the answer
+ * is whether a null landed */
+static int gather_rows(void* ctx, int64_t i0, int64_t i1) {
+    const gather_t* g = ctx;
+    const char* src = g->src;
+    char* dst = g->dst;
+    const int64_t* idx = g->idx;
+    /* Typed gather — compiler constant esz enables vectorization, alias-safe */
+    switch (g->esz) {
+    case 8: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*8, src + idx[i]*8, 8); break;
+    case 4: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*4, src + idx[i]*4, 4); break;
+    case 2: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*2, src + idx[i]*2, 2); break;
+    case 1: for (int64_t i = i0; i < i1; i++) dst[i] = src[idx[i]]; break;
+    case 16: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*16, src + idx[i]*16, 16); break;
+    default: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*g->esz, src + idx[i]*g->esz, g->esz); break;
+    }
+    if (!g->nulls) return 0;
+    int8_t type = g->vec->type;
+    bool any = false;
+    if (type == RAY_F64 || type == RAY_DATETIME) {
+        double* d = (double*)dst;
+        for (int64_t i = i0; i < i1; i++)
+            if (d[i] != d[i]) { d[i] = NULL_F64; any = true; }
+    } else if (type == RAY_F32) {
+        float* f = (float*)dst;
+        for (int64_t i = i0; i < i1; i++)
+            if (f[i] != f[i]) { f[i] = NULL_F32; any = true; }
+    } else {
+        for (int64_t i = i0; i < i1 && !any; i++) any = ray_vec_is_null(g->vec, idx[i]);
+    }
+    return any;
+}
+
 /* Reorder vector elements by an index array */
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
     int8_t type = vec->type;
@@ -1031,21 +1075,8 @@ ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
         ray_t* result = ray_sym_vec_new(w, n);
         if (RAY_IS_ERR(result)) return result;
         result->len = n;
-        uint8_t esz = (uint8_t)RAY_SYM_ELEM(w);
-        char* src = (char*)ray_data(vec);
-        char* dst = (char*)ray_data(result);
-        switch (esz) {
-        case 8: for (int64_t i = 0; i < n; i++) memcpy(dst + i*8, src + idx[i]*8, 8); break;
-        case 4: for (int64_t i = 0; i < n; i++) memcpy(dst + i*4, src + idx[i]*4, 4); break;
-        case 2: for (int64_t i = 0; i < n; i++) memcpy(dst + i*2, src + idx[i]*2, 2); break;
-        case 1: for (int64_t i = 0; i < n; i++) dst[i] = src[idx[i]]; break;
-        default: for (int64_t i = 0; i < n; i++) memcpy(dst + i*esz, src + idx[i]*esz, esz); break;
-        }
-        if (has_nulls) {
-            for (int64_t i = 0; i < n; i++)
-                if (ray_vec_is_null(vec, idx[i]))
-                    ray_vec_set_null(result, i, true);
-        }
+        gather_t g = {vec, ray_data(vec), ray_data(result), idx, (uint8_t)RAY_SYM_ELEM(w), false};
+        ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g);
         /* Output-vec rule (Task-3 review): the gather raw-copies cell ids
          * from a single source vec, so the output must resolve over the
          * source's dictionary.  No-op while every domain is the runtime
@@ -1072,37 +1103,9 @@ ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
     ray_t* result = ray_vec_new(type, n);
     if (RAY_IS_ERR(result)) return result;
     result->len = n;
-    uint8_t esz = ray_type_sizes[type];
-    char* src = (char*)ray_data(vec);
-    char* dst = (char*)ray_data(result);
-    /* Typed gather — compiler constant esz enables vectorization, alias-safe */
-    switch (esz) {
-    case 8: for (int64_t i = 0; i < n; i++) memcpy(dst + i*8, src + idx[i]*8, 8); break;
-    case 4: for (int64_t i = 0; i < n; i++) memcpy(dst + i*4, src + idx[i]*4, 4); break;
-    case 2: for (int64_t i = 0; i < n; i++) memcpy(dst + i*2, src + idx[i]*2, 2); break;
-    case 1: for (int64_t i = 0; i < n; i++) dst[i] = src[idx[i]]; break;
-    default: for (int64_t i = 0; i < n; i++) memcpy(dst + i*esz, src + idx[i]*esz, esz); break;
-    case 16: for (int64_t i = 0; i < n; i++) memcpy(dst + i*16, src + idx[i]*16, 16); break;
-    }
-
-    /* the copy carried every null sentinel: a NaN is re-canonicalised as ray_vec_set_null writes it, and only the
-     * HAS_NULLS flag is left to set */
-    if (has_nulls) {
-        bool any = false;
-        if (type == RAY_F64 || type == RAY_DATETIME) {
-            double* d = (double*)dst;
-            for (int64_t i = 0; i < n; i++)
-                if (d[i] != d[i]) { d[i] = NULL_F64; any = true; }
-        } else if (type == RAY_F32) {
-            float* f = (float*)dst;
-            for (int64_t i = 0; i < n; i++)
-                if (f[i] != f[i]) { f[i] = NULL_F32; any = true; }
-        } else {
-            for (int64_t i = 0; i < n && !any; i++) any = ray_vec_is_null(vec, idx[i]);
-        }
-        if (any) result->attrs |= RAY_ATTR_HAS_NULLS;
-    }
-
+    /* the copy carries every null sentinel, so only the HAS_NULLS flag is left to set, after the join */
+    gather_t g = {vec, ray_data(vec), ray_data(result), idx, ray_type_sizes[type], has_nulls};
+    if (ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g)) result->attrs |= RAY_ATTR_HAS_NULLS;
     return result;
 }
 

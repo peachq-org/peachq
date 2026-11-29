@@ -17,6 +17,8 @@
 #include "qlang/q_registry_internal.h" /* the split's shared surface — brings qlang/q_registry.h + qlang/q_ops.h */
 #include "lang/eval.h"      /* ray_cast_fn */
 #include "lang/internal.h"  /* ray_typed_null, ray_guid, ray_str_vec_get, ray_error */
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include <math.h>           /* isnan */
 #include <stdint.h>         /* INT32/64 MAX — temporal infinity mapping */
 #include <string.h>
@@ -184,6 +186,35 @@ static ray_t* cast_str(ray_t* x) {
  * cond/cast_cond_simple:9) where rayfall `as` truncates, so pre-round via rint()
  * here; the rest is base's.  (The timestored guide's `int$100.5 -> 101 is a
  * third-party error — real kdb gives 100 by banker's rounding.) */
+/* A vector cast's rows run under core/runner.h; cast_run sets HAS_NULLS after the join, never a body. */
+typedef struct {
+    ray_t* x;
+    const void* src;
+    void* dst;
+    int8_t st, tag;
+    int k;                         /* cast_temporal_vec's tlane_e */
+    int64_t su, du;
+} cast_rows_t;
+
+static ray_t* cast_run(ray_t* out, ray_run_rows_fn rows, cast_rows_t* c) {
+    c->dst = ray_data(out);
+    if (ray_run_any(out->len, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), rows, c)) out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
+static int real_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    const double* s = c->src;
+    float* d = c->dst;
+    int any = 0;
+    for (int64_t i = i0; i < i1; i++) {
+        int z = isnan(s[i]);
+        d[i] = z ? NULL_F32 : (float)s[i];
+        any |= z;
+    }
+    return any;
+}
+
 /* Real (float32) target.  Base rayfall has an `as float` (F64) arm but no
  * `real`/F32 one, so `"e"$` used to 'nyi. Reuse the base F64 cast (handles every
  * numeric input + string parse, exactly like `"f"$`), then narrow F64 -> F32. */
@@ -201,12 +232,8 @@ static ray_t* q_cast_real(ray_t* x) {
         ray_t* out = ray_vec_new(RAY_F32, n);
         if (RAY_IS_ERR(out)) { ray_release(f); return out; }
         out->len = n;
-        const double* src = (const double*)ray_data(f);
-        for (int64_t i = 0; i < n; i++) {
-            double v = src[i];
-            ((float*)ray_data(out))[i] = (float)v;
-            if (isnan(v)) ray_vec_set_null(out, i, true);
-        }
+        cast_rows_t c = {.src = ray_data(f)};
+        cast_run(out, real_rows, &c);
         ray_release(f);
         return out;
     }
@@ -222,6 +249,40 @@ static int64_t cast_float_lane(int8_t tag, double v) {
     return (v > 0 ? r >= (double)w : r <= (double)w) ? w : (int64_t)r;
 }
 
+static void put_int(void* d, int8_t tag, int64_t i, int64_t v, int null) {
+    if (tag == RAY_I64) ((int64_t*)d)[i] = null ? NULL_I64 : v;
+    else if (tag == RAY_I32) ((int32_t*)d)[i] = null ? NULL_I32 : (int32_t)v;
+    else ((int16_t*)d)[i] = null ? NULL_I16 : (int16_t)v;
+}
+
+static int float_int_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    int any = 0;
+    for (int64_t i = i0; i < i1; i++) {
+        double v = c->st == RAY_F64 ? ((const double*)c->src)[i] : (double)((const float*)c->src)[i];
+        int null = isnan(v);
+        put_int(c->dst, c->tag, i, null ? 0 : cast_float_lane(c->tag, v), null);
+        any |= null;
+    }
+    return any;
+}
+
+/* only a sentinel is asked of ray_vec_is_null: whether it is the null is the vector's HAS_NULLS to say */
+static int int_narrow_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    int64_t inf = 0, nul = c->st == RAY_I64 ? NULL_I64 : NULL_I32;
+    ray_type_inf(c->st, 1, &inf);
+    int any = 0;
+    for (int64_t i = i0; i < i1; i++) {
+        int64_t v = c->st == RAY_I64 ? ((const int64_t*)c->src)[i] : (int64_t)((const int32_t*)c->src)[i];
+        int null = v == nul && ray_vec_is_null(c->x, i);
+        if (!null && (v == inf || v == -inf)) ray_type_inf(c->tag, v > 0, &v);
+        put_int(c->dst, c->tag, i, v, null);
+        any |= null;
+    }
+    return any;
+}
+
 static ray_t* cast_int(int8_t tag, ray_t* x) {
     if (x && (x->type == -RAY_F64 || x->type == -RAY_F32)) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null((int8_t)-tag);
@@ -235,18 +296,8 @@ static ray_t* cast_int(int8_t tag, ray_t* x) {
         ray_t* out = ray_vec_new(tag, n);
         if (RAY_IS_ERR(out)) return out;
         out->len = n;
-        int is64 = (x->type == RAY_F64);
-        for (int64_t i = 0; i < n; i++) {
-            double v = is64 ? ((const double*)ray_data(x))[i]
-                            : (double)((const float*)ray_data(x))[i];
-            int isnull = isnan(v);
-            int64_t iv = isnull ? 0 : cast_float_lane(tag, v);
-            if      (tag == RAY_I64) ((int64_t*)ray_data(out))[i] = iv;
-            else if (tag == RAY_I32) ((int32_t*)ray_data(out))[i] = (int32_t)iv;
-            else                     ((int16_t*)ray_data(out))[i] = (int16_t)iv;
-            if (isnull) ray_vec_set_null(out, i, true);
-        }
-        return out;
+        cast_rows_t c = {.src = ray_data(x), .st = x->type, .tag = tag};
+        return cast_run(out, float_int_rows, &c);
     }
     /* Owner ruling 2026-08-11: an integral infinity NARROWING to a smaller int
      * saturates to the target's ±0W (`int$0W -> 0Wi), extending the float-
@@ -266,20 +317,8 @@ static ray_t* cast_int(int8_t tag, ray_t* x) {
         ray_t* out = ray_vec_new(tag, n);
         if (RAY_IS_ERR(out)) return out;
         out->len = n;
-        int is64 = (x->type == RAY_I64);
-        int64_t src_inf = 0;
-        ray_type_inf(x->type, 1, &src_inf);
-        for (int64_t i = 0; i < n; i++) {
-            int64_t v = is64 ? ((const int64_t*)ray_data(x))[i]
-                             : (int64_t)((const int32_t*)ray_data(x))[i];
-            int isnull = ray_vec_is_null(x, i);
-            if (!isnull && (v == src_inf || v == -src_inf))
-                ray_type_inf(tag, v > 0, &v);
-            if (tag == RAY_I32) ((int32_t*)ray_data(out))[i] = (int32_t)v;
-            else                ((int16_t*)ray_data(out))[i] = (int16_t)v;
-            if (isnull) ray_vec_set_null(out, i, true);
-        }
-        return out;
+        cast_rows_t c = {.x = x, .src = ray_data(x), .st = x->type, .tag = tag};
+        return cast_run(out, int_narrow_rows, &c);
     }
     return cast_delegate(tag, x);
 }
@@ -346,6 +385,36 @@ static ray_t* cast_u8(ray_t* x) {
  * base's arm multiplies unchecked (i64 overflow, UBSan, builtins.c:1616) — and
  * mapping the date sentinels to the i64 sentinels (0Nd -> 0Np, +-0Wd -> +-0Wp,
  * which the saturation clamp yields for free). */
+static int date_stamp_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    const int32_t* d = c->src;
+    int64_t* o = c->dst;
+    int any = 0;
+    for (int64_t i = i0; i < i1; i++) {
+        int null = d[i] == NULL_I32;
+        o[i] = null ? NULL_I64 : q_calendar_ts_compose((int64_t)d[i], 0);
+        any |= null;
+    }
+    return any;
+}
+
+static int time_stamp_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    const int32_t* d = c->src;
+    int64_t* o = c->dst;
+    int any = 0;
+    for (int64_t i = i0; i < i1; i++) {
+        int null = d[i] == NULL_I32;
+        int64_t src, dst = 0;
+        ray_type_inf(RAY_TIME, d[i] > 0, &src);
+        o[i] = null ? NULL_I64
+             : (d[i] == src && ray_type_inf(RAY_TIMESTAMP, d[i] > 0, &dst)) ? dst
+             : (int64_t)d[i] * 1000000LL;
+        any |= null;
+    }
+    return any;
+}
+
 static ray_t* cast_timestamp(ray_t* x) {
     if (x && x->type == -RAY_DATE) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_TIMESTAMP);
@@ -356,14 +425,8 @@ static ray_t* cast_timestamp(ray_t* x) {
         ray_t* out = ray_vec_new(RAY_TIMESTAMP, n > 0 ? n : 1);
         if (RAY_IS_ERR(out)) return out;
         out->len = n;
-        const int32_t* d = (const int32_t*)ray_data(x);
-        for (int64_t i = 0; i < n; i++) {
-            int isnull = (d[i] == INT32_MIN);
-            ((int64_t*)ray_data(out))[i] =
-                isnull ? 0 : q_calendar_ts_compose((int64_t)d[i], 0);
-            if (isnull) ray_vec_set_null(out, i, true);
-        }
-        return out;
+        cast_rows_t c = {.src = ray_data(x)};
+        return cast_run(out, date_stamp_rows, &c);
     }
     /* kdb `timestamp$time keeps the TIME OF DAY (ms -> ns on day 0, derived:
      * time is ms-of-day, timestamp ns; base's same-width path relabels the
@@ -382,18 +445,8 @@ static ray_t* cast_timestamp(ray_t* x) {
         ray_t* out = ray_vec_new(RAY_TIMESTAMP, n > 0 ? n : 1);
         if (RAY_IS_ERR(out)) return out;
         out->len = n;
-        const int32_t* d = (const int32_t*)ray_data(x);
-        for (int64_t i = 0; i < n; i++) {
-            int isnull = (d[i] == NULL_I32);
-            int64_t src, dst = 0;
-            ray_type_inf(RAY_TIME, d[i] > 0, &src);
-            ((int64_t*)ray_data(out))[i] =
-                isnull ? 0
-                : (d[i] == src && ray_type_inf(RAY_TIMESTAMP, d[i] > 0, &dst)) ? dst
-                : (int64_t)d[i] * 1000000LL;
-            if (isnull) ray_vec_set_null(out, i, true);
-        }
-        return out;
+        cast_rows_t c = {.src = ray_data(x)};
+        return cast_run(out, time_stamp_rows, &c);
     }
     /* a float counts nanoseconds as the long it casts to, not datetime's days: qstudio-private's
      * KdbHelperDataTableImageTest golden renders `timestamp$110.11 on 2000.01.01 */
@@ -447,6 +500,8 @@ static int64_t days_as_month(int64_t days) {
 /* A temporal vector cast to another temporal type in one pass over the payload, by base's atom arms' own laws
  * (builtins.c ray_cast_fn): a clock unit rescales by its ns ratio, floored when it narrows; an infinity is raw
  * two's-complement (basics/datatypes.md "To infinity and beyond").  NULL = not a lane, base answers. */
+static int temporal_rows(void* ctx, int64_t i0, int64_t i1);
+
 static ray_t* cast_temporal_vec(int8_t tag, ray_t* x) {
     if (!x || x->type <= 0 || !ray_is_vec(x)) return NULL;
     int8_t st = x->type;
@@ -456,12 +511,20 @@ static ray_t* cast_temporal_vec(int8_t tag, ray_t* x) {
     ray_t* out = ray_vec_new(tag, n > 0 ? n : 1);
     if (RAY_IS_ERR(out)) return out;
     out->len = n;
-    int64_t su = clock_unit_ns(st), du = clock_unit_ns(tag);
-    int wide_in = RAY_IS_TEMPORAL64(st), wide_out = RAY_IS_TEMPORAL64(tag);
-    const void* src = ray_data(x);
-    void* dst = ray_data(out);
+    cast_rows_t c = {.src = ray_data(x), .st = st, .tag = tag, .k = k, .su = clock_unit_ns(st), .du = clock_unit_ns(tag)};
+    return cast_run(out, temporal_rows, &c);
+}
+
+static int temporal_rows(void* ctx, int64_t i0, int64_t i1) {
+    const cast_rows_t* c = ctx;
+    int8_t st = c->st;
+    tlane_e k = (tlane_e)c->k;
+    int64_t su = c->su, du = c->du;
+    int wide_in = RAY_IS_TEMPORAL64(st), wide_out = RAY_IS_TEMPORAL64(c->tag);
+    const void* src = c->src;
+    void* dst = c->dst;
     int any = 0;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = i0; i < i1; i++) {
         int64_t v = 0, r = 0;
         double f = 0.0;
         int null;
@@ -496,8 +559,7 @@ static ray_t* cast_temporal_vec(int8_t tag, ray_t* x) {
             any |= r32 == NULL_I32;
         }
     }
-    if (any) out->attrs |= RAY_ATTR_HAS_NULLS;
-    return out;
+    return any;
 }
 
 /* A long reaches a 32-bit temporal through the int lane, so its infinities saturate as `int$ does ("u"$0W -> 0Wu,

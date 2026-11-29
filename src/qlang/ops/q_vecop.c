@@ -244,31 +244,11 @@ int q_vecop_lane_kernel(const vctx_t* c, int64_t start, int64_t end) {
     return any;
 }
 
-typedef struct {
-    const vctx_t* c;
-    uint8_t* any;
-} lane_run_t;
+static int lane_rows(void* ctx, int64_t start, int64_t end) { return q_vecop_lane_kernel(ctx, start, end); }
 
-static void lane_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
-    const lane_run_t* r = ctx;
-    r->any[task] = (uint8_t)q_vecop_lane_kernel(r->c, start, end);
-}
-
-/* One kernel call where core/runner.h plans one task; else a kernel call per task, each task's null flag in its own
- * slot.  A lane cannot fail, so there is no error to carry back. */
+/* A lane cannot fail, so there is no error to carry back. */
 static int lane_walk(const vctx_t* c, int64_t n) {
-    ray_run_plan_t plan = ray_run_plan(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
-    ray_t* flags = plan.tasks > 1 ? ray_vec_new(RAY_BOOL, plan.tasks) : NULL;
-    if (!flags || RAY_IS_ERR(flags)) {
-        if (flags) ray_error_free(flags);
-        return q_vecop_lane_kernel(c, 0, n);
-    }
-    lane_run_t r = {c, ray_data(flags)};
-    ray_run(&plan, lane_task, &r);
-    int any = 0;
-    for (uint32_t i = 0; i < plan.tasks; i++) any |= r.any[i];
-    ray_release(flags);
-    return any;
+    return ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), lane_rows, (void*)c);
 }
 
 static q_lane_walk_fn lane_walk_now = lane_walk;   /* another only inside a q_vecop_*_walked call */

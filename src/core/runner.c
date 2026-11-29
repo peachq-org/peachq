@@ -1,3 +1,4 @@
+#include <rayforce.h>
 #include "core/runner.h"
 #include "core/pardbg.h"
 #include "core/pool.h"
@@ -50,4 +51,30 @@ void ray_run(const ray_run_plan_t* plan, ray_run_fn fn, void* ctx) {
     /* The pool ran fewer tasks than the plan holds (it skips tasks once cancelled and clamps a window its ring
      * cannot hold), or was not asked.  Which ones ran is not known, so the caller runs them all. */
     for (uint32_t i = 0; i < plan->tasks; i++) run_task(&r, 0, i, 0);
+}
+
+typedef struct {
+    ray_run_rows_fn fn;
+    void* ctx;
+    uint8_t* any;
+} any_t;
+
+static void any_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    const any_t* a = ctx;
+    a->any[task] = a->fn(a->ctx, start, end) != 0;
+}
+
+int ray_run_any(int64_t rows, int64_t par_min, ray_run_rows_fn fn, void* ctx) {
+    ray_run_plan_t plan = ray_run_plan(rows, par_min);
+    ray_t* flags = plan.tasks > 1 ? ray_vec_new(RAY_BOOL, plan.tasks) : NULL;
+    if (!flags || RAY_IS_ERR(flags)) {
+        if (flags) ray_error_free(flags);
+        return fn(ctx, 0, rows) != 0;
+    }
+    any_t a = {fn, ctx, ray_data(flags)};
+    ray_run(&plan, any_task, &a);
+    int any = 0;
+    for (uint32_t i = 0; i < plan.tasks; i++) any |= a.any[i];
+    ray_release(flags);
+    return any;
 }
