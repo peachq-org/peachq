@@ -11,6 +11,7 @@
 
 extern int64_t           ray_pardbg_par_min;       /* 0 = PEACHQ_PAR_MIN unset: each site keeps its own constant */
 extern int64_t           ray_pardbg_task_morsels;
+extern int64_t           ray_pardbg_task_rows;     /* core/runner.h's slice alone; 0 = PEACHQ_PAR_TASK_ROWS unset */
 extern _Atomic(uint64_t) ray_pardbg_dispatches;
 extern _Atomic(uint64_t) ray_pardbg_tasks;
 extern _Atomic(uint64_t) ray_pardbg_parked;        /* dispatch calls made while workers exist and none is admitted */

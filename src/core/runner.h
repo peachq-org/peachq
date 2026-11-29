@@ -1,0 +1,27 @@
+/* runner.h — THE row-range task runner: rows cut into tasks of the runner's own slice size and run over the pool.
+ *
+ * What a task body keeps to: it is handed its task id and rows [start, end); it writes those rows and slot `task` of
+ * whatever the caller sized by plan.tasks, never anything indexed by worker.  It writes them whole, never adds to
+ * them: a task may be run twice.  It never raises: a body that can fail writes the error to its slot and the caller
+ * raises after ray_run returns.  Interrupts are the caller's to poll between calls, never a task's. */
+#ifndef RAY_RUNNER_H
+#define RAY_RUNNER_H
+
+#include <stdint.h>
+
+typedef void (*ray_run_fn)(void* ctx, uint32_t task, int64_t start, int64_t end);
+
+typedef struct {
+    int64_t  rows;
+    int64_t  grain;                        /* task i is rows [i*grain, min(rows, (i+1)*grain)) */
+    uint32_t tasks;                        /* never 0; 1 = the caller runs it alone, the pool untouched */
+} ray_run_plan_t;
+
+/* How `rows` rows run if started now.  One task below par_min, with no second thread admitted, or from inside a
+ * dispatch; else the runner's slice size, widened until the task count fits one dispatch. */
+ray_run_plan_t ray_run_plan(int64_t rows, int64_t par_min);
+
+/* Returns once every task of the plan has run.  From inside a dispatch the caller runs them all itself. */
+void ray_run(const ray_run_plan_t* plan, ray_run_fn fn, void* ctx);
+
+#endif /* RAY_RUNNER_H */
