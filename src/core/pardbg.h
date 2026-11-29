@@ -13,6 +13,7 @@ extern int64_t           ray_pardbg_par_min;       /* 0 = PEACHQ_PAR_MIN unset: 
 extern int64_t           ray_pardbg_task_morsels;
 extern _Atomic(uint64_t) ray_pardbg_dispatches;
 extern _Atomic(uint64_t) ray_pardbg_tasks;
+extern _Atomic(uint64_t) ray_pardbg_parked;        /* dispatch calls made while workers exist and none is admitted */
 
 void ray_pardbg_init(void);
 
@@ -22,7 +23,11 @@ static inline int64_t ray_pardbg_min(int64_t production) {
 
 static inline int64_t ray_pardbg_task_grain(void) { return ray_pardbg_task_morsels * RAY_MORSEL_ELEMS; }
 
-static inline void ray_pardbg_count(uint32_t n_tasks) {
+static inline void ray_pardbg_count(uint32_t n_tasks, uint32_t n_admitted, uint32_t n_workers) {
+    if (!n_admitted) {
+        if (n_workers) atomic_fetch_add_explicit(&ray_pardbg_parked, 1, memory_order_relaxed);
+        return;
+    }
     atomic_fetch_add_explicit(&ray_pardbg_dispatches, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&ray_pardbg_tasks, n_tasks, memory_order_relaxed);
 }

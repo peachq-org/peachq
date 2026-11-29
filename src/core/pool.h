@@ -78,8 +78,13 @@ struct ray_pool {
     _Atomic(uint32_t)  cancelled;
 };
 
-/* Total workers = n_workers + 1 (main thread is worker 0) */
+/* CAPACITY — how many worker ids exist (main thread is worker 0)?  Sizes whatever is indexed by worker id. */
 #define ray_pool_total_workers(p) ((p)->n_workers + 1)
+
+/* PATH SELECTION — how many threads run a dispatch issued now (q `\s`)?  1 = parked, or started without `-s`. */
+static inline uint32_t ray_pool_admitted_total(ray_pool_t* p) {
+    return atomic_load_explicit(&p->n_active, memory_order_relaxed) + 1;
+}
 
 /* Maximum number of tasks per ray_pool_dispatch call (ring capacity ceiling).
  * Workloads that would require more tasks must either fall back to a serial

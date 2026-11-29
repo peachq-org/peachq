@@ -318,7 +318,7 @@ static join_radix_part_t* join_radix_partition(ray_pool_t* pool, int64_t nrows,
     /* Step 1: Histogram — count rows per partition per worker.
      * n_workers must match dispatch: 1 when running serially so that the
      * single hist/scatter call covers all rows (chunk = nrows / 1). */
-    uint32_t n_workers = (pool && nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) ? pool->n_workers + 1 : 1;
+    uint32_t n_workers = (pool && nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) ? ray_pool_admitted_total(pool) : 1;
     ray_t* hist_hdr;
     uint32_t* histograms = (uint32_t*)scratch_calloc(&hist_hdr,
                              (size_t)n_workers * n_parts * sizeof(uint32_t));

@@ -798,7 +798,7 @@ ray_t* exec_count_distinct(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         return ray_i64(cnt);
     }
 
-    uint32_t nw = ray_pool_total_workers(pool);
+    uint32_t nw = ray_pool_admitted_total(pool);
 
     /* Partition count: a small power of two ≥ nw, capped so per-partition
      * sets stay in L2.  16 works well for nw=28; 32 for >32 workers.  */
@@ -1152,7 +1152,7 @@ static ray_t* count_distinct_per_group_parallel(
 {
     ray_pool_t* pool = ray_pool_get();
     if (!pool) return NULL;
-    uint32_t nw = ray_pool_total_workers(pool);
+    uint32_t nw = ray_pool_admitted_total(pool);
     if (nw < 2) return NULL;
 
     /* Partition count: balance per-partition L2 fit vs. dispatch overhead.
@@ -6133,7 +6133,8 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
          * of which range it actually covered.  Force serial execution
          * when FIRST/LAST is in play; the DA path (which does track
          * per-slot row bounds) is still preferred when we have keys. */
-        uint32_t sc_n = (sc_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && !has_first_last)
+        uint32_t sc_n = (sc_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && !has_first_last
+                         && ray_pool_admitted_total(sc_pool) > 1)
                         ? ray_pool_total_workers(sc_pool) : 1;
 
         ray_t* sc_hdr;
@@ -6508,7 +6509,8 @@ da_path:;
         if (da_eligible) {
             da_fits = true;
             ray_pool_t* mm_pool = ray_pool_get();
-            uint32_t mm_n = (mm_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
+            uint32_t mm_n = (mm_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)
+                             && ray_pool_admitted_total(mm_pool) > 1)
                             ? ray_pool_total_workers(mm_pool) : 1;
             /* VLA bounded by worker count — max ~2KB per key even on 256-core systems. */
             int64_t mm_mins[mm_n], mm_maxs[mm_n];
@@ -6660,7 +6662,8 @@ da_path:;
             }
 
             ray_pool_t* da_pool = ray_pool_get();
-            uint32_t da_n_workers = (da_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
+            uint32_t da_n_workers = (da_pool && nrows >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD)
+                                     && ray_pool_admitted_total(da_pool) > 1)
                                     ? ray_pool_total_workers(da_pool) : 1;
 
             /* Check memory budget — need one accumulator set per worker.
@@ -7896,7 +7899,7 @@ ht_path:;
 
     /* Parallel path: radix-partitioned group-by */
     ray_pool_t* pool = ray_pool_get();
-    uint32_t n_total = pool ? ray_pool_total_workers(pool) : 1;
+    uint32_t n_total = (pool && ray_pool_admitted_total(pool) > 1) ? ray_pool_total_workers(pool) : 1;
 
     group_ht_t single_ht;
     group_ht_t top_ht;
@@ -8522,7 +8525,7 @@ v2_emit:;
              * Capping n_tasks ≈ worker count keeps memory in the L2/L3
              * regime and the cumsum in single-digit ms, while leaving
              * scatter parallelism saturated (each task is large enough). */
-            int64_t n_workers = (int64_t)ray_pool_total_workers(pool);
+            int64_t n_workers = (int64_t)ray_pool_admitted_total(pool);
             int64_t med_ntasks = n_workers > 1 ? n_workers : 1;
             /* Don't over-task tiny inputs — each task should see ≥ 8K
              * rows so the per-task fixed overhead is amortised. */
@@ -9861,7 +9864,7 @@ bool pivot_ingest_run(pivot_ingest_t* out,
     uint8_t n_keys = ly->n_keys;
 
     ray_pool_t* pool = ray_pool_get();
-    uint32_t n_total = pool ? ray_pool_total_workers(pool) : 1;
+    uint32_t n_total = (pool && ray_pool_admitted_total(pool) > 1) ? ray_pool_total_workers(pool) : 1;
     bool parallel_ok = (pool && n_scan >= ray_pardbg_min(RAY_PARALLEL_THRESHOLD) && n_total > 1);
 
     if (!parallel_ok) {
