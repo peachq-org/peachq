@@ -123,7 +123,7 @@ assertAlmostEquals:{ [actual; expected; permittedDifferenceInFloats]
         doCheck[key[a]~key e; "dict keys match"];
         (.z.s[;;permittedDifferenceInFloats].)  each  flip (value a;value e);
         :a];
-    if[0h=.Q.c.lty e;
+    if[i.isGeneralList e;
         (.z.s[;;permittedDifferenceInFloats].)  each  flip (a;e);
         :a];
     / List or atoms with types<>0 left
@@ -167,12 +167,20 @@ isSummary:{$[99h=type x; (key[x]~`count`cols`head`tail) and @[{`c`t`f`a`hash~col
 knownPrecision:1e-6; / the one number assertAlmostKnown works to: the hash rounds floats to this step, the sample is compared within it
 / half-up to step y, staying float: no long overflow past ~9e12. mod nulls a null or an infinity, so x fills it back
 roundTo:{h:x+y%2; x^h-h mod y};
-/ the hash must forgive a float wherever assertAlmostEquals does: inside lists, dicts and nested tables too
+/ a general list, or a mapped one (77h anymap, 78-96h nested of type t-77, 97h nested sym enum), told by type alone
+i.isGeneralList:{t:type x; (0h=t) or t within 77 97h};
+/ the hash must forgive a float wherever assertAlmostEquals does: inside lists, dicts and nested tables too.  A general
+/ list with no item that can hold a float rounds its float atoms in one amend, dropping its attribute as each does
 roundDeep:{
-    $[(abs type x) in 8 9h; roundTo[x;knownPrecision];
-      0h=.Q.c.lty x; .z.s each x;
-      99h=type x; key[x]!.z.s value x;
-      98h=type x; flip .z.s flip x;
+    t:type x;
+    if[(abs t) in 8 9h; :roundTo[x;knownPrecision]];
+    if[i.isGeneralList x;
+        u:type each x;
+        if[t or any (u in 0 8 9 98 99h) or u within 77 97h; :.z.s each x];
+        x:`#x;
+        :$[count f:where u in -9 -8h; @[x; f; :; roundTo[x f; knownPrecision]]; x]];
+    $[99h=t; key[x]!.z.s value x;
+      98h=t; flip .z.s flip x;
       x]};
 
 / the golden stored for a table. sublist keeps a keyed table's keys, and an empty table still pins its schema
