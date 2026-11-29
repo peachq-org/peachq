@@ -40,10 +40,7 @@
 #include "qlang/q_env.h"
 #include "lang/eval.h"
 #include "lang/internal.h"   /* call_lambda — bare engine-lambda application */
-#include "ops/ops.h"
-#include "core/pool.h"       /* the worker count that decides a float pair's DAG */
 #include "table/sym.h"
-#include "core/pardbg.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -625,50 +622,6 @@ static ray_t* binary_elem(ray_binary_fn fn, const q_op_t* row, ray_t* a, ray_t* 
     return map_binary(fn, row, a, b);
 }
 
-/* eval.c's atomic_map_binary_op owns a DAG-executor fast path keyed on the
- * opcode; this carve kept only its boxed loop, so `v+v` paid three heap atoms
- * per element.  The gate below is a STRICT SUBSET of eval.c's can_dag, so the
- * executor always takes it and base's boxed fallback — a second
- * result-construction home — stays unreachable from here.  It runs only where
- * it pays (dag_pays); every other plain-number pair is q_vecop's double lane. */
-static uint16_t dag_op_of(ray_binary_fn f) {
-    uintptr_t p = (uintptr_t)f;
-    if (p == (uintptr_t)ray_add_fn) return OP_ADD;
-    if (p == (uintptr_t)ray_sub_fn) return OP_SUB;
-    if (p == (uintptr_t)ray_mul_fn) return OP_MUL;
-    if (p == (uintptr_t)ray_div_fn) return OP_DIV;
-    return 0;
-}
-
-/* F64 vectors only.  eval.c's gate also admits the int and temporal widths,
- * but the executor computes in the machine width where the element kernels
- * carry q's sentinel rules — int infinity (`0W+til 3`) and byte wraparound
- * (`1-0x02` is 0xff) both diverge.  Float has no sentinel but NaN, which the
- * HAS_NULLS bail already covers.  Scalars may be any plain numeric: they
- * reach the executor as a promoted constant, exactly as the kernel reads them. */
-#define DAG_ATOMT(t) ((t)==RAY_I64||(t)==RAY_F64||(t)==RAY_I32||(t)==RAY_I16)
-
-static int dag_pair_ok(ray_t* l, ray_t* r, int lc, int rc) {
-    int lv = lc && ray_is_vec(l), rv = rc && ray_is_vec(r);
-    if ((lc && !lv) || (rc && !rv)) return 0;
-    if (!lv && !rv) return 0;
-    if (lv && (l->type != RAY_F64 || (l->attrs & RAY_ATTR_HAS_NULLS))) return 0;
-    if (rv && (r->type != RAY_F64 || (r->attrs & RAY_ATTR_HAS_NULLS))) return 0;
-    if (!lc && (!DAG_ATOMT((int8_t)-l->type) || RAY_ATOM_IS_NULL(l))) return 0;
-    if (!rc && (!DAG_ATOMT((int8_t)-r->type) || RAY_ATOM_IS_NULL(r))) return 0;
-    return 1;
-}
-#undef DAG_ATOMT
-
-/* Building the executor's graph costs tens of microseconds, which only parallel workers pay back: single-threaded,
- * or below the crossover (about 120k elements at -s 4, measured 2026-11-05), q_vecop's double lane is faster. */
-static int dag_pays(ray_t* l, ray_t* r, int lc, int rc) {
-    int64_t n = lc ? q_count(l) : q_count(r);
-    if (lc && rc && q_count(r) != n) return 0;
-    ray_pool_t* pool = ray_pool_get();
-    return pool && pool->n_active > 0 && n >= 2 * ray_pardbg_min(RAY_PARALLEL_THRESHOLD);
-}
-
 static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r) {
     int8_t to_l = 0, to_r = 0;
     if (l->type != r->type && q_vecop_is_compare(fn)) {   /* only unlike types pair, and only under a comparison */
@@ -687,9 +640,6 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
     }
     int lc = is_coll(l), rc = is_coll(r);
     if (!lc && !rc) return fn(l, r);
-    uint16_t dop = dag_op_of(fn);
-    if (dop && dag_pair_ok(l, r, lc, rc) && dag_pays(l, r, lc, rc))
-        return atomic_map_binary_op(fn, dop, l, r);
     ray_t* fast = q_vecop_binary(fn, l, r);
     if (fast) return fast;
     /* a length mismatch still probes the first pair, so an out-of-domain pair answers 'type before 'length

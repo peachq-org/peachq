@@ -86,6 +86,10 @@ static inline uint32_t ray_pool_admitted_total(ray_pool_t* p) {
     return atomic_load_explicit(&p->n_active, memory_order_relaxed) + 1;
 }
 
+/* Is this thread inside a dispatch: a worker, or a caller whose dispatch has not returned?  The pool has one producer
+ * and one live window, so a dispatch issued from here would corrupt the one in flight: ask, and run serially. */
+bool ray_pool_in_dispatch(void);
+
 /* Maximum number of tasks per ray_pool_dispatch call (ring capacity ceiling).
  * Workloads that would require more tasks must either fall back to a serial
  * path or be restructured — the dispatcher clamps n_tasks and re-derives a
@@ -109,7 +113,8 @@ void ray_pool_admit(ray_pool_t* pool, uint32_t n);
  * Blocks until all tasks complete. Main thread participates as worker 0. */
 void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx, int64_t total_elems);
 
-/* Dispatch exactly n_tasks tasks, each with range [i, i+1).
+/* Dispatch n_tasks tasks, each with range [i, i+1) — fewer when n_tasks is past RAY_POOL_MAX_TASKS or `cancelled` is
+ * set: a caller that needs every task run counts them.
  * Used for partition-parallel workloads where each task is one partition. */
 void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx, uint32_t n_tasks);
 

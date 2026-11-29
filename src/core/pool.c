@@ -51,6 +51,11 @@ typedef struct {
     uint32_t   worker_id;   /* 1-based (0 = main thread) */
 } worker_ctx_t;
 
+/* A worker for its whole life, the caller from a dispatch's publish to its join. */
+static RAY_TLS bool pool_in_dispatch;
+
+bool ray_pool_in_dispatch(void) { return pool_in_dispatch; }
+
 /* Claim the next ticket in the current window via a bounded CAS.  Returns true
  * and sets *out_idx when a ticket in [.., task_limit) was claimed; false when
  * the window is exhausted.  The CAS never advances task_claim past task_limit,
@@ -82,6 +87,7 @@ static void worker_loop(void* arg) {
     /* Each worker thread gets its own heap */
     ray_heap_init();
     ray_rc_sync = true;  /* workers always use atomic refcounting */
+    pool_in_dispatch = true;
 
     for (;;) {
         ray_sem_wait(&pool->work_ready);
@@ -254,6 +260,8 @@ void ray_pool_admit(ray_pool_t* pool, uint32_t n) {
 void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
                       int64_t total_elems) {
     if (total_elems <= 0) return;
+    bool nested = pool_in_dispatch;
+    pool_in_dispatch = true;
 
     /* Calculate number of tasks.
      * Overflow guard: total_elems + grain - 1 could wrap for extreme values. */
@@ -365,6 +373,7 @@ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
      * be between pending-- and sem_wait. */
     atomic_thread_fence(memory_order_seq_cst);
     ray_rc_sync = false;
+    pool_in_dispatch = nested;
 }
 
 /* --------------------------------------------------------------------------
@@ -374,6 +383,8 @@ void ray_pool_dispatch(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
 void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
                          uint32_t n_tasks) {
     if (n_tasks == 0) return;
+    bool nested = pool_in_dispatch;
+    pool_in_dispatch = true;
 
     /* Grow ring if needed */
     if (n_tasks > pool->task_cap) {
@@ -452,6 +463,7 @@ void ray_pool_dispatch_n(ray_pool_t* pool, ray_pool_fn fn, void* ctx,
     atomic_store_explicit(&ray_parallel_flag, 0, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     ray_rc_sync = false;
+    pool_in_dispatch = nested;
 }
 
 /* --------------------------------------------------------------------------
