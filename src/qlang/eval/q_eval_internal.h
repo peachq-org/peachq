@@ -47,6 +47,10 @@ ray_t* q_eval_apply_lambda_locals(ray_t* v);
 ray_t* q_eval_apply_manifest_value(const struct q_op* r, q_valence_t v,
                                    const struct q_op** out);
 
+/* q_eval_apply_lifts_atomic for a value applied under `row` (NULL: its registry row), a projection of an atomic
+ * dyad holding plain atoms included; *out is the row the one direct call passes */
+int q_eval_apply_lifts_atomic_at(ray_t* fv, const struct q_op* row, int64_t n, const struct q_op** out);
+
 /* the dict-pair law every dyadic lift distributes by: x's keys then y's new keys, aligned through the index
  * home's one Find; `f` runs once per aligned GROUP (two gathered collections, or one against the row's fill
  * identity where it has one — a key on one side only passes through otherwise).  `f` borrows and returns an owned

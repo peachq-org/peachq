@@ -1965,9 +1965,31 @@ static int lifts_atomic(const ray_t* fv, const q_op_t* row, int64_t n) {
     return n == 2 && fv->type == RAY_BINARY && fam;
 }
 
+/* A projection no keyword owns (apply_inner's kernel probe, cover_fill) reaches its dyad through proj_call; filled
+ * with what it holds, it lifts as the dyad does only while every bound value is a plain atom. */
+static int proj_lifts_atomic(ray_t* fv, int64_t n) {
+    ray_t** c = car_slots(fv);
+    if (ray_block_len(fv) - 2 != 2 || q_registry_operand_row(fv)) return 0;
+    int64_t open = 0;
+    for (int64_t i = 0; i < 2; i++) {
+        ray_t* s = c[2 + i];
+        if (slot_open(s)) open++;
+        else if (s->type >= 0 || s->type == -RAY_ENUM || s->type == -RAY_STR) return 0;
+    }
+    return open == n && lifts_atomic(c[0], row_unbox(c[1]), 2);
+}
+
+int q_eval_apply_lifts_atomic_at(ray_t* fv, const q_op_t* row, int64_t n, const q_op_t** out) {
+    if (!fv || (n != 1 && n != 2)) return 0;
+    *out = row;
+    if (q_eval_apply_carrier_kind(fv) == Q_EVAL_CAR_PROJ) return proj_lifts_atomic(fv, n);
+    if (!row) *out = q_registry_row_of(fv, n == 1 ? Q_MONADIC : Q_DYADIC);
+    return lifts_atomic(fv, *out, n);
+}
+
 int q_eval_apply_lifts_atomic(ray_t* fv, int64_t n) {
-    return fv && q_eval_apply_is_fnval(fv) && (n == 1 || n == 2) &&
-           lifts_atomic(fv, q_registry_row_of(fv, n == 1 ? Q_MONADIC : Q_DYADIC), n);
+    const q_op_t* row;
+    return q_eval_apply_is_fnval(fv) && q_eval_apply_lifts_atomic_at(fv, NULL, n, &row);
 }
 
 /* A builtin applied to all its arguments: the enum boundary, then its family's lift, then the kernel. */
