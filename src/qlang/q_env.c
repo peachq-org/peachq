@@ -44,6 +44,7 @@ static ray_t* env_root;        /* `.` — user root variables */
 static ray_t* env_ns;          /* ``  — top-level namespaces (nested dicts) */
 static ray_t* env_boot;        /* bootstrap builtins: q_env_bind plain names,
                                 * kept out of the user-visible `key `.` roster */
+static ray_t* env_local_seed;  /* the () every lambda local starts as; this reference makes a seeded local shared */
 /* A context is the ns sym as given (`.a.b`) plus its segment PATH (`a`,`b`), walked down from env_ns.  Deriving the
  * path once per switch keeps a k-level context to k dict probes and NO sym-table round trip (#359). */
 typedef struct { int n; int64_t seg[ENV_CTX_MAX]; } env_path_t;
@@ -941,6 +942,8 @@ ray_t* q_env_local_get(int64_t sym) {
     return NULL;
 }
 
+ray_err_t q_env_local_init(int64_t sym) { return q_env_local_set(sym, env_local_seed); }
+
 int q_env_local_take(int64_t sym, ray_t* cur) {
     frame_t* f = local_frame();
     if (!f || !cur) return 0;
@@ -1226,7 +1229,9 @@ ray_err_t q_env_init(void) {
     env_boot = env_marker_dict();
     g_pq_seg = ray_sym_intern_runtime("pq", 2);
     g_q_seg  = ray_sym_intern_runtime("q", 1);
-    if (!env_root || !env_ns || !env_boot) {
+    env_local_seed = ray_list_new(0);
+    if (env_local_seed && RAY_IS_ERR(env_local_seed)) env_local_seed = NULL;
+    if (!env_root || !env_ns || !env_boot || !env_local_seed) {
         q_env_destroy();
         return RAY_ERR_OOM;
     }
@@ -1240,6 +1245,7 @@ void q_env_destroy(void) {
     if (env_root) { ray_release(env_root); env_root = NULL; }
     if (env_ns)   { ray_release(env_ns);   env_ns   = NULL; }
     if (env_boot) { ray_release(env_boot); env_boot = NULL; }
+    if (env_local_seed) { ray_release(env_local_seed); env_local_seed = NULL; }
     for (int i = 0; i < g_nnat; i++) ray_release(g_natives[i].fn);
     if (g_natives) ray_sys_free(g_natives);
     g_natives = NULL;

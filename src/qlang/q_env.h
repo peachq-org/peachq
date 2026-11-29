@@ -173,6 +173,7 @@ ray_err_t q_env_local_set(int64_t sym, ray_t* val);
 ray_t*    q_env_local_get(int64_t sym);   /* the top frame, or the frame view's; borrowed */
 int       q_env_local_take(int64_t sym, ray_t* cur);  /* q_env_take on that frame;
                                                        * q_env_local_set puts back */
+ray_err_t q_env_local_init(int64_t sym);   /* binds sym to the env's one (), shared, so a write to it copies first */
 int32_t   q_env_frame_depth(void);
 /* Read floor (< 0: floor at the current depth); returns the previous.  A
  * script load suspends the caller this way (ctx_run_script) — the per-push
