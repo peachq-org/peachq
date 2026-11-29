@@ -169,6 +169,8 @@
  * `atomic` at STRING granularity — the elementwise unit is the whole string,
  * now a RAY_CHARV vector (string-C3; this audit predates C3 and is pure
  * metadata).  ss/ssr consume a whole string as a search domain -> `none`.
+ * Over a symbol or enumeration vector the lift calls string/upper/lower once per distinct id (q_str_unit_fn names
+ * them by kernel, q_str_sym_domain_map is the law): no family says a kernel only reads, and `~:` deletes files.
  * rlike -> `none` for the same reason like is: a string IS a char vector, so no
  * lift law can tell one subject from a collection of them, and the verb owns its
  * own iteration (a string-boundary exception-catalogue member, q_regex.c).

@@ -116,6 +116,19 @@ bool q_str_subject_many(ray_t* x);
 ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx,
                          int8_t empty_tag);
 
+/* THE symbol-domain law: a function of a symbol is a function of its id, so `one` — which must answer for the item
+ * alone and do NOTHING else — runs once per DISTINCT id of a symbol or enumeration vector x, and every item takes
+ * its id's answer.  Owned: the distinct answers gathered by item, so a typed vector where they collapse to one and
+ * otherwise a list whose items SHARE an answer per id, which the caller collapses as it does its own walk's list;
+ * or the error of the first item to raise one.  NULL = not taken, the caller's walk stands and may ask `one`
+ * again: any other x, a short one, `u#` or too few repeats met to repay the table, an enumeration far smaller than
+ * its domain or over no symbol list. */
+ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx);
+
+/* The atomic monads that answer for a symbol by its text alone (string, upper, lower), by entry point: the lift
+ * takes the law above for these only, since an atomic monad may act per item (`~:` of a file symbol deletes it). */
+bool q_str_unit_fn(ray_t* (*f)(ray_t*));
+
 /* read0's lines from bytes: split on '\n', a trailing '\r' stripped from each, a single trailing empty line
  * dropped; -RAY_STR atoms (q_str_charv_out gives the q form). */
 ray_t* q_str_split_lines(const char* y, size_t yl);

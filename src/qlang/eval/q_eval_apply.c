@@ -529,8 +529,17 @@ static ray_t* unary_elem(ray_unary_fn fn, ray_t* e) {
     return fn(e);
 }
 
+static ray_t* unary_one(ray_t* e, void* fn) { return ((ray_unary_fn)(uintptr_t)fn)(e); }
+
+/* the symbol-domain law at the atomic lift, for the kernels that only read their item; NULL = not taken */
+static ray_t* map_unary_per_sym(ray_unary_fn fn, ray_t* arg) {
+    ray_t* r = q_str_unit_fn(fn) ? q_str_sym_domain_map(arg, unary_one, (void*)(uintptr_t)fn) : NULL;
+    return !r || RAY_IS_ERR(r) ? r : q_eval_apply_collapse(r);
+}
+
 static ray_t* map_unary(ray_unary_fn fn, ray_t* arg) {
     ray_t* fast = q_vecop_unary(fn, arg);
+    if (!fast) fast = map_unary_per_sym(fn, arg);
     if (fast) return fast;
     int64_t len = q_count(arg);
     int is_boxed = (arg->type == RAY_LIST);
@@ -1702,6 +1711,7 @@ static ray_t* compose_apply(ray_t** args, int64_t n) {
  * INSIDE a container meets the same law where the atomic lifts reach it. */
 
 static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n);
+static int lifts_atomic(const ray_t* fv, const q_op_t* row, int64_t n);
 
 /* what of the answer is the enum's own items, to take the domain back: nothing, the value, a dictionary's keys */
 enum { ENUM_STAMP_NONE, ENUM_STAMP, ENUM_STAMP_KEYS };
@@ -1771,6 +1781,10 @@ static ray_t* enum_cmp_route(ray_t* fv, const q_op_t* row, ray_t** args, int op)
 static ray_t* enum_decay_apply(ray_t* fv, const q_op_t* row, ray_t** args,
                                int64_t n) {
     ray_t* av[APPLY_MAX_ARGS];
+    if (n == 1 && lifts_atomic(fv, row, 1)) {              /* an atomic monad answers per position, nothing decayed */
+        ray_t* r = map_unary_per_sym((ray_unary_fn)(uintptr_t)fv->i64, args[0]);
+        if (r) return r;
+    }
     for (int64_t i = 0; i < n; i++) {
         av[i] = args[i];
         if (!q_enum_is(args[i])) continue;
