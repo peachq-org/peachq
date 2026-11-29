@@ -13,7 +13,8 @@
 #include "lang/internal.h"             /* ray_str_vec_get — RAY_STR column reads */
 #include "lang/format.h"               /* ray_fmt — base formatter fallback */
 #include "ops/ops.h"                   /* ray_is_lazy — DAG guard in q_str_charv_out */
-#include "table/sym.h"                 /* ray_sym_str — sym renders bare */
+#include "table/sym.h"                 /* ray_sym_str — sym renders bare; ray_read_sym — a symbol cell's id */
+#include "qlang/ops/q_index.h"         /* q_index_elem_at, q_index_at — the element read and the gather */
 #include <string.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -569,6 +570,130 @@ bool q_str_subject_many(ray_t* x) {
     return x && (x->type == RAY_LIST || x->type == RAY_SYM || x->type == RAY_STR);
 }
 
+/* The ids one walk has met, each with the ordinal of its answer (< 0: not met).  A symbol vector's cell ids probe an
+ * open-addressed table; an enumeration's positions index `ord` itself, every position outside the domain sharing
+ * the slot past its end (they all resolve to the null symbol). */
+typedef struct { int64_t key; int32_t ord; } sym_cell_t;
+typedef struct { sym_cell_t* cell; int32_t* ord; uint64_t cap; uint64_t used; } sym_seen_t;
+
+static bool sym_seen_init(sym_seen_t* h, uint64_t cap, bool keyed) {
+    h->cell = keyed ? (sym_cell_t*)malloc(cap * sizeof(sym_cell_t)) : NULL;
+    h->ord = keyed ? NULL : (int32_t*)malloc(cap * sizeof(int32_t));
+    h->cap = cap;
+    h->used = 0;
+    if (!h->cell && !h->ord) return false;
+    if (h->ord) memset(h->ord, 0xff, cap * sizeof(int32_t));
+    for (uint64_t i = 0; h->cell && i < cap; i++) h->cell[i].ord = -1;
+    return true;
+}
+
+static void sym_seen_free(sym_seen_t* h) { free(h->cell); free(h->ord); }
+
+static sym_cell_t* sym_seen_probe(const sym_seen_t* h, int64_t id) {
+    uint64_t m = h->cap - 1, s = (((uint64_t)id * 0x9E3779B97F4A7C15ULL) >> 32) & m;
+    while (h->cell[s].ord >= 0 && h->cell[s].key != id) s = (s + 1) & m;
+    return &h->cell[s];
+}
+
+/* id's ordinal slot, the table doubled first once half full; NULL when it cannot grow */
+static int32_t* sym_seen_slot(sym_seen_t* h, int64_t id) {
+    if (h->ord) return &h->ord[id];
+    if (h->used * 2 >= h->cap) {
+        sym_seen_t g;
+        if (!sym_seen_init(&g, h->cap * 2, true)) return NULL;
+        for (uint64_t i = 0; i < h->cap; i++)
+            if (h->cell[i].ord >= 0) *sym_seen_probe(&g, h->cell[i].key) = h->cell[i];
+        g.used = h->used;
+        sym_seen_free(h);
+        *h = g;
+    }
+    sym_cell_t* c = sym_seen_probe(h, id);
+    if (c->ord < 0) { c->key = id; h->used++; }
+    return &c->ord;
+}
+
+/* item i of x as a symbol: an enumeration's is the decay of that one position (the null symbol outside the domain) */
+static ray_t* sym_domain_item(ray_t* x, int64_t i) {
+    ray_t* e = q_index_elem_at(x, i);
+    if (!q_enum_is(e)) return e;
+    ray_t* v = q_enum_decay(e);
+    ray_release(e);
+    return v;
+}
+
+bool q_str_unit_fn(ray_t* (*f)(ray_t*)) {
+    return f == q_string_fn || f == q_upper_fn || f == q_lower_fn;
+}
+
+#define SYM_DOMAIN_SPARSE 4     /* an enumeration this many times smaller than its domain decays instead */
+#define SYM_DOMAIN_MIN 64       /* fewer items than this repay no table */
+
+/* Is the table still worth keeping, `distinct` ids met in the first `walked` of n items?  Measured at 1M items: with
+ * every id distinct it costs two to three item walks, at two items an id it breaks even for `like` and loses for
+ * `string`.  A vector that repeats nothing in its first 1024 items is taken for one that never does (100000 ids
+ * drawn at random repeat there 199 times in 200), and one still nine-tenths distinct a sixteenth of the way through
+ * for one with under about three items an id. */
+static int sym_domain_repeats(int64_t distinct, int64_t walked, int64_t n) {
+    if (walked == 1024) return distinct < walked;
+    return walked != n / 16 || walked < 1024 || distinct * 10 <= walked * 9;
+}
+
+ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx) {
+    int en = x && x->type == RAY_ENUM;
+    if (!x || (x->type != RAY_SYM && !en)) return NULL;
+    int64_t n = q_count(x), dn = 0;
+    if (n < SYM_DOMAIN_MIN || n > INT32_MAX || q_attr_letter(x) == 'u') return NULL;
+    if (en) {
+        ray_t* dom = NULL;
+        if (q_enum_domain_kind(q_enum_domain(x), &dom) != Q_EDOM_SYMLIST) return NULL;
+        dn = q_count(dom);
+        if (dn / SYM_DOMAIN_SPARSE > n) return NULL;
+    }
+    sym_seen_t seen;
+    ray_t* ans = ray_list_new(0);
+    if (RAY_IS_ERR(ans)) return ans;
+    ray_t* ix = ray_vec_new(RAY_I64, n);
+    if (RAY_IS_ERR(ix)) { ray_release(ans); return ix; }
+    ray_t* out = NULL;
+    int ok = sym_seen_init(&seen, en ? (uint64_t)dn + 1 : 64, !en);
+    const void* cells = ray_data(x);
+    int64_t prev = 0;
+    int32_t at = -1;
+    for (int64_t i = 0; ok && i < n; i++) {
+        if (!sym_domain_repeats(q_count(ans), i, n)) { ok = 0; break; }
+        int64_t id = en ? ((const int64_t*)cells)[i] : ray_read_sym(cells, i, RAY_SYM, x->attrs);
+        if (en && (uint64_t)id >= (uint64_t)dn) id = dn;
+        if (at < 0 || id != prev) {
+            int32_t* s = sym_seen_slot(&seen, id);
+            if (!s) { ok = 0; break; }
+            if (*s < 0) {
+                ray_t* e = sym_domain_item(x, i);
+                ray_t* r = !e || RAY_IS_ERR(e) ? e : one(e, ctx);
+                if (e && !RAY_IS_ERR(e)) ray_release(e);
+                if (!r || RAY_IS_ERR(r)) { out = r; ok = 0; break; }
+                *s = (int32_t)q_count(ans);
+                ray_t* grown = ray_list_append(ans, r);
+                ray_release(r);
+                if (RAY_IS_ERR(grown)) { out = grown; ok = 0; break; }
+                ans = grown;
+            }
+            prev = id;
+            at = *s;
+        }
+        ((int64_t*)ray_data(ix))[i] = at;
+    }
+    if (ok) {
+        ix->len = n;
+        ray_t* each = q_list_collapse_atoms(ans);
+        out = RAY_IS_ERR(each) ? each : q_index_at(each, &ix, 1);
+        if (!RAY_IS_ERR(each)) ray_release(each);
+    }
+    ray_release(ans);
+    ray_release(ix);
+    sym_seen_free(&seen);
+    return out;
+}
+
 ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx,
                          int8_t empty_tag) {
     if (!x) return q_err(QE_TYPE);
@@ -582,9 +707,11 @@ ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx
     if (!q_str_subject_many(x)) return one(x, ctx);
     int64_t n = q_count(x);
     if (n == 0) return empty_tag ? q_type_empty(empty_tag) : ray_list_new(0);
-    ray_t* out = ray_list_new(n);
+    ray_t* out = q_str_sym_domain_map(x, one, ctx);
+    int per_id = out != NULL;
+    if (!per_id) out = ray_list_new(n);
     if (RAY_IS_ERR(out)) return out;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; !per_id && i < n; i++) {
         ray_t* ia = ray_i64(i);
         ray_t* e = ray_at_fn(x, ia);
         ray_release(ia);
