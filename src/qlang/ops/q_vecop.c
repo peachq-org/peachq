@@ -5,9 +5,9 @@
  * and DBL (double, nulls as NaN).  A same-type temporal rides INT on its own
  * PAYLOAD — a common unit would buy nothing and overflow i64 past year 2292.
  * A symbol rides INT for = and <> alone, as its interned id.
- * Each operand is brought to its lane's width once — an already-wide vector in
- * place, a narrow one through a widening pass, an atom read once — and then one
- * loop per operand shape decides the whole vector.  Which lane a pair
+ * Each operand is brought to its lane's width a run at a time — an already-wide
+ * vector in place, a narrow one widened into stack scratch, an atom read once —
+ * and one loop per operand shape decides that run.  Which lane a pair
  * lands on is not a preference: it reproduces the kernels' own split, so the
  * answer is the kernels' answer.
  *   ordering (< <= > >=)  ops/cmp.c int_cmp_lane: INT only when both operands
@@ -50,13 +50,13 @@
 #include "lang/cal.h"                  /* NS_PER_DAY */
 #include "table/sym.h"
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 typedef enum {
     VO_NONE = 0, VO_LT, VO_LE, VO_GT, VO_GE, VO_EQ, VO_NE, VO_MIN, VO_MAX, VO_FILL,
     VO_ADD, VO_SUB, VO_MUL, VO_IDIV, VO_MOD, VO_DIV, VO_XEXP, VO_XLOG, VO_XBAR
 } vop_t;
+typedef enum { VU_NONE = 0, VU_ABS, VU_NEG, VU_FLOOR, VU_CEIL, VU_FLT } vuop_t;
 typedef enum { LN_BYTE = 1, LN_INT, LN_DBL } lane_t;
 
 static vop_t op_of(ray_t* (*f)(ray_t*, ray_t*)) {
@@ -172,46 +172,92 @@ static void widen_j(int64_t* o, const void* s, int8_t t, int64_t n) {
 static double atom_f(ray_t* v) { return RAY_ATOM_IS_NULL(v) ? NULL_F64 : as_f64(v); }
 static int64_t atom_j(ray_t* v) { return atom_is_oob_null(v) ? NULL_I64 : as_i64(v); }
 
-/* One operand as a lane-width array plus a stride (0 = an atom broadcasts).
- * `own` takes the widening buffer when one was needed, for the caller to free. */
+/* One operand as its lane reads it: a vector's payload (NULL for an atom, which broadcasts) or the atom's value,
+ * read once at the lane's width. */
 typedef struct {
     const void* p;
-    int64_t step;
-    void* own;
-    union { double d; int64_t j; uint8_t b; } scalar;
-} band_t;
+    int8_t t;
+    uint8_t attrs;                         /* a symbol vector's id width */
+    union { double d; int64_t j; uint8_t b; } a;
+} arg_t;
 
-static int band_make(band_t* o, ray_t* v, int8_t tag, int vec, lane_t ln, int64_t n) {
-    o->own = NULL;
-    if (!vec) {
-        o->step = 0;
-        switch (ln) {
-            case LN_BYTE: o->scalar.b = tag == RAY_BOOL ? (v->b8 ? 1 : 0) : v->u8; break;
-            case LN_INT: o->scalar.j = tag == RAY_SYM ? v->i64 : atom_j(v); break;
-            default: o->scalar.d = atom_f(v); break;
-        }
-        o->p = &o->scalar;
-        return 1;
+static arg_t arg_make(ray_t* v, int8_t tag, int vec, lane_t ln) {
+    arg_t o = {.p = vec ? ray_data(v) : NULL, .t = tag, .attrs = v->attrs};
+    if (vec) return o;
+    switch (ln) {
+        case LN_BYTE: o.a.b = tag == RAY_BOOL ? (v->b8 ? 1 : 0) : v->u8; break;
+        case LN_INT: o.a.j = tag == RAY_SYM ? v->i64 : atom_j(v); break;
+        default: o.a.d = atom_f(v); break;
     }
-    o->step = 1;
-    const void* src = ray_data(v);
-    int sym64 = tag == RAY_SYM && (v->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64;
-    if (ln == LN_BYTE || (ln == LN_INT && (tag == RAY_I64 || RAY_IS_TEMPORAL64(tag) || sym64)) || (ln == LN_DBL && tag == RAY_F64)) {
-        o->p = src;
-        return 1;
-    }
-    void* buf = malloc((ln == LN_INT ? sizeof(int64_t) : sizeof(double)) * (size_t)n);
-    if (!buf) return 0;
-    if (tag == RAY_SYM) for (int64_t i = 0; i < n; i++) ((int64_t*)buf)[i] = ray_read_sym(src, i, RAY_SYM, v->attrs);
-    else if (ln == LN_INT) widen_j(buf, src, tag, n);
-    else widen_f(buf, src, tag, n);
-    o->own = buf;
-    o->p = buf;
-    return 1;
+    return o;
+}
+
+/* Widened in cache-sized runs, not whole: a narrow operand of a big vector would otherwise cost a heap buffer the
+ * size of the answer, which outweighs the work.  Rows [i, i+m) of an operand at its lane's width, m <= LANE_RUN:
+ * the payload itself where it is already that wide, else `buf`. */
+enum { LANE_RUN = 1024 };
+
+static const double* flt_run(double* buf, const arg_t* a, int64_t i, int64_t m) {
+    if (!a->p) return &a->a.d;
+    if (a->t == RAY_F64) return (const double*)a->p + i;
+    widen_f(buf, (const char*)a->p + i * ray_type_sizes[a->t], a->t, m);
+    return buf;
+}
+
+static const int64_t* int_run(int64_t* buf, const arg_t* a, int64_t i, int64_t m) {
+    if (!a->p) return &a->a.j;
+    int sym = a->t == RAY_SYM;
+    if (a->t == RAY_I64 || RAY_IS_TEMPORAL64(a->t) || (sym && (a->attrs & RAY_SYM_W_MASK) == RAY_SYM_W64))
+        return (const int64_t*)a->p + i;
+    if (sym) for (int64_t k = 0; k < m; k++) buf[k] = ray_read_sym(a->p, i + k, RAY_SYM, a->attrs);
+    else widen_j(buf, (const char*)a->p + i * ray_type_sizes[a->t], a->t, m);
+    return buf;
+}
+
+static const uint8_t* byte_run(const arg_t* a, int64_t i) { return a->p ? (const uint8_t*)a->p + i : &a->a.b; }
+
+/* Everything one call decides, fixed before the first row.  A lane BODY answers rows [i0, i0+m) of `out`, m <=
+ * LANE_RUN: it reads the context and the operands, writes those rows and its own stack scratch, nothing else, and
+ * returns whether it wrote a null. */
+typedef struct vctx_s vctx_t;
+struct vctx_s {
+    int (*body)(const vctx_t* c, int64_t i0, int64_t m);
+    arg_t x, y;
+    void* out;
+    int8_t rt;
+    vop_t op;
+    int tol, bnul;                         /* decide_d's tolerance and decide_b's fill null */
+    int64_t sx, sy;                        /* temporal_rt's ns factors */
+    vuop_t uop;
+    double (*fn)(double);                  /* VU_FLT's libm function */
+};
+
+/* THE lane kernel: rows [start, end) of the answer, for ANY range, cut into the runs a body's scratch holds.  Ranges
+ * that do not overlap may run at once: a kernel shares nothing it writes, which is why the null flag is returned
+ * and not set on the vector. */
+static int lane_kernel(const vctx_t* c, int64_t start, int64_t end) {
+    int any = 0;
+    for (int64_t i0 = start; i0 < end; i0 += LANE_RUN) any |= c->body(c, i0, end - i0 < LANE_RUN ? end - i0 : LANE_RUN);
+    return any;
+}
+
+/* THE driver, and the only caller of the kernel: it allocates the answer, walks the rows and combines the flags.
+ * The loops write the sentinels themselves and a fresh vector has no index to drop, so the attr is all
+ * ray_vec_set_null would add — once, not per null. */
+static ray_t* lane_drive(vctx_t* c, int64_t n) {
+    ray_t* out = ray_vec_new(c->rt, n);
+    if (!out || RAY_IS_ERR(out)) return out;
+    out->len = n;
+    c->out = ray_data(out);
+    int any = 0;
+    for (int64_t i = 0; i < n; i += LANE_RUN) any |= lane_kernel(c, i, n - i < LANE_RUN ? n : i + LANE_RUN);
+    if (any) out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
 }
 
 /* One loop per operand shape (vector-vector, vector-atom, atom-vector), so every
- * loop reads at a compile-time stride and vectorizes; BODY sees x, y and i. */
+ * loop reads at a compile-time stride and vectorizes; BODY sees x, y and i.  The users below name a body's own
+ * locals: px/py (the run), xv/yv (is a vector), m, i0, c and any. */
 #define SHAPED(T, PX, PY, XV, YV, N, BODY)                                         \
     do {                                                                           \
         const T *px_ = (const T*)(PX), *py_ = (const T*)(PY);                      \
@@ -231,28 +277,22 @@ static int band_make(band_t* o, ray_t* v, int8_t tag, int vec, lane_t ln, int64_
         }                                                                          \
     } while (0)
 
-/* The loops write the sentinels themselves, and a fresh vector has no index to
- * drop, so the attr is all ray_vec_set_null would add — once, not per null. */
-static void mark_nulls(ray_t* out, int any) {
-    if (any) out->attrs |= RAY_ATTR_HAS_NULLS;
-}
-
-/* The double lane's store at OFF: V is the answer, Z whether it is the null, which
+/* The double lane's store: V is the answer, Z whether it is the null, which
  * lands as the result tag's own sentinel; a real result narrows through float. */
-#define DBL_W(T, NUL, OFF, PX, PY, XV, YV, N, V, Z)                                \
+#define DBL_W(T, NUL, V, Z)                                                        \
     do {                                                                           \
-        T* d = (T*)ray_data(out) + (OFF);                                          \
-        SHAPED(double, PX, PY, XV, YV, N, {                                        \
+        T* d = (T*)c->out + i0;                                                    \
+        SHAPED(double, px, py, xv, yv, m, {                                        \
             double v = (V);                                                        \
             int z = (Z);                                                           \
             d[i] = z ? (NUL) : (T)v;                                               \
             any |= z;                                                              \
         });                                                                        \
     } while (0)
-#define DBL_STORE(OFF, PX, PY, XV, YV, N, V, Z)                                    \
+#define DBL_STORE(V, Z)                                                            \
     do {                                                                           \
-        if (rt == RAY_F32) DBL_W(float, NULL_F32, OFF, PX, PY, XV, YV, N, V, Z);   \
-        else DBL_W(double, NULL_F64, OFF, PX, PY, XV, YV, N, V, Z);                \
+        if (c->rt == RAY_F32) DBL_W(float, NULL_F32, V, Z);                        \
+        else DBL_W(double, NULL_F64, V, Z);                                        \
     } while (0)
 
 /* ===== the decision pass =================================================
@@ -263,7 +303,7 @@ static void mark_nulls(ray_t* out, int any) {
 /* NaN's roster (both, x-only, y-only null) as plain boolean algebra: GCC
  * if-converts a double compare's nested selects no further than one level. */
 #define DEC_D(BOTH, ONLYX, ONLYY, EXPR)                                            \
-    SHAPED(double, xb.p, yb.p, xb.step, yb.step, n, {                              \
+    SHAPED(double, px, py, xv, yv, n, {                                            \
         int nx = x != x;                                                           \
         int ny = y != y;                                                           \
         int e = (EXPR);                                                            \
@@ -276,7 +316,7 @@ static void mark_nulls(ray_t* out, int any) {
 /* The exact lanes order by value alone: NULL_I64 is the least int64, so a null
  * already sits under each value and equals itself, and the byte lane's blank is
  * an in-band 32 (basics/comparison.md).  Only ^ asks for the null. */
-#define DEC_V(T, E) SHAPED(T, xb.p, yb.p, xb.step, yb.step, n, m[i] = (uint8_t)(E))
+#define DEC_V(T, E) SHAPED(T, px, py, xv, yv, n, m[i] = (uint8_t)(E))
 #define DEC_EXACT(T, ISNUL)                                                        \
     switch (op) {                                                                  \
         case VO_LT: case VO_MIN: DEC_V(T, x < y); break;                           \
@@ -292,83 +332,98 @@ static void mark_nulls(ray_t* out, int any) {
  * = and <> tolerate on the double lane whatever the pair.  `bnul` is the null ^
  * fills: 0x20 for a char (kdb-true `null " "`), and a value no byte can hold for
  * the bool/byte tags, which have none. */
-static void decide(uint8_t* m, vop_t op, lane_t ln, band_t xb, band_t yb, int tol, int bnul, int64_t n) {
-    if (ln == LN_DBL) {
-        /* `tol` is hoisted out of the loops: a run-time flag in the body stops GCC vectorizing it */
-        switch (op) {
-            case VO_LT:
-                if (tol) DEC_D(0, 1, 0, (x < y) & !ray_cmp_tol_eq(x, y));
-                else DEC_D(0, 1, 0, x < y);
-                break;
-            case VO_LE:
-                if (tol) DEC_D(1, 1, 0, (x <= y) | ray_cmp_tol_eq(x, y));
-                else DEC_D(1, 1, 0, x <= y);
-                break;
-            case VO_GT:
-                if (tol) DEC_D(0, 0, 1, (x > y) & !ray_cmp_tol_eq(x, y));
-                else DEC_D(0, 0, 1, x > y);
-                break;
-            case VO_GE:
-                if (tol) DEC_D(1, 0, 1, (x >= y) | ray_cmp_tol_eq(x, y));
-                else DEC_D(1, 0, 1, x >= y);
-                break;
-            case VO_EQ: DEC_D(1, 0, 0, ray_cmp_tol_eq(x, y)); break;
-            case VO_NE: DEC_D(0, 1, 1, !ray_cmp_tol_eq(x, y)); break;
-            default: break;                /* & | ^ decide as they pick: pick_dbl */
-        }
-    } else if (ln == LN_INT) {
-        DEC_EXACT(int64_t, NUL_J);
-    } else {
-        DEC_EXACT(uint8_t, NUL_B);
+static void decide_d(uint8_t* m, vop_t op, int tol, const double* px, const double* py, int xv, int yv, int64_t n) {
+    /* `tol` is hoisted out of the loops: a run-time flag in the body stops GCC vectorizing it */
+    switch (op) {
+        case VO_LT:
+            if (tol) DEC_D(0, 1, 0, (x < y) & !ray_cmp_tol_eq(x, y));
+            else DEC_D(0, 1, 0, x < y);
+            break;
+        case VO_LE:
+            if (tol) DEC_D(1, 1, 0, (x <= y) | ray_cmp_tol_eq(x, y));
+            else DEC_D(1, 1, 0, x <= y);
+            break;
+        case VO_GT:
+            if (tol) DEC_D(0, 0, 1, (x > y) & !ray_cmp_tol_eq(x, y));
+            else DEC_D(0, 0, 1, x > y);
+            break;
+        case VO_GE:
+            if (tol) DEC_D(1, 0, 1, (x >= y) | ray_cmp_tol_eq(x, y));
+            else DEC_D(1, 0, 1, x >= y);
+            break;
+        case VO_EQ: DEC_D(1, 0, 0, ray_cmp_tol_eq(x, y)); break;
+        case VO_NE: DEC_D(0, 1, 1, !ray_cmp_tol_eq(x, y)); break;
+        default: break;                    /* & | ^ decide as they pick: sel_dbl_body */
     }
+}
+
+static void decide_j(uint8_t* m, vop_t op, const int64_t* px, const int64_t* py, int xv, int yv, int64_t n) {
+    DEC_EXACT(int64_t, NUL_J);
+}
+
+static void decide_b(uint8_t* m, vop_t op, int bnul, const uint8_t* px, const uint8_t* py, int xv, int yv, int64_t n) {
+    DEC_EXACT(uint8_t, NUL_B);
+}
+
+/* ===== the compare and pick bodies =======================================
+ * A comparison's decision IS its result, so it lands in the answer itself; & | ^ on the exact lanes decide into a
+ * stack mask and pick through it. */
+static int sel_byte_body(const vctx_t* c, int64_t i0, int64_t m) {
+    const uint8_t *px = byte_run(&c->x, i0), *py = byte_run(&c->y, i0);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL;
+    uint8_t mask[LANE_RUN], *d = (uint8_t*)c->out + i0;
+    decide_b(answers_bool(c->op) ? d : mask, c->op, c->bnul, px, py, xv, yv, m);
+    if (!answers_bool(c->op)) SHAPED(uint8_t, px, py, xv, yv, m, d[i] = mask[i] ? x : y);
+    return 0;                              /* a byte lane's only null is the blank, which is in-band */
 }
 
 /* The picked operand's value, carried to the result tag.  Both operands are
  * already the lane's width and a lane null is the lane's own sentinel, so the
  * narrowing here is the whole of what the cast home would have done. */
-static void pick_into(ray_t* out, int8_t rt, lane_t ln, band_t xb, band_t yb, const uint8_t* m, int64_t n) {
-    void* o = ray_data(out);
-    if (ln == LN_BYTE) {
-        uint8_t* d = o;
-        SHAPED(uint8_t, xb.p, yb.p, xb.step, yb.step, n, d[i] = m[i] ? x : y);
-        return;
-    }
-    int w = ray_type_sizes[rt];          /* a temporal narrows by its payload width, not its tag */
-    int any = 0;
 #define PICK_J(T, NUL)                                                             \
     do {                                                                           \
-        T* d = o;                                                                  \
-        SHAPED(int64_t, xb.p, yb.p, xb.step, yb.step, n, {                         \
-            int64_t v = m[i] ? x : y;                                              \
+        T* d = (T*)c->out + i0;                                                    \
+        SHAPED(int64_t, px, py, xv, yv, m, {                                       \
+            int64_t v = mask[i] ? x : y;                                           \
             int z = v == NULL_I64;                                                 \
             d[i] = z ? (NUL) : (T)v;                                               \
             any |= z;                                                              \
         });                                                                        \
     } while (0)
+
+static int sel_int_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int64_t xbuf[LANE_RUN], ybuf[LANE_RUN];
+    const int64_t *px = int_run(xbuf, &c->x, i0, m), *py = int_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    uint8_t mask[LANE_RUN];
+    decide_j(answers_bool(c->op) ? (uint8_t*)c->out + i0 : mask, c->op, px, py, xv, yv, m);
+    if (answers_bool(c->op)) return 0;
+    int w = ray_type_sizes[c->rt];       /* a temporal narrows by its payload width, not its tag */
     if (w == 2) PICK_J(int16_t, NULL_I16);
     else if (w == 4) PICK_J(int32_t, NULL_I32);
     else PICK_J(int64_t, NULL_I64);
-#undef PICK_J
-    mark_nulls(out, any);
+    return any;
 }
+#undef PICK_J
 
-/* & | ^ on the double lane, decided and picked in one pass, each a plain select
+/* & | ^ on the double lane are decided and picked in one pass, each a plain select
  * GCC can vectorize.  Nulls are the least value: & is null where either side is,
  * | reads a null y as -0w and is null only where both are, ^ takes x exactly
  * where y is null.  Ties take y, as the decision pass's roster does. */
-static void pick_dbl(ray_t* out, int8_t rt, vop_t op, band_t xb, band_t yb, int64_t n) {
-    int any = 0;
 #define NUL_LEAST(v) ((v) != (v) ? -INFINITY : (v))
-#define PICK_D(V, Z) DBL_STORE(0, xb.p, yb.p, xb.step, yb.step, n, V, Z)
-    switch (op) {
-        case VO_MIN: PICK_D(x < y ? x : y, (x != x) | (y != y)); break;
-        case VO_MAX: PICK_D(x > NUL_LEAST(y) ? x : NUL_LEAST(y), (x != x) & (y != y)); break;
-        default: PICK_D(y != y ? x : y, (x != x) & (y != y)); break;
+static int sel_dbl_body(const vctx_t* c, int64_t i0, int64_t m) {
+    double xbuf[LANE_RUN], ybuf[LANE_RUN];
+    const double *px = flt_run(xbuf, &c->x, i0, m), *py = flt_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    switch (c->op) {
+        case VO_MIN: DBL_STORE(x < y ? x : y, (x != x) | (y != y)); break;
+        case VO_MAX: DBL_STORE(x > NUL_LEAST(y) ? x : NUL_LEAST(y), (x != x) & (y != y)); break;
+        case VO_FILL: DBL_STORE(y != y ? x : y, (x != x) & (y != y)); break;
+        default: decide_d((uint8_t*)c->out + i0, c->op, c->tol, px, py, xv, yv, m); break;
     }
-#undef PICK_D
-#undef NUL_LEAST
-    mark_nulls(out, any);
+    return any;
 }
+#undef NUL_LEAST
 
 /* ===== the arithmetic lane ===============================================
  * The plain integer tags + - * read on INT.  A char is out (its 0x20 null is
@@ -443,8 +498,8 @@ static int8_t temporal_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8
  * and narrows to 2000.01.01). */
 #define ARI_W(T, NUL, EXPR, ZERO)                                                  \
     do {                                                                           \
-        T* d = o;                                                                  \
-        SHAPED(int64_t, xb.p, yb.p, xb.step, yb.step, n, {                         \
+        T* d = (T*)c->out + i0;                                                    \
+        SHAPED(int64_t, px, py, xv, yv, m, {                                       \
             T r = (x == NULL_I64 || y == NULL_I64 || (ZERO)) ? (NUL) : (T)(EXPR);  \
             d[i] = r;                                                              \
             any |= r == (NUL);                                                     \
@@ -458,9 +513,12 @@ static int8_t temporal_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8
         else ARI_W(int16_t, NULL_I16, EXPR, ZERO);                                 \
     } while (0)
 
-static int arith_into(void* o, int w, vop_t op, band_t xb, band_t yb, int64_t n) {
-    int any = 0;
-    switch (op) {
+static int arith_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int64_t xbuf[LANE_RUN], ybuf[LANE_RUN];
+    const int64_t *px = int_run(xbuf, &c->x, i0, m), *py = int_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    int w = ray_type_sizes[c->rt];
+    switch (c->op) {
         case VO_ADD: ARI_OP((int64_t)((uint64_t)x + (uint64_t)y), 0); break;
         case VO_SUB: ARI_OP((int64_t)((uint64_t)x - (uint64_t)y), 0); break;
         case VO_MUL: ARI_OP((int64_t)((uint64_t)x * (uint64_t)y), 0); break;
@@ -474,8 +532,8 @@ static int arith_into(void* o, int w, vop_t op, band_t xb, band_t yb, int64_t n)
  * per unit so the divisor folds to a constant. */
 #define NS_W(T, NUL, UR)                                                                                    \
     do {                                                                                                    \
-        T* d = o;                                                                                           \
-        SHAPED(int64_t, xb.p, yb.p, xb.step, yb.step, n, {                                                  \
+        T* d = (T*)c->out + i0;                                                                             \
+        SHAPED(int64_t, px, py, xv, yv, m, {                                                                \
             T r = x == NULL_I64 || y == NULL_I64                                                            \
                       ? (NUL)                                                                               \
                       : (T)((int64_t)((uint64_t)x * (uint64_t)sx + (uint64_t)y * (uint64_t)sy) / (UR));    \
@@ -484,9 +542,11 @@ static int arith_into(void* o, int w, vop_t op, band_t xb, band_t yb, int64_t n)
         });                                                                                                 \
     } while (0)
 
-static int ns_into(void* o, int8_t rt, int64_t sx, int64_t sy, band_t xb, band_t yb, int64_t n) {
-    int any = 0;
-    switch (rt) {
+static int ns_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int64_t xbuf[LANE_RUN], ybuf[LANE_RUN], sx = c->sx, sy = c->sy;
+    const int64_t *px = int_run(xbuf, &c->x, i0, m), *py = int_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    switch (c->rt) {
         case RAY_MINUTE: NS_W(int32_t, NULL_I32, duration_unit_ns(-RAY_MINUTE)); break;
         case RAY_SECOND: NS_W(int32_t, NULL_I32, duration_unit_ns(-RAY_SECOND)); break;
         case RAY_TIME: NS_W(int32_t, NULL_I32, duration_unit_ns(-RAY_TIME)); break;
@@ -511,31 +571,13 @@ static inline double xexp_f(double x, double y) {
     return x != x || y != y || (x < 0 && (!isfinite(y) || y != floor(y))) ? NAN : pow(x, y);
 }
 
-/* Widened in cache-sized runs, not whole: a narrow operand of a big vector would otherwise cost a heap buffer the
- * size of the answer, which outweighs the arithmetic. */
-enum { LANE_RUN = 1024 };
-
-static const double* flt_run(double* buf, ray_t* v, int8_t t, int vec, const double* atom, int64_t i, int64_t m) {
-    if (!vec) return atom;
-    if (t == RAY_F64) return (const double*)ray_data(v) + i;
-    widen_f(buf, (const char*)ray_data(v) + i * ray_type_sizes[t], t, m);
-    return buf;
-}
-
-static const int64_t* int_run(int64_t* buf, ray_t* v, int8_t t, int vec, const int64_t* atom, int64_t i, int64_t m) {
-    if (!vec) return atom;
-    if (t == RAY_I64 || RAY_IS_TEMPORAL64(t)) return (const int64_t*)ray_data(v) + i;
-    widen_j(buf, (const char*)ray_data(v) + i * ray_type_sizes[t], t, m);
-    return buf;
-}
-
-#define FLT_OP(EXPR) DBL_STORE(i0, px, py, xv, yv, m, EXPR, v != v)
+#define FLT_OP(EXPR) DBL_STORE(EXPR, v != v)
 
 /* An int x div a float y floors in double and lands on x's int tag as float_lane_atom does: a zero divisor, a NaN or
  * a quotient off the int64 range is the null. */
 #define FLR_W(T, NUL)                                                                  \
     do {                                                                               \
-        T* d = (T*)ray_data(out) + i0;                                                 \
+        T* d = (T*)c->out + i0;                                                        \
         SHAPED(double, px, py, xv, yv, m, {                                            \
             double v = y == 0.0 ? NAN : floor(x / y);                                  \
             T r = v >= -0x1p63 && v < 0x1p63 ? (T)(int64_t)v : (NUL);                  \
@@ -544,58 +586,39 @@ static const int64_t* int_run(int64_t* buf, ray_t* v, int8_t t, int vec, const i
         });                                                                            \
     } while (0)
 
-static ray_t* float_binary(vop_t op, int8_t rt, ray_t* x, ray_t* y, int8_t xt, int8_t yt, int xv, int yv, int64_t n) {
-    ray_t* out = ray_vec_new(rt, n);
-    if (!out || RAY_IS_ERR(out)) return out;
-    out->len = n;
-    double xa = xv ? 0 : atom_f(x), ya = yv ? 0 : atom_f(y), xbuf[LANE_RUN], ybuf[LANE_RUN];
-    int any = 0;
-    for (int64_t i0 = 0; i0 < n; i0 += LANE_RUN) {
-        int64_t m = n - i0 < LANE_RUN ? n - i0 : LANE_RUN;
-        const double* px = flt_run(xbuf, x, xt, xv, &xa, i0, m);
-        const double* py = flt_run(ybuf, y, yt, yv, &ya, i0, m);
-        if (rt == RAY_I64) { FLR_W(int64_t, NULL_I64); continue; }
-        if (rt == RAY_I32) { FLR_W(int32_t, NULL_I32); continue; }
-        switch (op) {
-            case VO_ADD: FLT_OP(x + y); break;
-            case VO_SUB: FLT_OP(x - y == 0.0 ? 0.0 : x - y); break;   /* ray_sub_fn's -0.0 normalization */
-            case VO_MUL: FLT_OP(x * y); break;
-            case VO_IDIV: FLT_OP(y == 0.0 ? NAN : floor(x / y)); break;
-            case VO_MOD: FLT_OP(y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
-            case VO_XEXP: FLT_OP(xexp_f(x, y)); break;
-            case VO_XLOG: FLT_OP(x != x || y != y ? NAN : log(y) / log(x)); break;
-            default: FLT_OP(x / y); break;
-        }
+static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
+    double xbuf[LANE_RUN], ybuf[LANE_RUN];
+    const double *px = flt_run(xbuf, &c->x, i0, m), *py = flt_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    if (c->rt == RAY_I64) { FLR_W(int64_t, NULL_I64); return any; }
+    if (c->rt == RAY_I32) { FLR_W(int32_t, NULL_I32); return any; }
+    switch (c->op) {
+        case VO_ADD: FLT_OP(x + y); break;
+        case VO_SUB: FLT_OP(x - y == 0.0 ? 0.0 : x - y); break;   /* ray_sub_fn's -0.0 normalization */
+        case VO_MUL: FLT_OP(x * y); break;
+        case VO_IDIV: FLT_OP(y == 0.0 ? NAN : floor(x / y)); break;
+        case VO_MOD: FLT_OP(y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
+        case VO_XEXP: FLT_OP(xexp_f(x, y)); break;
+        case VO_XLOG: FLT_OP(x != x || y != y ? NAN : log(y) / log(x)); break;
+        default: FLT_OP(x / y); break;
     }
-    mark_nulls(out, any);
-    return out;
+    return any;
 }
 
 static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_t* y, int8_t xt, int8_t yt, int xv,
                            int yv, int64_t n) {
-    int8_t rt = float_rt(op, xt, yt);
-    if (rt) return float_binary(op, rt, x, y, xt, yt, xv, yv, n);
-    if (op >= VO_DIV) return NULL;
-    int64_t sx = 0, sy = 0;
-    if (op <= VO_MUL && (RAY_IS_TEMPORAL(xt) || RAY_IS_TEMPORAL(yt))) rt = temporal_rt(f, op, xt, yt, &sx, &sy);
-    else if (counts_tag(op, xt) && counts_tag(op, yt)) rt = arith_rt(op, xt, yt);
-    if (!rt) return NULL;
-
-    ray_t* out = ray_vec_new(rt, n);
-    if (!out || RAY_IS_ERR(out)) return out;
-    out->len = n;
-    int w = ray_type_sizes[rt];
-    int64_t xa = xv ? 0 : atom_j(x), ya = yv ? 0 : atom_j(y), xbuf[LANE_RUN], ybuf[LANE_RUN];
-    int any = 0;
-    for (int64_t i0 = 0; i0 < n; i0 += LANE_RUN) {
-        int64_t m = n - i0 < LANE_RUN ? n - i0 : LANE_RUN;
-        band_t xb = {int_run(xbuf, x, xt, xv, &xa, i0, m), xv, NULL, {0}};
-        band_t yb = {int_run(ybuf, y, yt, yv, &ya, i0, m), yv, NULL, {0}};
-        void* o = (char*)ray_data(out) + i0 * w;
-        any |= sx ? ns_into(o, rt, sx, sy, xb, yb, m) : arith_into(o, w, op, xb, yb, m);
+    vctx_t c = {.op = op, .rt = float_rt(op, xt, yt)};
+    lane_t ln = c.rt ? LN_DBL : LN_INT;
+    if (!c.rt) {
+        if (op >= VO_DIV) return NULL;
+        if (op <= VO_MUL && (RAY_IS_TEMPORAL(xt) || RAY_IS_TEMPORAL(yt))) c.rt = temporal_rt(f, op, xt, yt, &c.sx, &c.sy);
+        else if (counts_tag(op, xt) && counts_tag(op, yt)) c.rt = arith_rt(op, xt, yt);
+        if (!c.rt) return NULL;
     }
-    mark_nulls(out, any);
-    return out;
+    c.body = ln == LN_DBL ? float_body : c.sx ? ns_body : arith_body;
+    c.x = arg_make(x, xt, xv, ln);
+    c.y = arg_make(y, yt, yv, ln);
+    return lane_drive(&c, n);
 }
 
 /* xbar over a column, on the base kernel: taken only where the kernel's answer (the column's own type, floor
@@ -662,33 +685,12 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
         ln = byte_tag(rt) ? LN_BYTE : q_type_is_float_tag(rt) ? LN_DBL : LN_INT;
     }
 
-    band_t xb, yb;
-    if (!band_make(&xb, x, xt, xv, ln, n)) return NULL;
-    if (!band_make(&yb, y, yt, yv, ln, n)) { free(xb.own); return NULL; }
-
-    ray_t* out = ray_vec_new(rt, n);
-    uint8_t* m = NULL;
-    if (out && !RAY_IS_ERR(out) && ln == LN_DBL && !answers_bool(op)) {
-        out->len = n;
-        pick_dbl(out, rt, op, xb, yb, n);
-    } else if (out && !RAY_IS_ERR(out)) {
-        out->len = n;
-        /* a comparison's decision IS its result, so it lands in the output
-         * itself; a pick needs the mask alongside the values it selects */
-        m = answers_bool(op) ? ray_data(out) : malloc((size_t)n);
-        if (!m) { ray_release(out); out = NULL; }
-    }
-    if (m) {
-        int tol = (op == VO_MIN || op == VO_MAX) ? 0 : (q_type_is_float_tag(xt) || q_type_is_float_tag(yt));
-        decide(m, op, ln, xb, yb, tol, xt == RAY_CHARV ? 0x20 : 0x100, n);
-        if (!answers_bool(op)) {
-            pick_into(out, rt, ln, xb, yb, m, n);
-            free(m);
-        }
-    }
-    free(xb.own);
-    free(yb.own);
-    return out;
+    vctx_t c = {.body = ln == LN_BYTE ? sel_byte_body : ln == LN_INT ? sel_int_body : sel_dbl_body, .op = op, .rt = rt};
+    c.tol = (op == VO_MIN || op == VO_MAX) ? 0 : (q_type_is_float_tag(xt) || q_type_is_float_tag(yt));
+    c.bnul = xt == RAY_CHARV ? 0x20 : 0x100;
+    c.x = arg_make(x, xt, xv, ln);
+    c.y = arg_make(y, yt, yv, ln);
+    return lane_drive(&c, n);
 }
 
 int q_vecop_is_compare(ray_t* (*f)(ray_t*, ray_t*)) { return answers_bool(op_of(f)); }
@@ -709,8 +711,6 @@ static ray_t* not_vec(ray_t* x) {
 /* abs/neg keep the tag; floor/ceiling take a float to a long; the libm verbs take a number to a float.  Each lane
  * is the atom kernel's own reading (ops/arith.c ray_abs_fn/ray_neg_fn, ops/q_math.c): a null answers the null of
  * the result tag, the int MIN being that null, and every NaN result is the float null. */
-typedef enum { VU_NONE = 0, VU_ABS, VU_NEG, VU_FLOOR, VU_CEIL, VU_FLT } vuop_t;
-
 static double (*libm_of(ray_t* (*f)(ray_t*)))(double) {
     uintptr_t p = (uintptr_t)f;
     if (p == (uintptr_t)ray_sqrt_fn) return sqrt;
@@ -736,9 +736,9 @@ static vuop_t uop_of(ray_t* (*f)(ray_t*)) {
 
 #define INT_SIGN(T, NUL, EXPR)                                                     \
     do {                                                                           \
-        const T* p = s;                                                            \
-        T* d = ray_data(out);                                                      \
-        for (int64_t i = 0; i < n; i++) {                                          \
+        const T* p = (const T*)c->x.p + i0;                                        \
+        T* d = (T*)c->out + i0;                                                    \
+        for (int64_t i = 0; i < m; i++) {                                          \
             T x = p[i];                                                            \
             int z = x == (NUL);                                                    \
             d[i] = z ? (NUL) : (T)(EXPR);                                          \
@@ -747,9 +747,9 @@ static vuop_t uop_of(ray_t* (*f)(ray_t*)) {
     } while (0)
 #define FLT_MAP(TI, TO, NUL, EXPR)                                                 \
     do {                                                                           \
-        const TI* p = s;                                                           \
-        TO* d = ray_data(out);                                                     \
-        for (int64_t i = 0; i < n; i++) {                                          \
+        const TI* p = (const TI*)c->x.p + i0;                                      \
+        TO* d = (TO*)c->out + i0;                                                  \
+        for (int64_t i = 0; i < m; i++) {                                          \
             TI x = p[i];                                                           \
             TO v = (EXPR);                                                         \
             int z = x != x || v != v;                                              \
@@ -759,9 +759,9 @@ static vuop_t uop_of(ray_t* (*f)(ray_t*)) {
     } while (0)
 #define FLT_LONG(TI, EXPR)                                                         \
     do {                                                                           \
-        const TI* p = s;                                                           \
-        int64_t* d = ray_data(out);                                                \
-        for (int64_t i = 0; i < n; i++) {                                          \
+        const TI* p = (const TI*)c->x.p + i0;                                      \
+        int64_t* d = (int64_t*)c->out + i0;                                        \
+        for (int64_t i = 0; i < m; i++) {                                          \
             TI x = p[i];                                                           \
             int64_t v = x != x ? NULL_I64 : (int64_t)(EXPR);                       \
             d[i] = v;                                                              \
@@ -769,27 +769,15 @@ static vuop_t uop_of(ray_t* (*f)(ray_t*)) {
         }                                                                          \
     } while (0)
 
-static ray_t* math_vec(ray_t* (*f)(ray_t*), ray_t* x) {
-    vuop_t op = uop_of(f);
-    int8_t t = x->type;
-    int64_t n = x->len;
-    if (!op || n <= 0) return NULL;
-    if (t != RAY_I16 && t != RAY_I32 && t != RAY_I64 && t != RAY_F32 && t != RAY_F64) return NULL;
-    int flt = t == RAY_F32 || t == RAY_F64;
-    if ((op == VU_FLOOR || op == VU_CEIL) && !flt) return NULL;
-    int8_t rt = op == VU_FLT ? RAY_F64 : (op == VU_FLOOR || op == VU_CEIL) ? RAY_I64 : t;
-    ray_t* out = ray_vec_new(rt, n);
-    if (!out || RAY_IS_ERR(out)) return out;
-    out->len = n;
-    const void* s = ray_data(x);
+static int math_body(const vctx_t* c, int64_t i0, int64_t m) {
+    vuop_t op = c->uop;
+    int8_t t = c->x.t;
     int any = 0;
     if (op == VU_FLT) {
-        double (*fn)(double) = libm_of(f);
-        double* d = ray_data(out);
-        if (t == RAY_F64) memcpy(d, s, (size_t)n * sizeof(double));
-        else widen_f(d, s, t, n);
-        for (int64_t i = 0; i < n; i++) {
-            double v = d[i] != d[i] ? d[i] : fn(d[i]);
+        double *d = (double*)c->out + i0, (*fn)(double) = c->fn;
+        const double* p = flt_run(d, &c->x, i0, m);    /* a narrow run widens straight into the rows it answers */
+        for (int64_t i = 0; i < m; i++) {
+            double v = p[i] != p[i] ? p[i] : fn(p[i]);
             int z = v != v;
             d[i] = z ? NULL_F64 : v;
             any |= z;
@@ -810,36 +798,36 @@ static ray_t* math_vec(ray_t* (*f)(ray_t*), ray_t* x) {
         if (op == VU_FLOOR) FLT_LONG(double, floor(x));
         else FLT_LONG(double, ceil(x));
     }
-    mark_nulls(out, any);
-    return out;
+    return any;
 }
 #undef INT_SIGN
 #undef FLT_MAP
 #undef FLT_LONG
 
+static ray_t* math_vec(ray_t* (*f)(ray_t*), ray_t* x) {
+    vuop_t op = uop_of(f);
+    int8_t t = x->type;
+    int64_t n = x->len;
+    if (!op || n <= 0) return NULL;
+    if (t != RAY_I16 && t != RAY_I32 && t != RAY_I64 && t != RAY_F32 && t != RAY_F64) return NULL;
+    int flt = t == RAY_F32 || t == RAY_F64;
+    if ((op == VU_FLOOR || op == VU_CEIL) && !flt) return NULL;
+    vctx_t c = {.body = math_body, .x = {.p = ray_data(x), .t = t}, .uop = op, .fn = libm_of(f)};
+    c.rt = op == VU_FLT ? RAY_F64 : (op == VU_FLOOR || op == VU_CEIL) ? RAY_I64 : t;
+    return lane_drive(&c, n);
+}
+
 /* q_signum_wrap's signum_atom over every lane it reads: a null is negative (-1i), and an int-backed null, being its
  * lane's least value, already is. */
 #define SIGN_SCAN(T, NEG)                                                          \
     do {                                                                           \
-        const T* p = s;                                                            \
-        for (int64_t i = 0; i < n; i++) d[i] = (NEG) ? -1 : p[i] > 0;              \
+        const T* p = (const T*)c->x.p + i0;                                        \
+        for (int64_t i = 0; i < m; i++) d[i] = (NEG) ? -1 : p[i] > 0;              \
     } while (0)
 
-static ray_t* signum_vec(ray_t* x) {
-    int8_t t = x->type;
-    int64_t n = x->len;
-    switch (t) {
-        case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
-        RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: break;
-        default: return NULL;
-    }
-    if (n <= 0) return NULL;
-    ray_t* out = ray_vec_new(RAY_I32, n);
-    if (!out || RAY_IS_ERR(out)) return out;
-    out->len = n;
-    int32_t* d = ray_data(out);
-    const void* s = ray_data(x);
-    switch (t) {
+static int signum_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int32_t* d = (int32_t*)c->out + i0;
+    switch (c->x.t) {
         case RAY_I16: SIGN_SCAN(int16_t, p[i] < 0); break;
         case RAY_I32: RAY_TEMPORAL32_CASES: SIGN_SCAN(int32_t, p[i] < 0); break;
         case RAY_I64: RAY_TEMPORAL64_CASES: SIGN_SCAN(int64_t, p[i] < 0); break;
@@ -847,9 +835,21 @@ static ray_t* signum_vec(ray_t* x) {
         case RAY_F64: RAY_TEMPORALF_CASES: SIGN_SCAN(double, !(p[i] >= 0)); break;
         default: SIGN_SCAN(uint8_t, 0); break;
     }
-    return out;
+    return 0;
 }
 #undef SIGN_SCAN
+
+static ray_t* signum_vec(ray_t* x) {
+    int8_t t = x->type;
+    switch (t) {
+        case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
+        RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: break;
+        default: return NULL;
+    }
+    if (x->len <= 0) return NULL;
+    vctx_t c = {.body = signum_body, .x = {.p = ray_data(x), .t = t}, .rt = RAY_I32};
+    return lane_drive(&c, x->len);
+}
 
 /* reciprocal is 1%x (q_reciprocal_wrap), asked of the binary seam; a temporal is ltime's */
 static ray_t* reciprocal_vec(ray_t* x) {
@@ -862,9 +862,25 @@ static ray_t* reciprocal_vec(ray_t* x) {
 
 #define NULL_SCAN(T, ISNULL)                                                       \
     do {                                                                           \
-        const T* p = s;                                                            \
-        for (int64_t i = 0; i < n; i++) o[i] = (uint8_t)(ISNULL);                  \
+        const T* p = (const T*)c->x.p + i0;                                        \
+        for (int64_t i = 0; i < m; i++) o[i] = (uint8_t)(ISNULL);                  \
     } while (0)
+
+/* the answer is a bool and holds no null, whatever it found */
+static int null_body(const vctx_t* c, int64_t i0, int64_t m) {
+    uint8_t* o = (uint8_t*)c->out + i0;
+    switch (c->x.t) {
+        case RAY_CHARV: NULL_SCAN(uint8_t, p[i] == 0x20); break;
+        case RAY_I16: NULL_SCAN(int16_t, p[i] == NULL_I16); break;
+        case RAY_I32: RAY_TEMPORAL32_CASES: NULL_SCAN(int32_t, p[i] == NULL_I32); break;
+        case RAY_I64: RAY_TEMPORAL64_CASES: NULL_SCAN(int64_t, p[i] == NULL_I64); break;
+        case RAY_F32: NULL_SCAN(float, p[i] != p[i]); break;
+        case RAY_F64: RAY_TEMPORALF_CASES: NULL_SCAN(double, p[i] != p[i]); break;
+        default: memset(o, 0, (size_t)m); break;       /* bool and byte carry no null */
+    }
+    return 0;
+}
+#undef NULL_SCAN
 
 ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
     if ((uintptr_t)f == (uintptr_t)q_string_fn && x && x->type == RAY_BYTE_ONLY && x->len > 0) return q_string_fn(x);
@@ -873,8 +889,7 @@ ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
     if ((uintptr_t)f == (uintptr_t)q_signum_wrap) return signum_vec(x);
     if ((uintptr_t)f == (uintptr_t)q_reciprocal_wrap) return reciprocal_vec(x);
     if ((uintptr_t)f != (uintptr_t)q_null_wrap) return math_vec(f, x);
-    int64_t n = x->len;
-    if (n <= 0) return NULL;
+    if (x->len <= 0) return NULL;
     int8_t t = x->type;
     switch (t) {
         case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_CHARV:
@@ -882,19 +897,6 @@ ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
         RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: break;
         default: return NULL;             /* sym, guid, str, list: their own null readings */
     }
-    ray_t* out = ray_vec_new(RAY_BOOL, n);
-    if (!out || RAY_IS_ERR(out)) return out;
-    out->len = n;
-    uint8_t* o = ray_data(out);
-    const void* s = ray_data(x);
-    switch (t) {
-        case RAY_CHARV: NULL_SCAN(uint8_t, p[i] == 0x20); break;
-        case RAY_I16: NULL_SCAN(int16_t, p[i] == NULL_I16); break;
-        case RAY_I32: RAY_TEMPORAL32_CASES: NULL_SCAN(int32_t, p[i] == NULL_I32); break;
-        case RAY_I64: RAY_TEMPORAL64_CASES: NULL_SCAN(int64_t, p[i] == NULL_I64); break;
-        case RAY_F32: NULL_SCAN(float, p[i] != p[i]); break;
-        case RAY_F64: RAY_TEMPORALF_CASES: NULL_SCAN(double, p[i] != p[i]); break;
-        default: memset(o, 0, (size_t)n); break;       /* bool and byte carry no null */
-    }
-    return out;
+    vctx_t c = {.body = null_body, .x = {.p = ray_data(x), .t = t}, .rt = RAY_BOOL};
+    return lane_drive(&c, x->len);
 }
