@@ -47,7 +47,7 @@
 #include "core/platform.h"    /* ray_thread_count — `\s 0W`; ray_phys_mem — `\w` mphy */
 #include "core/pool.h"        /* ray_pool_get / _init / _destroy — `\s` is the pool */
 #include "core/numparse.h"    /* ray_parse_i64 — the shared engine int parser (reuse) */
-#include "core/rand.h"        /* ray_rand_seed — `\S` re-seeds THE stream */
+#include "core/rand.h"        /* ray_rand_seed / ray_rand_state — `\S n` and `\S 0N` */
 #include "core/timer.h"       /* ray_timers_create/add/del — `\t N` timer heap */
 #include "core/profile.h"     /* ray_profile_now_ns — `\t`/`\ts` wall clock */
 #include "lang/eval.h"        /* ray_eval / ray_eval_get_restricted — timing + guard */
@@ -124,9 +124,9 @@ static ray_t* ctx_switch(const char* name, size_t len) {
  * kdb re-initializes its rng to the CONSTANT -314159i at startup
  * (basics/syscmds.md) so scripts using Roll/Deal/rand repeat; the stream it
  * seeds is core/rand.h's, shared by every `?` arm including guid.  `\S`
- * displays the LAST-INITIALIZED seed, never evolving rng state; reading the
- * live state (`\S 0N`, V3.6) is 'nyi. */
-static int32_t g_last_seed = -314159;
+ * displays the LAST-INITIALIZED seed, never evolving rng state; `\S 0N`
+ * (V3.6) reads the live counter as a long, which `\S n` takes back. */
+static int64_t g_last_seed = -314159;
 
 void q_sys_seed_init(void) {
     g_last_seed = -314159;
@@ -336,19 +336,14 @@ static ray_t* h_vfa(char cmd, const char* arg, size_t alen) {
 
 static ray_t* h_S(const char* arg, size_t alen) {
     if (alen == 0)                               /* `\S` — last-initialized seed */
-        return ray_i32(g_last_seed);
+        return g_last_seed > INT32_MIN && g_last_seed <= INT32_MAX ? ray_i32((int32_t)g_last_seed) : ray_i64(g_last_seed);
     if (alen == 2 && arg[0] == '0' && arg[1] == 'N')  /* `\S 0N` — live state */
-        return q_err(QE_NYI);
+        return ray_i64(ray_rand_state());
     int64_t v;
-    if (!parse_i64(arg, alen, &v))
+    if (!parse_i64(arg, alen, &v) || v == INT64_MIN)
         return q_err(QE_PARSE);         /* non-integer arg (unpinned) */
-    /* The seed is an INT (`\S` displays it as one): out-of-int-range values
-     * and the 0Ni sentinel are rejected, never silently truncated (codex P2,
-     * 2026-07-09). */
-    if (v <= INT32_MIN || v > INT32_MAX)
-        return q_err(QE_PARSE);
     ray_rand_seed(v);                            /* `\S n` — re-initialize */
-    g_last_seed = (int32_t)v;
+    g_last_seed = v;
     return NULL;                                 /* silent, like `\d ns` */
 }
 
