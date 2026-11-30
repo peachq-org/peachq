@@ -1,6 +1,5 @@
 /* ops/q_rand.c — the `?` roll / deal / permute / generate domain, drawing from
- * the ONE rng owner (core/rand.h, PCG64-DXSM) that the roll and guid kernels
- * also draw from, so `\S` reproduces every arm alike.
+ * the ONE rng owner (core/rand.h), so `\S` reproduces every arm alike.
  *
  * Split from ops/q_list.c (corridor pass, 2026-07-22) — pure function moves;
  * the shared internal surface lives in q_registry_internal.h. */
@@ -10,22 +9,105 @@
 #include "qlang/base/q_err.h"
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — THE conversion home */
 #include "qlang/ops/q_index.h"  /* q_index_at — out-of-range index yields typed nulls */
-#include "core/rand.h"     /* ray_rand_u64 / ray_rand_below — THE rng owner */
-#include "lang/internal.h" /* ray_rand_fn, ray_take_fn, ray_guid_fn, RAY_IS_TEMPORAL64/F */
+#include "core/rand.h"     /* THE rng owner */
+#include "core/pardbg.h"
+#include "core/runner.h"
+#include "ops/ops.h"       /* RAY_PARALLEL_THRESHOLD */
 #include "table/sym.h"     /* ray_sym_intern, RAY_SYM_W64 — sym generate */
 #include <math.h>          /* nextafter/nextafterf — float roll clamp */
-#include <stdint.h>        /* INT32/64 MIN/MAX */
+#include <stdint.h>
 #include <stdlib.h>        /* malloc, free */
+#include <string.h>        /* memcpy, memset */
 
 /* ===== `?` GENERATE arms (ref/deal.md "Generate") ===========================
- * Every arm draws 64 bits at a time from the one stream (`\S n` re-seeds them
- * all); each right-operand form yields a result of y's type per the docs table. */
+ * Element k of every roll is a function of the counter taken and k alone
+ * (core/rand.h), so the runner may cut the rows anywhere: any thread count
+ * draws the same answer. */
+enum { ROLL_BELOW, ROLL_BYTE, ROLL_FULL, ROLL_F64, ROLL_F32, ROLL_GUID };
+typedef struct {
+    int kind, w;   /* w: ROLL_FULL's integer width */
+    uint8_t off;   /* ROLL_BYTE: added to each draw */
+    uint64_t c, m;
+    int64_t at;    /* the chunk's first row */
+    double fy;
+    void* out;
+} roll_t;
 
-/* n?`m — n symbols of m chars each from "abcdefghijklmnop"; m is the numeric
- * symbol's NAME (`2 -> 2), 1<=m<=8 -> 'length otherwise (unpinned error
- * class; chosen to mirror the docs' n<=8 bound).  distinct (deal) draws by
- * generate-and-retry with a linear scan over accepted ids — fine at the
- * 16^m<=4.3e9 space for practical n; n>16^m is 'length. */
+static void roll_rows(void* ctx, uint32_t task, int64_t s, int64_t e) {
+    (void)task;
+    const roll_t* r = ctx;
+    uint64_t c = r->c;
+    s += r->at;
+    e += r->at;
+    switch (r->kind) {
+    case ROLL_BELOW:
+        for (int64_t k = s; k < e; k++) ((int64_t*)r->out)[k] = (int64_t)ray_rand_below_at(c, k, r->m);
+        break;
+    case ROLL_BYTE:
+        for (int64_t k = s; k < e; k++) ((uint8_t*)r->out)[k] = (uint8_t)(r->off + ray_rand_below_at(c, k, r->m));
+        break;
+    case ROLL_FULL: {   /* never 0N, -0W or 0W: a roll must not fabricate nulls or infinities */
+        int sh = 64 - r->w;
+        int64_t hi = (int64_t)(UINT64_MAX >> (sh + 1)), lo = -hi - 1;
+        for (int64_t k = s; k < e; k++) {
+            uint64_t x = ray_rand_at(c, k);
+            int64_t v = (int64_t)(x << sh) >> sh;
+            for (uint64_t j = 0; v == lo || v == lo + 1 || v == hi; j++) v = (int64_t)(ray_rand_at(x, j) << sh) >> sh;
+            ((int64_t*)r->out)[k] = v;
+        }
+        break;
+    }
+    case ROLL_F64:      /* 53 bits, each exact in a double; a rounding hit at the top is clamped back below y */
+        for (int64_t k = s; k < e; k++) {
+            double v = r->fy * ((double)(ray_rand_at(c, k) >> 11) * 0x1p-53);
+            ((double*)r->out)[k] = v >= r->fy && r->fy > 0 ? nextafter(r->fy, 0.0) : v;
+        }
+        break;
+    case ROLL_F32:
+        for (int64_t k = s; k < e; k++) {
+            float v = (float)(r->fy * ((double)(ray_rand_at(c, k) >> 11) * 0x1p-53));
+            ((float*)r->out)[k] = v >= (float)r->fy && r->fy > 0 ? nextafterf((float)r->fy, 0.0f) : v;
+        }
+        break;
+    case ROLL_GUID:     /* two draws, version 4 and variant 10 stamped over them */
+        for (int64_t k = s; k < e; k++) {
+            uint64_t d[2] = {ray_rand_at(c, 2 * (uint64_t)k), ray_rand_at(c, 2 * (uint64_t)k + 1)};
+            uint8_t* g = (uint8_t*)r->out + k * 16;
+            memcpy(g, d, 16);
+            g[6] = (g[6] & 0x0F) | 0x40;
+            g[8] = (g[8] & 0x3F) | 0x80;
+        }
+        break;
+    }
+}
+
+/* n rows into r->out, a chunk per run so an interrupt is polled between them; 0 when interrupted. */
+static int roll_run(roll_t* r, int64_t n) {
+    const int64_t chunk = INT64_C(1) << 22;
+    r->c = ray_rand_take(r->kind == ROLL_GUID ? 2 * n : n);
+    for (r->at = 0; r->at < n; r->at += chunk) {
+        if (ray_interrupted()) return 0;
+        ray_run_plan_t plan = ray_run_plan(n - r->at < chunk ? n - r->at : chunk, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
+        ray_run(&plan, roll_rows, r);
+    }
+    return 1;
+}
+
+static ray_t* roll_vec(int8_t type, roll_t r, int64_t n) {
+    ray_t* out = ray_vec_new(type, n > 0 ? n : 1);
+    if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
+    out->len = n;
+    r.out = ray_data(out);
+    if (!roll_run(&r, n)) { ray_release(out); return q_err(QE_STOP); }
+    return out;
+}
+
+/* n?`m — n symbols of m chars each from "abcdefghijklmnop", one draw a symbol;
+ * m is the numeric symbol's NAME (`2 -> 2), 1<=m<=8 -> 'length otherwise
+ * (unpinned error class; chosen to mirror the docs' n<=8 bound).  distinct
+ * (deal) redraws a repeat from the draw's side stream, with a linear scan over
+ * accepted ids — fine at the 16^m<=4.3e9 space for practical n; n>16^m is
+ * 'length. */
 static ray_t* gen_syms(int64_t n, ray_t* ysym, int distinct) {
     static const char letters[] = "abcdefghijklmnop";
     ray_t* nm = ray_sym_str(ysym->i64);
@@ -52,12 +134,14 @@ static ray_t* gen_syms(int64_t n, ray_t* ysym, int distinct) {
     }
     ray_t* out = ray_sym_vec_new(RAY_SYM_W64, n > 0 ? n : 1);
     if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
+    uint64_t c = ray_rand_take(n);
     for (int64_t i = 0; i < n; i++) {
         if ((i & 0xFFFF) == 0 && ray_interrupted()) { ray_release(out); return q_err(QE_STOP); }
         char buf[8];
         int64_t id;
-        for (;;) {
-            for (int64_t j = 0; j < m; j++) buf[j] = letters[ray_rand_u64() & 15];
+        uint64_t x = ray_rand_at(c, (uint64_t)i);
+        for (uint64_t r = 0;; x = ray_rand_at(x, r++)) {
+            for (int64_t j = 0; j < m; j++) buf[j] = letters[(x >> (4 * j)) & 15];
             id = ray_sym_intern(buf, (size_t)m);
             if (!distinct) break;
             const int64_t* got = (const int64_t*)ray_data(out);
@@ -71,68 +155,13 @@ static ray_t* gen_syms(int64_t n, ray_t* ysym, int distinct) {
     return out;
 }
 
-/* n?f — uniform floats in [0,y); result is y's type (F64 float / F32 real).
- * 53 random bits give the fraction (every one exact in a double); a rounding
- * hit at the top is clamped back below y so the [0,y) contract holds exactly. */
+/* n?f — uniform floats in [0,y); result is y's type (F64 float / F32 real). */
 static ray_t* gen_floats(int64_t n, ray_t* y) {
     double fy;
     int f32 = (y->type == -RAY_F32);
     if (!q_type_strict_f64(y, &fy) || fy != fy || fy < 0)
         return q_err(QE_DOMAIN);
-    ray_t* out = ray_vec_new(f32 ? RAY_F32 : RAY_F64, n > 0 ? n : 1);
-    if (RAY_IS_ERR(out)) return out;
-    out->len = n;
-    for (int64_t i = 0; i < n; i++) {
-        uint64_t u = ray_rand_u64() >> 11;
-        double v = fy * ((double)u / 9007199254740992.0);       /* / 2^53 */
-        if (f32) {
-            float fv = (float)v;
-            if (fv >= (float)fy && fy > 0) fv = nextafterf((float)fy, 0.0f);
-            ((float*)ray_data(out))[i] = fv;
-        } else {
-            if (v >= fy && fy > 0) v = nextafter(fy, 0.0);
-            ((double*)ray_data(out))[i] = v;
-        }
-    }
-    return out;
-}
-
-/* n?0b — random booleans (01b). */
-static ray_t* gen_bits(int64_t n) {
-    ray_t* out = ray_vec_new(RAY_BOOL, n > 0 ? n : 1);
-    if (RAY_IS_ERR(out)) return out;
-    out->len = n;
-    for (int64_t i = 0; i < n; i++) ((bool*)ray_data(out))[i] = ray_rand_u64() & 1;
-    return out;
-}
-
-/* n?0x0 — random bytes 0x00-0xff. */
-static ray_t* gen_bytes(int64_t n) {
-    ray_t* out = ray_vec_new(RAY_BYTE_ONLY, n > 0 ? n : 1);
-    if (RAY_IS_ERR(out)) return out;
-    out->len = n;
-    for (int64_t i = 0; i < n; i++)
-        ((uint8_t*)ray_data(out))[i] = (uint8_t)(ray_rand_u64() & 0xFF);
-    return out;
-}
-
-/* n?0 / n?0i / n?0h — full range of a w-bit integer, as longs the caller narrows.
- * The engine's sentinel values (0N=min, -0W=min+1, 0W=max) are never generated
- * (rejection loop) — a roll must not fabricate nulls/infinities. */
-static ray_t* gen_full(int64_t n, int w) {
-    int64_t hi = w == 64 ? INT64_MAX : (INT64_C(1) << (w - 1)) - 1, lo = -hi - 1;
-    ray_t* out = ray_vec_new(RAY_I64, n > 0 ? n : 1);
-    if (RAY_IS_ERR(out)) return out;
-    out->len = n;
-    int64_t* d = (int64_t*)ray_data(out);
-    for (int64_t i = 0; i < n; i++) {
-        int64_t v;
-        do {
-            v = (int64_t)(ray_rand_u64() << (64 - w)) >> (64 - w);
-        } while (v == lo || v == lo + 1 || v == hi);
-        d[i] = v;
-    }
-    return out;
+    return roll_vec(f32 ? RAY_F32 : RAY_F64, (roll_t){.kind = f32 ? ROLL_F32 : ROLL_F64, .fy = fy}, n);
 }
 
 /* n?t — temporal roll, uniform on [0,y) over the backing payload (ref/deal.md:
@@ -151,11 +180,7 @@ static ray_t* gen_temporal(int64_t n, ray_t* y) {
     } else {
         int64_t m = RAY_IS_TEMPORAL64(tag) ? y->i64 : (int64_t)y->i32;
         if (m < 0) return q_err(QE_DOMAIN);   /* nulls are negative sentinels */
-        v = ray_vec_new(RAY_I64, n > 0 ? n : 1);
-        if (RAY_IS_ERR(v)) return v;
-        v->len = n;
-        int64_t* d = (int64_t*)ray_data(v);
-        for (int64_t i = 0; i < n; i++) d[i] = m ? (int64_t)ray_rand_below((uint64_t)m) : 0;
+        v = roll_vec(RAY_I64, (roll_t){.kind = ROLL_BELOW, .m = (uint64_t)m}, n);
     }
     if (!v || RAY_IS_ERR(v)) return v;
     ray_t* r = q_dollar_cast(tag, v);
@@ -170,31 +195,61 @@ static ray_t* gen_chars(int64_t n) {
     char stackb[1024] = "";
     char* b = (n < (int64_t)sizeof stackb) ? stackb : malloc((size_t)n + 1);
     if (!b) return q_err(QE_WSFULL);
-    for (int64_t i = 0; i < n; i++) b[i] = (char)('a' + ray_rand_below(26));
-    ray_t* s = ray_str(b, (size_t)n);
+    roll_t r = {.kind = ROLL_BYTE, .m = 26, .off = 'a', .out = b};
+    ray_t* s = roll_run(&r, n) ? ray_str(b, (size_t)n) : q_err(QE_STOP);
     if (b != stackb) free(b);
     return s;
 }
 
-/* Deal n distinct values from [0,total) — partial Fisher-Yates over `til total`,
- * take the first n (kdb deal / permute).  The partner index MUST come from the
- * bounded draw: a raw `% range` biases every permutation, and on a 15-bit CRT
- * truncates the prefix into a 32K window.  n<=total required.  Result is an
- * owned I64 vector. */
+/* Floyd's sample keeps its picks in a set of int64s, open-addressed, -1 empty; 0 when v was already in. */
+static int set_add(int64_t* set, uint64_t mask, int sh, int64_t v) {
+    for (uint64_t h = ((uint64_t)v * 0x9e3779b97f4a7c15ULL) >> sh;; h = (h + 1) & mask) {
+        if (set[h] == v) return 0;
+        if (set[h] < 0) { set[h] = v; return 1; }
+    }
+}
+
+/* Deal n distinct values from [0,total) in random order (kdb deal / permute).
+ * Far below the range (n·8 < total) Floyd's algorithm then a shuffle of the n
+ * picks keep memory O(n), so `-1000?1000000000000` never materialises its range; else a
+ * partial Fisher-Yates over `til total`.  Every index comes from the bounded
+ * draw: a raw `% range` biases every permutation.  Result is an owned I64
+ * vector. */
 static ray_t* deal_indices(int64_t n, int64_t total) {
     if (n < 0) return q_err(QE_DOMAIN);
     if (n > total) return q_err(QE_LENGTH);
-    ray_t* arr = ray_vec_new(RAY_I64, total > 0 ? total : 1);
-    if (RAY_IS_ERR(arr)) return arr;
-    arr->len = total;
+    int floyd = n <= (total - 1) / 8;
+    ray_t* arr = ray_vec_new(RAY_I64, floyd ? (n > 0 ? n : 1) : (total > 0 ? total : 1));
+    if (!arr || RAY_IS_ERR(arr)) return arr ? arr : q_err(QE_OOM);
     int64_t* a = (int64_t*)ray_data(arr);
-    for (int64_t i = 0; i < total; i++) a[i] = i;
+    if (!floyd) {
+        uint64_t c = ray_rand_take(n);
+        for (int64_t i = 0; i < total; i++) a[i] = i;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t j = i + (int64_t)ray_rand_below_at(c, (uint64_t)i, (uint64_t)(total - i));
+            int64_t t = a[i]; a[i] = a[j]; a[j] = t;
+        }
+        arr->len = n;
+        return arr;
+    }
+    int bits = 4;
+    while ((INT64_C(1) << bits) < 2 * n) bits++;
+    int64_t* set = malloc(sizeof(int64_t) << bits);
+    if (!set) { ray_release(arr); return q_err(QE_WSFULL); }
+    memset(set, 0xff, sizeof(int64_t) << bits);
+    uint64_t c = ray_rand_take(2 * n);
     for (int64_t i = 0; i < n; i++) {
-        int64_t range = total - i;
-        int64_t j = i + (int64_t)ray_rand_below((uint64_t)range);
+        int64_t j = total - n + i;
+        int64_t t = (int64_t)ray_rand_below_at(c, (uint64_t)i, (uint64_t)j + 1);
+        if (!set_add(set, (UINT64_C(1) << bits) - 1, 64 - bits, t)) set_add(set, (UINT64_C(1) << bits) - 1, 64 - bits, t = j);
+        a[i] = t;
+    }
+    free(set);
+    for (int64_t i = n - 1; i > 0; i--) {
+        int64_t j = (int64_t)ray_rand_below_at(c, (uint64_t)(n + i), (uint64_t)i + 1);
         int64_t t = a[i]; a[i] = a[j]; a[j] = t;
     }
-    arr->len = n;                          /* take first n (buffer already sized) */
+    arr->len = n;
     return arr;
 }
 
@@ -215,7 +270,7 @@ static ray_t* deal_pick(int64_t n, ray_t* y) {
  *   n ? list   -> pick: n random indices gathered from the list
  *   -n ? m / 0N ? m -> deal / permute (deal_indices)
  *   generate arms (`m sym, float, temporal, " ", 0b, 0x0, 0h, 0, 0i, 0Ng) ->
- *   gen_* above.  Deferred cells (error, never a wrong answer):
+ *   gen_* and roll_vec above.  Deferred cells (error, never a wrong answer):
  *   non-" " char pick (string model), deal of 0h/0/0i/0x0. */
 ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
     ray_t* ee = q_enum_extend_try(x, y);   /* `x?y` Enum Extend: sym handle ? syms */
@@ -239,9 +294,6 @@ ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
     int64_t n = deal ? -nx : nx;
     if (y && (ray_is_vec(y) || y->type == RAY_LIST)) {
         if (deal) return deal_pick(n, y);     /* -n?list — deal, no replacement */
-        /* n?list — pick.  Indices draw via the engine KERNEL directly
-         * (ray_rand_fn), not the env name — the bootstrap shadow-rebinds root
-         * `rand` to `.q.rand`. */
         if (q_count(y) == 0) {
             /* n?empty indexes past the end: n nulls of y's type, so rand stays {first 1?x} */
             ray_t* zero = ray_i64(0);
@@ -254,11 +306,7 @@ ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
             ray_release(idx);
             return out;
         }
-        ray_t* cnt = ray_i64(n);
-        ray_t* len = ray_i64(q_count(y));
-        ray_t* idx = ray_rand_fn(cnt, len);
-        ray_release(cnt);
-        ray_release(len);
+        ray_t* idx = roll_vec(RAY_I64, (roll_t){.kind = ROLL_BELOW, .m = (uint64_t)q_count(y)}, n);
         if (!idx || RAY_IS_ERR(idx)) return idx;
         ray_t* out = ray_at_fn(y, idx);
         ray_release(idx);
@@ -276,37 +324,28 @@ ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
         switch ((ray_type_e)-y->type) {
         case RAY_LIST:                          /* dead arm: an atom tag is strictly negative */
             break;
-        case RAY_GUID: {                        /* n?0Ng / -n?0Ng — env guid.
+        case RAY_GUID:                          /* n?0Ng / -n?0Ng.
              * Deal reuses the same generator: distinctness rests on the
              * 122-bit space (collisions negligible); kdb's process/time deal
              * seed nuance is NOT reproduced (recorded divergence). */
             if (!RAY_ATOM_IS_NULL(y))
                 return q_err(QE_TYPE);   /* guid generate needs 0Ng */
-            ray_t* cnt = ray_i64(n);
-            ray_t* g = ray_guid_fn(cnt);
-            ray_release(cnt);
-            return g;
-        }
+            return roll_vec(RAY_GUID, (roll_t){.kind = ROLL_GUID}, n);
         case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_I16: case RAY_I32: case RAY_I64: {
             int8_t tag = (int8_t)-y->type;     /* til y, typed as y (n?1b is all 0b) */
             if (deal && tag == RAY_BOOL) return q_err(QE_TYPE);
             int64_t m = tag == RAY_BOOL ? y->b8 : tag == RAY_BYTE_ONLY ? y->u8 : q_type_iatom_val(y);
             if (m == 0 && deal) return q_err(QE_NYI);
-            if (m == 0 && tag == RAY_BOOL) return gen_bits(n);      /* n?0b */
-            if (m == 0 && tag == RAY_BYTE_ONLY) return gen_bytes(n); /* n?0x0 */
+            if (m == 0 && tag == RAY_BOOL) return roll_vec(RAY_BOOL, (roll_t){.kind = ROLL_BYTE, .m = 2}, n);
+            if (m == 0 && tag == RAY_BYTE_ONLY) return roll_vec(RAY_BYTE_ONLY, (roll_t){.kind = ROLL_BYTE, .m = 256}, n);
             if (m < 0) return q_err(QE_DOMAIN);  /* nulls are negative sentinels */
             ray_t* v;
-            if (m == 0) {
-                v = gen_full(n, tag == RAY_I64 ? 64 : tag == RAY_I32 ? 32 : 16);
-            } else if (deal) {
+            if (m == 0)                         /* n?0 / n?0i / n?0h — the full range, as longs narrowed below */
+                v = roll_vec(RAY_I64, (roll_t){.kind = ROLL_FULL, .w = tag == RAY_I64 ? 64 : tag == RAY_I32 ? 32 : 16}, n);
+            else if (deal)
                 v = deal_indices(n, m);         /* -n?m — deal, no replacement */
-            } else {
-                ray_t* cnt = ray_i64(n);        /* n?m — roll via the kernel */
-                ray_t* mx = ray_i64(m);
-                v = ray_rand_fn(cnt, mx);
-                ray_release(cnt);
-                ray_release(mx);
-            }
+            else
+                v = roll_vec(RAY_I64, (roll_t){.kind = ROLL_BELOW, .m = (uint64_t)m}, n);
             if (!v || RAY_IS_ERR(v) || tag == RAY_I64) return v;
             ray_t* r = q_dollar_cast(tag, v);
             ray_release(v);
