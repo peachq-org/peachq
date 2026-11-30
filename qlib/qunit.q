@@ -55,8 +55,8 @@ assertThat:{ [actual; relation; expected; msg]
     relationPassed:.[relation; (actual; expected); 0b];
     lg $[relationPassed; "passed"; "FAILED"]," -> ",msg;
     if[not relationPassed;
-        lg "expected = ",-3!expected;
-        lg "actual = ",-3!actual;];
+        lg "expected = ",200 sublist -3!expected;
+        lg "actual = ",200 sublist -3!actual;];
     ar::`actual`expected`msg!(actual;expected;msg);
     doCheck[relationPassed;"assertThatFAIL"];
     actual};
@@ -99,6 +99,11 @@ assertEquals:{ [actual; expected; msg]
         doCheck[all/[a=e]; "assertEquals tables have same data"];
         :a];
     assertThat[a;~;e;msg]};
+
+// assertEquals with no message, for a test whose expression and expected value say it all
+eq:{[actual; expected] assertEquals[actual; expected; ""]};
+true:{[actual] assertTrue[actual; ""]};
+err:{[f; x] assertError[f; x; ""]};
 
 // Assert that actual and expected values are almost equal i.e. that floating types 8/9h are within a small specified difference.
 // @param actual An object representing the actual result value
@@ -326,10 +331,11 @@ waitForOrElse:{ [f; check; dflt] @[waitFor[f;]; check; dflt]};
 / @return string
 verdict:{ [resultTbl]
     s:resultTbl[`status] except `skip;
-    p:sum `pass=s;
+    p:sum s in `pass`kfail;
+    e:raze {[t; st; w] $[c:sum st=t`status; ", ",string[c]," ",w; ""]}[resultTbl]'[`kfail`xpass`skip; ("kfail";"xpass";"skipped")];
     $[p=n:count s;
-        "=== PASS - ",string[p]," of ",string[n]," ===";
-        "=== FAILED - ",string[p]," of ",string[n]," passed, ",string[n-p]," failed ==="]};
+        "=== PASS - ",string[p]," of ",string[n],e," ===";
+        "=== FAILED - ",string[p]," of ",string[n]," passed, ",string[n-p]," failed",e," ==="]};
 
 / Run all tests in selected namespaces, return table of pass/fails/timings.
 / @param nsList symbol list of namespaces that contains test e.g. `.mytests`yourtests, run as named; or :: for every
@@ -360,8 +366,9 @@ runTests:{ [nsList]
     if[0=count a; 'noTestsFound];
     // if no parameters actually used, remove the column
     a:$[all ()~/:a`parameter; delete parameter from a; a];
-    / what failed goes first, and stays first: `error and `fail sort ahead of `pass, and `skip after it
-    a:`status xasc a uj ([] status:(count sk)#`skip; name:sk; namespace:sk);
+    / what failed goes first, and stays first
+    a:a uj ([] status:(count sk)#`skip; name:sk; namespace:sk);
+    a:a iasc `xpass`error`fail`pass`kfail`skip?a`status;
     / the verdict leads so a long table cannot push it off the top, and trails so
     / it is the last line on screen but one: what was skipped is the last. The table between them is still the return.
     v:verdict a;
@@ -414,7 +421,7 @@ runNsTests:{ [ns]
     
 / for fully specified test function in namespace get its config dictionary.
 getConf:{ [fn]     
-    d:`maxTime`maxMem!(0Wj;0Wj); / default
+    d:`maxTime`maxMem`knownFail`skip!(0Wj;0Wj;"";""); / default
     conf: @[{{ .[`$".",string x 1;`qunitConfig,x 2] }` vs x}; fn; ``!``];
     $[99h~type conf; d,conf; d]};
     
@@ -426,6 +433,9 @@ runTest:{ [fn]
     // check single arg function
     validTest:$[100h~type vFn:value fn; $[1~count (value vFn) 1; 1b; 0b]; 0b];
     if[not validTest; :(0b;0b;"test should be single arg function")];
+    c:getConf fn;
+    if[count c`skip; lg "skipped -> ",c`skip;
+        :`result`time`mem`status`actual`expected`msg`maxTime`maxMem!(::;0N;0N;`skip;`;`;c`skip;c`maxTime;c`maxMem)];
     failFlag:: 0b;
     ar::EMPTYAR;
     // run setUp*
@@ -440,9 +450,11 @@ runTest:{ [fn]
     if[count ns; run each findFuncs[ns;"tearDown*";0b]];
     // cleanup dict format
     r[`status]: $[failFlag; `fail; $[not r `ran; `error; `pass]];
-    r,:ar,`maxTime`maxMem#getConf fn; / show last assert on failure
+    r,:ar,`maxTime`maxMem#c; / show last assert on failure
     if[not[failFlag] and any r[`time`mem]>r`maxTime`maxMem;
         r[`status`msg]:(`fail;"exceeded max config time/mem")];
+    if[count k:c`knownFail;
+        r[`status`msg]:$[`pass=r`status; (`xpass;"known failure now passes: ",k); (`kfail;k)]];
     `ran _ r};    
 
 mock:{ [name; val]
@@ -510,7 +522,7 @@ generateReport:{ [runTestsResult; path]
         f "<textarea class='actual'>",.Q.s[testDict`actual],"</textarea>";
         f "<textarea class='expected'>",.Q.s[testDict`expected],"</textarea></div>";
         };
-    testToHtml[f;] each select from runTestsResult where status=`fail;
+    testToHtml[f;] each select from runTestsResult where status in `fail`xpass;
     f "<h2>Log</h2><textarea class='log'>";
     f each 2 _ .qunit.l;
     f "</textarea>";
@@ -532,14 +544,14 @@ junit:{ [results]
     if[not `parameter in cols t; t:update parameter:(count t)#enlist () from t];
     origC:system "c"; system "c 2000 2000";
     attrs:{" " sv {string[x],"=\"",xmlText[y],"\""}'[key x; value x]};
-    tally:{`tests`failures`errors`skipped`time!(string count[x],sum each x[`status]=/:`fail`error`skip),
+    tally:{`tests`failures`errors`skipped`time!(string count[x],sum each x[`status] in/:(`fail`xpass;`error;`skip`kfail)),
         enlist string sum[x`time]%1000};
     txt:{$[10h=abs type x; (),x; -11h=type x; string x; -3!x]};
     case:{ [attrs; txt; r]
         n:string[last ` vs r`name],$[0=count p:r`parameter; ""; "[",(-3!p),"]"];
         a:"<testcase ",attrs `classname`name`time!(string r`namespace; n; string r[`time]%1000);
         $[`pass=s:r`status; enlist a,"/>";
-          `skip=s; (a,">"; "<skipped/>"; "</testcase>");
+          s in `skip`kfail; (a,">"; $[count m:txt r`msg; "<skipped message=\"",xmlText[m],"\"/>"; "<skipped/>"]; "</testcase>");
           `error=s; (a,">"; "<error message=\"",xmlText[txt r`result],"\"/>"; "</testcase>");
           (a,">"; "<failure message=\"",xmlText[txt r`msg],"\">",xmlText["expected: ",-3!r`expected];
             xmlText["actual: ",-3!r`actual],"</failure>"; "</testcase>")]}[attrs; txt];
