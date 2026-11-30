@@ -26,7 +26,9 @@
 #include "lang/internal.h"
 #include "core/types.h"
 #include "core/pool.h"
-#include "core/rand.h"      /* ray_rand_below — the roll draw */
+#include "core/pardbg.h"
+#include "core/runner.h"
+#include "core/rand.h"     /* ray_rand_below — the roll draw */
 #include "mem/sys.h"
 #include "ops/hash.h"
 #include "ops/internal.h"   /* col_propagate_str_pool */
@@ -1619,6 +1621,24 @@ ray_t* ray_sect_fn(ray_t* vec1, ray_t* vec2) {
     return result;
 }
 
+#define TAKE_FILL(T) { T* p = (T*)d, v; memcpy(&v, d, sizeof v); for (int64_t i = start; i < end; i++) p[i] = v; return; }
+/* copies row 0's bytes over [start, end): row 0 is seeded by store_typed_elem, so every per-type rule is its */
+static void take_fill(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    ray_t* r = ctx;
+    char* d = ray_data(r);
+    size_t w = ray_sym_elem_size(r->type, r->attrs), k = 1;
+    if (start < 1) start = 1;
+    while (k < w && d[k] == d[0]) k++;
+    if (k == w) { memset(d + start * w, d[0], (size_t)(end - start) * w); return; }
+    switch (w) {
+        case 2: TAKE_FILL(uint16_t)
+        case 4: TAKE_FILL(uint32_t)
+        case 8: TAKE_FILL(uint64_t)
+    }
+    if (w == 16) for (int64_t i = start; i < end; i++) memcpy(d + i * 16, d, 16);
+}
+#undef TAKE_FILL
+
 /* (take vec n) — first n elements (positive) or last |n| elements (negative) */
 ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
@@ -1786,8 +1806,10 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
         ray_t* result = ray_vec_new(vtype, count);
         if (RAY_IS_ERR(result)) return result;
         result->len = count;
-        for (int64_t i = 0; i < count; i++)
-            store_typed_elem(result, i, vec);
+        if (count == 0) return result;
+        store_typed_elem(result, 0, vec);
+        ray_run_plan_t plan = ray_run_plan(count, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
+        ray_run(&plan, take_fill, result);
         return result;
     }
     /* String take: (take "hello" 3) → "hel", with wrapping extension */
