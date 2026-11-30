@@ -121,13 +121,9 @@ ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx
  * its id's answer.  Owned: the distinct answers gathered by item, so a typed vector where they collapse to one and
  * otherwise a list whose items SHARE an answer per id, which the caller collapses as it does its own walk's list;
  * or the error of the first item to raise one.  NULL = not taken, the caller's walk stands and may ask `one`
- * again: any other x, a short one, `u#` or too few repeats met to repay the table, an enumeration far smaller than
- * its domain or over no symbol list. */
+ * again: any other x, a short one, `u#` or too few repeated ids met, an enumeration far smaller than its domain or
+ * over no symbol list. */
 ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx);
-
-/* The atomic monads that answer for a symbol by its text alone (string, upper, lower), by entry point: the lift
- * takes the law above for these only, since an atomic monad may act per item (`~:` of a file symbol deletes it). */
-bool q_str_unit_fn(ray_t* (*f)(ray_t*));
 
 /* read0's lines from bytes: split on '\n', a trailing '\r' stripped from each, a single trailing empty line
  * dropped; -RAY_STR atoms (q_str_charv_out gives the q form). */

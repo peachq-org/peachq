@@ -126,6 +126,26 @@ static ray_t* pq_loaded_fn(ray_t* x) {
     return g_loaded;
 }
 
+/* `.pq.dbg.par[]` — the morsel programme's knobs and counters, and the Each sites one direct call answered */
+static ray_t* pq_dbg_par_fn(ray_t* x) {
+    (void)x;
+    static const char* const names[] = { "dispatches", "tasks", "parMin", "taskMorsels", "parked", "taskRows",
+                                         "replaced" };
+    int64_t vals[] = { (int64_t)atomic_load_explicit(&ray_pardbg_dispatches, memory_order_relaxed),
+                       (int64_t)atomic_load_explicit(&ray_pardbg_tasks, memory_order_relaxed),
+                       ray_pardbg_min(RAY_PARALLEL_THRESHOLD), ray_pardbg_task_morsels,
+                       (int64_t)atomic_load_explicit(&ray_pardbg_parked, memory_order_relaxed), ray_pardbg_task_rows,
+                       (int64_t)q_adverb_replaced() };
+    enum { N = sizeof names / sizeof *names };
+    _Static_assert(N == sizeof vals / sizeof *vals, "one value per name");
+    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, N);
+    for (int i = 0; i < N && keys && !RAY_IS_ERR(keys); i++) {
+        int64_t id = ray_sym_intern_runtime(names[i], strlen(names[i]));
+        keys = ray_vec_append(keys, &id);
+    }
+    return ray_dict_new(keys, ray_vec_from_raw(RAY_I64, vals, N));
+}
+
 /* The native sets by file stem: `.pq.load_natives`csv` binds what `.csv`
  * calls.  `pq` is the session set `.pq` needs (connections, the provider
  * load, the terminal, the syntax tree, rank); `str` is both string engines; `termbox` includes the
@@ -134,7 +154,7 @@ static void pq_set_pq(void)      { q_conn_pq_register(); q_provider_pq_register(
                                    q_ctx_pq_register(); q_tls_pq_register(); q_syntax_pq_register();
                                    q_outline_pq_register(); q_profile_pq_register();
                                    pq_bind(".pq.i.loaded", pq_loaded_fn); pq_bind(".pq.i.valence", q_eval_apply_ranks);
-                                   pq_bind(".pq.dbg.par", ray_pardbg_par_fn); }
+                                   pq_bind(".pq.dbg.par", pq_dbg_par_fn); }
 static void pq_set_str(void)     { q_strfmt_register(); q_strns_register(); }
 static void pq_set_termbox(void) { q_termbox_register(); q_beep_register(); }
 static const struct { const char* name; void (*bind)(void); } PQ_SETS[] = {

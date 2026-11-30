@@ -15,10 +15,9 @@ extern int64_t           ray_pardbg_task_rows;     /* core/runner.h's slice alon
 extern _Atomic(uint64_t) ray_pardbg_dispatches;
 extern _Atomic(uint64_t) ray_pardbg_tasks;
 extern _Atomic(uint64_t) ray_pardbg_parked;        /* dispatch calls made while workers exist and none is admitted */
-extern int64_t           ray_pardbg_no_replace;    /* PEACHQ_NO_REPLACE=1: the adverb site replaces nothing */
-extern _Atomic(uint64_t) ray_pardbg_replaced;      /* adverb applications answered by one direct call */
 
 void ray_pardbg_init(void);
+int64_t ray_pardbg_env(const char* name, int64_t max, int64_t unset);   /* the integer in 1..max, else unset */
 
 static inline int64_t ray_pardbg_min(int64_t production) {
     return ray_pardbg_par_min ? ray_pardbg_par_min : production;
@@ -34,7 +33,5 @@ static inline void ray_pardbg_count(uint32_t n_tasks, uint32_t n_admitted, uint3
     atomic_fetch_add_explicit(&ray_pardbg_dispatches, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&ray_pardbg_tasks, n_tasks, memory_order_relaxed);
 }
-
-ray_t* ray_pardbg_par_fn(ray_t* x);
 
 #endif /* RAY_PARDBG_H */

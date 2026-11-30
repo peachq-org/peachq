@@ -531,9 +531,22 @@ static ray_t* unary_elem(ray_unary_fn fn, ray_t* e) {
 
 static ray_t* unary_one(ray_t* e, void* fn) { return ((ray_unary_fn)(uintptr_t)fn)(e); }
 
-/* the symbol-domain law at the atomic lift, for the kernels that only read their item; NULL = not taken */
+/* The kernels of the atomic monads that answer for a symbol by its text alone: the symbol-domain law is taken for
+ * these only, since an atomic monad may act per item (`~:` of a file symbol deletes it). */
+static ray_unary_fn g_text_units[3];
+
+void q_eval_apply_registry_ready(void) {
+    static const char* const units[3] = { "string", "upper", "lower" };
+    for (int i = 0; i < 3; i++) {
+        ray_t* v = q_registry_row_value(q_ops_find(units[i], (int)strlen(units[i])), Q_MONADIC);
+        g_text_units[i] = v && v->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)v->i64 : NULL;
+    }
+}
+
+/* the symbol-domain law at the atomic lift; NULL = not taken */
 static ray_t* map_unary_per_sym(ray_unary_fn fn, ray_t* arg) {
-    ray_t* r = q_str_unit_fn(fn) ? q_str_sym_domain_map(arg, unary_one, (void*)(uintptr_t)fn) : NULL;
+    int unit = fn == g_text_units[0] || fn == g_text_units[1] || fn == g_text_units[2];
+    ray_t* r = unit ? q_str_sym_domain_map(arg, unary_one, (void*)(uintptr_t)fn) : NULL;
     return !r || RAY_IS_ERR(r) ? r : q_eval_apply_collapse(r);
 }
 
@@ -2095,7 +2108,7 @@ static int fixed_verb(ray_t* fv, const q_op_t* row, int64_t n) {
 static inline const q_op_t* hof_row(ray_t* fv, const q_op_t* row, q_car_kind_t kind, int64_t n) {
     if (n != 2) return NULL;
     /* a keyword-HOF lambda is q.q's, so boot-marked (asserted at registration): a user lambda skips the probe */
-    if (!row && kind == Q_EVAL_CAR_LAMBDA && car_slots(fv)[LAM_BOOT]) row = q_registry_row_of(fv, Q_DYADIC);
+    if (!row && kind == Q_EVAL_CAR_LAMBDA && q_eval_apply_lambda_is_boot(fv)) row = q_registry_row_of(fv, Q_DYADIC);
     return row && row->adverb_hof && row->lex == QLEX_KW ? row : NULL;
 }
 

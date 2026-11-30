@@ -47,6 +47,15 @@ typedef struct {
 
 typedef _Atomic(uint64_t) sym_word_t;
 
+/* Per-sym facts, one bit each, 64 syms to a group, parallel to strings[]:
+ *   SYM_DOTTED  — the name splits into segments, cached in `segments`;
+ *   SYM_SCANNED — sym_cache_segments has settled the sym (cached, or decided it is plain); clear after a transient
+ *                 cache OOM on first intern, so a later intern of the same name retries;
+ *   SYM_HAS_DOT — the spelling holds a '.' anywhere (`.ns`, `a.` and `a..b` too, which do not split).
+ * Read with no lock, so growth copies into a new table and retires the old one until destroy. */
+enum { SYM_DOTTED, SYM_SCANNED, SYM_HAS_DOT, SYM_FACTS };
+typedef struct { uint32_t groups; sym_word_t w[][SYM_FACTS]; } sym_meta_t;
+
 typedef struct {
     /* Hash table: each bucket stores (hash32 << 32) | (id + 1), 0 = empty */
     uint64_t*  buckets;
@@ -57,24 +66,10 @@ typedef struct {
     uint32_t   str_count;
     uint32_t   str_cap;
 
-    /* Per-sym dotted-path metadata, parallel to strings[].
-     * `dotted` is a bitmap (1 bit per sym_id); bit set = name is dotted
-     *   and segment sym_ids are cached in `segments`.
-     * `scanned` is a bitmap; bit set = sym_cache_segments has settled this
-     *   sym (either cached successfully, or decided it is a plain name).
-     *   Unset = needs to be (re-)scanned on the next intern call, which is
-     *   how we recover from a transient cache OOM on first intern: the
-     *   bit stays clear, so future interns of the same name retry.
-     * `segments` holds cached segment sym_ids; segs == NULL when dotted
-     *   bit is clear. */
-    uint64_t*   dotted;       /* (str_cap + 63) / 64 words */
-    uint64_t*   scanned;      /* (str_cap + 63) / 64 words */
-    /* bit set = the spelling holds a '.', set at commit.  Read with no lock, so growth copies into a new table and
-     * retires the old one until destroy; word 0 is a table's own word count, the bound its reader checks. */
-    sym_word_t* _Atomic has_dot;
-    sym_word_t*         has_dot_retired[32];
-    int                 has_dot_nretired;
-    sym_segs_t* segments;     /* length str_cap */
+    sym_meta_t* _Atomic meta;
+    sym_meta_t*         meta_retired[32];
+    int                 meta_nretired;
+    sym_segs_t* segments;     /* length str_cap; segs == NULL unless SYM_DOTTED */
 
     /* Arena for string atoms — avoids per-string buddy allocator calls */
     ray_arena_t*  arena;
@@ -83,13 +78,26 @@ typedef struct {
 static sym_table_t g_sym;
 static _Atomic(bool) g_sym_inited = false;
 
-static sym_word_t* has_dot_table(uint32_t words, sym_word_t* from) {
-    sym_word_t* t = (sym_word_t*)ray_sys_alloc((size_t)(words + 1) * sizeof(sym_word_t));
+static sym_meta_t* meta_table(uint32_t groups, const sym_meta_t* from) {
+    size_t size = sizeof(sym_meta_t) + (size_t)groups * sizeof from->w[0];
+    sym_meta_t* t = (sym_meta_t*)ray_sys_alloc(size);
     if (!t) return NULL;
-    memset((void*)t, 0, (size_t)(words + 1) * sizeof(sym_word_t));
-    if (from) memcpy((void*)(t + 1), (void*)(from + 1), (size_t)atomic_load(&from[0]) * sizeof(sym_word_t));
-    atomic_store(&t[0], words);
+    memset((void*)t, 0, size);
+    if (from) memcpy((void*)t->w, (const void*)from->w, (size_t)from->groups * sizeof from->w[0]);
+    t->groups = groups;
     return t;
+}
+
+/* under sym_lock */
+static void meta_set(int64_t id, int fact) {
+    atomic_fetch_or_explicit(&g_sym.meta->w[id >> 6][fact], (uint64_t)1 << (id & 63), memory_order_relaxed);
+}
+
+static bool meta_get(int64_t id, int fact) {
+    if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire) || id < 0) return false;
+    sym_meta_t* m = atomic_load_explicit(&g_sym.meta, memory_order_acquire);
+    return m && (uint64_t)id >> 6 < m->groups &&
+           (atomic_load_explicit(&m->w[id >> 6][fact], memory_order_relaxed) >> (id & 63) & 1);
 }
 
 /* Spinlock protecting g_sym mutations in ray_sym_intern */
@@ -159,19 +167,12 @@ ray_err_t ray_sym_init(void) {
      * so memory is zero-initialised — bitmaps start all-zero, segments[i]
      * structs start {nsegs:0, segs:NULL}.  Failures free prior allocations
      * and roll the sym table back to uninitialised. */
-    uint32_t bm_words = (g_sym.str_cap + 63) / 64;
-    g_sym.dotted = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
-    g_sym.scanned = (uint64_t*)ray_sys_alloc((size_t)bm_words * sizeof(uint64_t));
-    g_sym.has_dot = has_dot_table(bm_words, NULL);
+    g_sym.meta = meta_table((g_sym.str_cap + 63) / 64, NULL);
     g_sym.segments = (sym_segs_t*)ray_sys_alloc((size_t)g_sym.str_cap * sizeof(sym_segs_t));
-    if (!g_sym.dotted || !g_sym.scanned || !g_sym.has_dot || !g_sym.segments) {
-        if (g_sym.dotted) ray_sys_free(g_sym.dotted);
-        if (g_sym.scanned) ray_sys_free(g_sym.scanned);
-        if (g_sym.has_dot) ray_sys_free(g_sym.has_dot);
+    if (!g_sym.meta || !g_sym.segments) {
+        if (g_sym.meta) ray_sys_free(g_sym.meta);
         if (g_sym.segments) ray_sys_free(g_sym.segments);
-        g_sym.dotted = NULL;
-        g_sym.scanned = NULL;
-        g_sym.has_dot = NULL;
+        g_sym.meta = NULL;
         g_sym.segments = NULL;
         ray_arena_destroy(g_sym.arena);
         g_sym.arena = NULL;
@@ -197,13 +198,11 @@ ray_err_t ray_sym_init(void) {
          * thread has touched it yet.  If it ever fires, fail loudly. */
         ray_arena_destroy(g_sym.arena);
         ray_sys_free(g_sym.segments);
-        ray_sys_free(g_sym.scanned);
-        ray_sys_free(g_sym.has_dot);
-        ray_sys_free(g_sym.dotted);
+        ray_sys_free(g_sym.meta);
         ray_sys_free(g_sym.strings);
         ray_sys_free(g_sym.buckets);
         g_sym.arena = NULL;
-        g_sym.segments = NULL; g_sym.scanned = NULL; g_sym.has_dot = NULL; g_sym.dotted = NULL;
+        g_sym.segments = NULL; g_sym.meta = NULL;
         g_sym.strings = NULL; g_sym.buckets = NULL;
         atomic_store_explicit(&g_sym_inited, false, memory_order_release);
         return RAY_ERR_OOM;
@@ -229,10 +228,8 @@ void ray_sym_destroy(void) {
     }
 
     if (g_sym.segments) ray_sys_free(g_sym.segments);
-    if (g_sym.scanned)  ray_sys_free(g_sym.scanned);
-    if (g_sym.has_dot)  ray_sys_free(g_sym.has_dot);
-    while (g_sym.has_dot_nretired > 0) ray_sys_free(g_sym.has_dot_retired[--g_sym.has_dot_nretired]);
-    if (g_sym.dotted)   ray_sys_free(g_sym.dotted);
+    if (g_sym.meta)     ray_sys_free(g_sym.meta);
+    while (g_sym.meta_nretired > 0) ray_sys_free(g_sym.meta_retired[--g_sym.meta_nretired]);
     ray_sys_free(g_sym.strings);
     ray_sys_free(g_sym.buckets);
 
@@ -286,7 +283,7 @@ static bool ht_grow(void) {
 }
 
 /* --------------------------------------------------------------------------
- * sym_grow_str_cap — grow strings[], dotted[] bitmap, and segments[] array
+ * sym_grow_str_cap — grow strings[], segments[] and the facts table
  * to hold at least new_cap entries.  Must be called with sym_lock held
  * (or from within single-threaded prehashed intern).  Zero-fills the new
  * portion of segments[] explicitly (realloc of a mapped region may return
@@ -302,24 +299,6 @@ static bool sym_grow_str_cap(uint32_t new_cap) {
     memset(new_strings + old_cap, 0, (size_t)(new_cap - old_cap) * sizeof(ray_t*));
     g_sym.strings = new_strings;
 
-    uint32_t old_bm_words = (old_cap + 63) / 64;
-    uint32_t new_bm_words = (new_cap + 63) / 64;
-    if (new_bm_words > old_bm_words) {
-        uint64_t* new_dotted = (uint64_t*)ray_sys_realloc(g_sym.dotted,
-                                                          (size_t)new_bm_words * sizeof(uint64_t));
-        if (!new_dotted) return false;
-        memset(new_dotted + old_bm_words, 0,
-               (size_t)(new_bm_words - old_bm_words) * sizeof(uint64_t));
-        g_sym.dotted = new_dotted;
-
-        uint64_t* new_scanned = (uint64_t*)ray_sys_realloc(g_sym.scanned,
-                                                           (size_t)new_bm_words * sizeof(uint64_t));
-        if (!new_scanned) return false;
-        memset(new_scanned + old_bm_words, 0,
-               (size_t)(new_bm_words - old_bm_words) * sizeof(uint64_t));
-        g_sym.scanned = new_scanned;
-    }
-
     sym_segs_t* new_segments = (sym_segs_t*)ray_sys_realloc(g_sym.segments,
                                                             (size_t)new_cap * sizeof(sym_segs_t));
     if (!new_segments) return false;
@@ -327,130 +306,109 @@ static bool sym_grow_str_cap(uint32_t new_cap) {
            (size_t)(new_cap - old_cap) * sizeof(sym_segs_t));
     g_sym.segments = new_segments;
 
-    if (new_bm_words > atomic_load(&g_sym.has_dot[0])) {
-        int full = g_sym.has_dot_nretired == (int)(sizeof g_sym.has_dot_retired / sizeof *g_sym.has_dot_retired);
-        sym_word_t* t = full ? NULL : has_dot_table(new_bm_words, g_sym.has_dot);
+    uint32_t groups = (new_cap + 63) / 64;
+    if (groups > g_sym.meta->groups) {
+        int full = g_sym.meta_nretired == (int)(sizeof g_sym.meta_retired / sizeof *g_sym.meta_retired);
+        sym_meta_t* t = full ? NULL : meta_table(groups, g_sym.meta);
         if (!t) return false;
-        g_sym.has_dot_retired[g_sym.has_dot_nretired++] = g_sym.has_dot;
-        atomic_store_explicit(&g_sym.has_dot, t, memory_order_release);
+        g_sym.meta_retired[g_sym.meta_nretired++] = g_sym.meta;
+        atomic_store_explicit(&g_sym.meta, t, memory_order_release);
     }
 
     g_sym.str_cap = new_cap;
     return true;
 }
 
-/* Forward declarations — sym_cache_segments (below) needs these helpers
- * that are defined further down in the file.  ray_sym_bytes_upper is
+/* Forward declarations — the split and sym_cache_segments need these helpers,
+ * defined further down in the file.  ray_sym_bytes_upper is
  * declared in sym.h as a public inline so both the intern path and the
  * test suite can refer to the same formula. */
-static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len);
 static int64_t sym_probe(uint32_t hash, const char* str, size_t len);
-static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len);
+static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len, bool has_dot);
 static bool    sym_reserve_capacity(uint32_t new_sym_count, size_t arena_bytes);
+
+typedef struct { const char* p; size_t len; uint32_t hash; int64_t id; } sym_seg_t;
+
+/* The arena bytes a split's segs array takes. */
+static size_t sym_split_bytes(uint8_t nsegs) { return ((size_t)32 + (size_t)nsegs * sizeof(int64_t) + 31) & ~(size_t)31; }
+
+/* THE dot scan: the segments of a name that splits, each probed (id -1: not interned yet), and their count; 0 for a
+ * plain name.  Trailing dot → plain.  A leading `.` splits ONLY when another dot follows (`.sys.gc`), and segment 0
+ * then keeps it (`.sys`), so reserved-namespace names resolve against their root dict via the regular segment walk.
+ * An empty segment, or more than 255, → plain.  *nnew / *bytes: the new segments' count and arena bytes. */
+static uint8_t sym_split(const char* str, size_t len, bool has_dot, sym_seg_t* d, uint32_t* nnew, size_t* bytes) {
+    *nnew = 0;
+    *bytes = 0;
+    if (!has_dot || str[len - 1] == '.') return 0;
+    bool leading_dot = (str[0] == '.');
+    if (leading_dot && !memchr(str + 1, '.', len - 1)) return 0;
+    size_t sep_dots = 0;
+    for (size_t i = (leading_dot ? 1 : 0); i < len; i++)
+        if (str[i] == '.') sep_dots++;
+    if (sep_dots + 1 > 255) return 0;
+    uint8_t nsegs = (uint8_t)(sep_dots + 1);
+    const char* p = str;
+    size_t remaining = len;
+    for (uint8_t i = 0; remaining && i < nsegs; i++) {
+        size_t skip = (i == 0 && leading_dot) ? 1 : 0;
+        const char* dot = remaining > skip ? (const char*)memchr(p + skip, '.', remaining - skip) : NULL;
+        size_t seg_len = dot ? (size_t)(dot - p) : remaining;
+        if (seg_len == 0) return 0;
+        d[i] = (sym_seg_t){ p, seg_len, (uint32_t)ray_hash_bytes(p, seg_len), -1 };
+        d[i].id = sym_probe(d[i].hash, p, seg_len);
+        if (d[i].id < 0) {
+            (*nnew)++;
+            *bytes += ray_sym_bytes_upper(seg_len);
+        }
+        if (!dot) break;
+        remaining -= (seg_len + 1);
+        p = dot + 1;
+    }
+    return nsegs;
+}
+
+/* Intern a split's new segments, each a settled plain name.  Covered by the caller's reservation. */
+static bool sym_commit_segs(sym_seg_t* d, uint8_t nsegs) {
+    for (uint8_t i = 0; i < nsegs; i++) {
+        if (d[i].id >= 0) continue;
+        d[i].id = sym_commit_new(d[i].hash, d[i].p, d[i].len, d[i].p[0] == '.');
+        if (d[i].id < 0) return false;
+        meta_set(d[i].id, SYM_SCANNED);
+    }
+    return true;
+}
+
+/* Cache the split as id's segments.  Covered by the caller's reservation. */
+static bool sym_cache_split(int64_t id, const sym_seg_t* d, uint8_t nsegs) {
+    int64_t* segs = (int64_t*)ray_arena_alloc(g_sym.arena, (size_t)nsegs * sizeof(int64_t));
+    if (!segs) return false;
+    for (uint8_t i = 0; i < nsegs; i++) segs[i] = d[i].id;
+    g_sym.segments[id].nsegs = nsegs;
+    g_sym.segments[id].segs  = segs;
+    meta_set(id, SYM_DOTTED);
+    return true;
+}
 
 /* --------------------------------------------------------------------------
  * sym_cache_segments — idempotent cache-and-apply for an EXISTING sym.
  * Used by the probe-found branch of sym_intern_nolock, to retry a cache
- * that an earlier intern could not build (OOM left `scanned` clear).
+ * that an earlier intern could not build (OOM left SYM_SCANNED clear).
  *
  * Atomic: same inspect + reserve + commit pattern as sym_intern_nolock,
  * so a failure here leaves no orphan segment syms and no half-applied
- * cache state.  Returns false only on real OOM — scanned stays clear
+ * cache state.  Returns false only on real OOM — SYM_SCANNED stays clear
  * in that case so future retries pick up where we left off.
  * -------------------------------------------------------------------------- */
 static bool sym_cache_segments(uint32_t new_id, const char* str, size_t len) {
-    uint64_t bit = (uint64_t)1 << (new_id & 63);
-    uint32_t word = new_id >> 6;
-    if (g_sym.scanned[word] & bit) return true;
-
-    const char* first_dot = (const char*)memchr(str, '.', len);
-    if (!first_dot) {
-        /* Plain — mark settled. */
-        g_sym.scanned[word] |= bit;
-        return true;
-    }
-
-    /* Validate structure.  Trailing dot → not dotted.  Leading `.` is
-     * allowed ONLY when followed by another dot (e.g. `.sys.gc`) —
-     * in that case segment 0 includes the leading dot (`.sys`), so
-     * reserved-namespace names resolve against their root dict via
-     * the regular segment walk. */
-    if (str[len - 1] == '.') {
-        g_sym.scanned[word] |= bit;
-        return true;
-    }
-    bool leading_dot = (str[0] == '.');
-    if (leading_dot) {
-        /* `.sys` alone (no second dot) is a plain name. */
-        const char* second = (const char*)memchr(str + 1, '.', len - 1);
-        if (!second) { g_sym.scanned[word] |= bit; return true; }
-    }
-    size_t sep_dots = 0;
-    for (size_t i = (leading_dot ? 1 : 0); i < len; i++)
-        if (str[i] == '.') sep_dots++;
-    if (sep_dots + 1 > 255) {
-        g_sym.scanned[word] |= bit;
-        return true;
-    }
-    uint8_t nsegs = (uint8_t)(sep_dots + 1);
-
-    struct { const char* p; size_t len; uint32_t hash; int64_t id; } descs[256];
-    uint32_t new_seg_count = 0;
-    size_t   new_seg_bytes = 0;
-    {
-        const char* p = str;
-        size_t remaining = len;
-        uint8_t i = 0;
-        while (remaining && i < nsegs) {
-            /* Segment 0 starts at str[0] but skips the leading `.` when
-             * searching for the segment-terminating dot — so seg 0 of
-             * `.sys.gc` is `.sys`, not `` (empty). */
-            size_t skip = (i == 0 && leading_dot) ? 1 : 0;
-            const char* dot = remaining > skip
-                ? (const char*)memchr(p + skip, '.', remaining - skip)
-                : NULL;
-            size_t seg_len = dot ? (size_t)(dot - p) : remaining;
-            if (seg_len == 0) { g_sym.scanned[word] |= bit; return true; }
-            uint32_t h = (uint32_t)ray_hash_bytes(p, seg_len);
-            descs[i].p    = p;
-            descs[i].len  = seg_len;
-            descs[i].hash = h;
-            descs[i].id   = sym_probe(h, p, seg_len);
-            if (descs[i].id < 0) {
-                new_seg_count++;
-                new_seg_bytes += ray_sym_bytes_upper(seg_len);
-            }
-            i++;
-            if (!dot) break;
-            remaining -= (seg_len + 1);
-            p = dot + 1;
-        }
-    }
-
-    /* Reserve capacity for new segments + segs array. */
-    size_t segs_payload = (size_t)nsegs * sizeof(int64_t);
-    size_t arena_bytes  = new_seg_bytes +
-                          (((size_t)32 + segs_payload + 31) & ~(size_t)31);
-    if (!sym_reserve_capacity(new_seg_count, arena_bytes)) return false;
-
-    /* Commit.  Allocations covered by reservation above. */
-    for (uint8_t i = 0; i < nsegs; i++) {
-        if (descs[i].id < 0) {
-            int64_t sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
-            if (sid < 0) return false;   /* reservation should have prevented */
-            descs[i].id = sid;
-            g_sym.scanned[sid >> 6] |= ((uint64_t)1 << (sid & 63));
-        }
-    }
-
-    int64_t* segs = (int64_t*)ray_arena_alloc(g_sym.arena, segs_payload);
-    if (!segs) return false;             /* reservation should have prevented */
-    for (uint8_t i = 0; i < nsegs; i++) segs[i] = descs[i].id;
-
-    g_sym.segments[new_id].nsegs = nsegs;
-    g_sym.segments[new_id].segs  = segs;
-    g_sym.dotted[word]  |= bit;
-    g_sym.scanned[word] |= bit;
+    if (meta_get(new_id, SYM_SCANNED)) return true;
+    sym_seg_t d[256];
+    uint32_t nnew;
+    size_t bytes;
+    uint8_t nsegs = sym_split(str, len, meta_get(new_id, SYM_HAS_DOT), d, &nnew, &bytes);
+    if (nsegs && (!sym_reserve_capacity(nnew, bytes + sym_split_bytes(nsegs)) || !sym_commit_segs(d, nsegs) ||
+                  !sym_cache_split(new_id, d, nsegs)))
+        return false;
+    meta_set(new_id, SYM_SCANNED);
     return true;
 }
 
@@ -481,9 +439,10 @@ static int64_t sym_probe(uint32_t hash, const char* str, size_t len) {
  * sym_commit_new — insert a NEW sym (caller must have confirmed it does
  * not already exist).  Grows the hash/strings tables as needed, allocates
  * the string atom from the arena, inserts into the hash table.  Returns
- * new sym_id or -1 on OOM.  No cache side effect.
+ * new sym_id or -1 on OOM.  No cache side effect; `has_dot` is the caller's
+ * scan of str for a '.'.
  * -------------------------------------------------------------------------- */
-static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len) {
+static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len, bool has_dot) {
     /* Grow hash table if load factor exceeds threshold, or if critically
      * full.  Attempt grow before refusing insert.
      * Cast to uint64_t to prevent overflow when bucket_cap >= 2^26. */
@@ -509,8 +468,7 @@ static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len) {
     ray_t* s = ray_arena_str(g_sym.arena, str, len);
     if (!s) return -1;
     g_sym.strings[new_id] = s;
-    if (len && memchr(str, '.', len))
-        atomic_fetch_or_explicit(&g_sym.has_dot[1 + (new_id >> 6)], (uint64_t)1 << (new_id & 63), memory_order_relaxed);
+    if (has_dot) meta_set(new_id, SYM_HAS_DOT);
     g_sym.str_count++;
 
     /* Insert into hash table.
@@ -585,103 +543,23 @@ static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len) {
         return existing;
     }
 
-    /* Phase A.2: structural validation + per-segment probe. */
-    struct { const char* p; size_t len; uint32_t hash; int64_t id; } descs[256];
-    uint8_t  nsegs = 0;
-    uint32_t new_seg_count = 0;
-    size_t   new_seg_bytes = 0;
-    bool     is_dotted = false;
-
-    const char* first_dot = (const char*)memchr(str, '.', len);
-    if (first_dot) {
-        /* Dotted-name rules (parallel to sym_cache_segments):
-         *   - Trailing dot            → plain (not dotted).
-         *   - Leading dot alone       → plain (`.sys` with no inner dot).
-         *   - Leading dot + inner dot → segment 0 is `.<head>` including
-         *                                the leading dot.  This is how
-         *                                reserved-namespace names like
-         *                                `.sys.gc` resolve against the
-         *                                `.sys` root dict. */
-        bool valid = str[len - 1] != '.';
-        bool leading_dot = (str[0] == '.');
-        if (valid && leading_dot) {
-            const char* second = (const char*)memchr(str + 1, '.', len - 1);
-            if (!second) valid = false;
-        }
-        size_t sep_dots = 0;
-        if (valid) {
-            for (size_t i = (leading_dot ? 1 : 0); i < len; i++)
-                if (str[i] == '.') sep_dots++;
-            if (sep_dots + 1 > 255) valid = false;
-        }
-        if (valid) {
-            nsegs = (uint8_t)(sep_dots + 1);
-            const char* p = str;
-            size_t remaining = len;
-            uint8_t i = 0;
-            while (remaining && i < nsegs) {
-                size_t skip = (i == 0 && leading_dot) ? 1 : 0;
-                const char* dot = remaining > skip
-                    ? (const char*)memchr(p + skip, '.', remaining - skip)
-                    : NULL;
-                size_t seg_len = dot ? (size_t)(dot - p) : remaining;
-                if (seg_len == 0) { valid = false; break; }
-                uint32_t seg_hash = (uint32_t)ray_hash_bytes(p, seg_len);
-                descs[i].p    = p;
-                descs[i].len  = seg_len;
-                descs[i].hash = seg_hash;
-                descs[i].id   = sym_probe(seg_hash, p, seg_len);
-                if (descs[i].id < 0) {
-                    new_seg_count++;
-                    new_seg_bytes += ray_sym_bytes_upper(seg_len);
-                }
-                i++;
-                if (!dot) break;
-                remaining -= (seg_len + 1);
-                p = dot + 1;
-            }
-            if (valid) is_dotted = true;
-        }
-    }
+    /* Phase A.2: the dot scan, every segment probed. */
+    sym_seg_t d[256];
+    uint32_t nnew;
+    size_t bytes;
+    bool has_dot = len && memchr(str, '.', len);
+    uint8_t nsegs = sym_split(str, len, has_dot, d, &nnew, &bytes);
 
     /* Phase B: reserve capacity for main + new segments + segs array. */
-    size_t arena_bytes = ray_sym_bytes_upper(len);
-    if (is_dotted) {
-        arena_bytes += new_seg_bytes;
-        /* segs array is arena-allocated via ray_arena_alloc(_, nsegs*8). */
-        size_t segs_payload = (size_t)nsegs * sizeof(int64_t);
-        arena_bytes += ((size_t)32 + segs_payload + 31) & ~(size_t)31;
-    }
-    if (!sym_reserve_capacity(1 + new_seg_count, arena_bytes)) return -1;
+    size_t arena_bytes = ray_sym_bytes_upper(len) + (nsegs ? bytes + sym_split_bytes(nsegs) : 0);
+    if (!sym_reserve_capacity(1 + nnew, arena_bytes)) return -1;
 
-    /* Phase C: commit.  Every allocation below is covered by the
-     * reservation above, so nothing here can fail. */
-    if (is_dotted) {
-        for (uint8_t i = 0; i < nsegs; i++) {
-            if (descs[i].id < 0) {
-                int64_t sid = sym_commit_new(descs[i].hash, descs[i].p, descs[i].len);
-                /* Reservation guarantees success; defensive check kept. */
-                if (sid < 0) return -1;
-                descs[i].id = sid;
-                /* Segment is itself a plain name (no dot inside). */
-                g_sym.scanned[sid >> 6] |= ((uint64_t)1 << (sid & 63));
-            }
-        }
-    }
-
-    int64_t main_id = sym_commit_new(hash, str, len);
+    /* Phase C: commit.  Every allocation below is covered by the reservation above; the checks are defensive. */
+    if (!sym_commit_segs(d, nsegs)) return -1;
+    int64_t main_id = sym_commit_new(hash, str, len, has_dot);
     if (main_id < 0) return -1;
-
-    if (is_dotted) {
-        int64_t* segs = (int64_t*)ray_arena_alloc(g_sym.arena,
-                                                  (size_t)nsegs * sizeof(int64_t));
-        if (!segs) return main_id;   /* reservation should have prevented this */
-        for (uint8_t i = 0; i < nsegs; i++) segs[i] = descs[i].id;
-        g_sym.segments[main_id].nsegs = nsegs;
-        g_sym.segments[main_id].segs  = segs;
-        g_sym.dotted[main_id >> 6] |= ((uint64_t)1 << (main_id & 63));
-    }
-    g_sym.scanned[main_id >> 6] |= ((uint64_t)1 << (main_id & 63));
+    if (nsegs && !sym_cache_split(main_id, d, nsegs)) return main_id;
+    meta_set(main_id, SYM_SCANNED);
 
     return main_id;
 }
@@ -726,19 +604,9 @@ int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len) {
  * Dotted-name accessors
  * -------------------------------------------------------------------------- */
 
-bool ray_sym_is_dotted(int64_t sym_id) {
-    if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return false;
-    if (sym_id < 0 || (uint32_t)sym_id >= g_sym.str_count) return false;
-    uint64_t word = g_sym.dotted[(uint32_t)sym_id >> 6];
-    return (word >> ((uint32_t)sym_id & 63)) & 1;
-}
+bool ray_sym_is_dotted(int64_t sym_id) { return meta_get(sym_id, SYM_DOTTED); }
 
-bool ray_sym_has_dot(int64_t sym_id) {
-    if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return false;
-    sym_word_t* bm = atomic_load_explicit(&g_sym.has_dot, memory_order_acquire);
-    if (sym_id < 0 || !bm || (uint64_t)sym_id >> 6 >= atomic_load_explicit(&bm[0], memory_order_relaxed)) return false;
-    return (atomic_load_explicit(&bm[1 + (sym_id >> 6)], memory_order_relaxed) >> (sym_id & 63)) & 1;
-}
+bool ray_sym_has_dot(int64_t sym_id) { return meta_get(sym_id, SYM_HAS_DOT); }
 
 int ray_sym_segs(int64_t sym_id, const int64_t** out_segs) {
     if (!atomic_load_explicit(&g_sym_inited, memory_order_acquire)) return 0;

@@ -60,6 +60,9 @@ void q_eval_apply_assert_concrete(ray_t* v);
  * q_adverb.c engine's one entry. */
 ray_t* q_adverb_apply(int adv, ray_t* fv, const struct q_op* frow,
                       ray_t** args, int64_t n);
+/* the Each replacement's test seam: PEACHQ_NO_REPLACE=1 (read at q_runtime_create) and its count */
+void     q_adverb_seam_init(void);
+uint64_t q_adverb_replaced(void);
 
 /* The ONE value-apply entry (eval-tree vs value-object duality): apply an
  * already-EVALUATED head to already-evaluated args — fn values/carriers
@@ -204,6 +207,7 @@ void q_eval_apply_lambda_span(ray_t* v, int64_t index, int64_t* col, int64_t* st
 /* peachq's q.k: a lambda parsed by the always-on bootstrap (q_runtime_create's core list) */
 void q_eval_apply_lambda_boot(ray_t* v);
 int  q_eval_apply_lambda_is_boot(ray_t* v);
+void q_eval_apply_registry_ready(void);   /* q_runtime_create, once the registry is built */
 
 /* Carrier read-out for display (q_fmt renders; slot layout stays opaque):
  * BORROWED parts, NULL when v is not that carrier kind — deriv/proj head
