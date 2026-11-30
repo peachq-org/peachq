@@ -26,8 +26,6 @@
 #include "lang/internal.h"
 #include "core/types.h"
 #include "core/pool.h"
-#include "core/pardbg.h"
-#include "core/runner.h"
 #include "core/rand.h"      /* ray_rand_below — the roll draw */
 #include "mem/sys.h"
 #include "ops/hash.h"
@@ -858,7 +856,7 @@ ray_t* distinct_vec_eager(ray_t* x) {
         ray_t* ids = ray_index_distinct_ids(x, &count);
         if (ids) {
             ray_idx_hits[IDX_SITE_DISTINCT]++;
-            ray_t* result = gather_by_idx(x, (int64_t*)ray_data(ids), count);
+            ray_t* result = ray_gather_by_idx(x, (int64_t*)ray_data(ids), count);
             ray_release(ids);
             return result;
         }
@@ -887,7 +885,7 @@ ray_t* distinct_vec_eager(ray_t* x) {
                 if (!seen[code]) { seen[code] = 1; idx[count++] = i; }
             }
             ray_sys_free(seen);
-            ray_t* result = gather_by_idx(x, idx, count);
+            ray_t* result = ray_gather_by_idx(x, idx, count);
             if (idx != idx_stack) ray_sys_free(idx);
             return result;
         }
@@ -913,7 +911,7 @@ ray_t* distinct_vec_eager(ray_t* x) {
                 if (c >= 0 && c < nd && !seen[c]) { seen[c] = 1; idx[count++] = i; }
             }
             ray_sys_free(seen);
-            ray_t* result = gather_by_idx(x, idx, count);
+            ray_t* result = ray_gather_by_idx(x, idx, count);
             if (idx != idx_stack) ray_sys_free(idx);
             return result;
         }
@@ -936,7 +934,7 @@ ray_t* distinct_vec_eager(ray_t* x) {
         distinct_sort_indices(x, idx, count);
     }
 
-    ray_t* result = gather_by_idx(x, idx, count);
+    ray_t* result = ray_gather_by_idx(x, idx, count);
     if (idx != idx_stack) ray_sys_free(idx);
     return result;
 }
@@ -1449,7 +1447,7 @@ ray_t* ray_except_fn(ray_t* vec1, ray_t* vec2) {
             }
             hashset_destroy(&hs);
         }
-        ray_t* result = gather_by_idx(vec1, idx, count);
+        ray_t* result = ray_gather_by_idx(vec1, idx, count);
         if (idx != idx_stack) ray_sys_free(idx);
         return result;
     }
@@ -1485,7 +1483,7 @@ ray_t* ray_except_fn(ray_t* vec1, ray_t* vec2) {
         }
     }
     ray_t* result;
-    if (orig1) result = gather_by_idx(orig1, idx, count);
+    if (orig1) result = ray_gather_by_idx(orig1, idx, count);
     else {
         result = ray_alloc(count * sizeof(ray_t*));
         if (result) {
@@ -1526,7 +1524,7 @@ ray_t* ray_union_fn(ray_t* vec1, ray_t* vec2) {
                 idx[extra++] = i;
         }
         hashset_destroy(&hs);
-        ray_t* part2 = gather_by_idx(vec2, idx, extra);
+        ray_t* part2 = ray_gather_by_idx(vec2, idx, extra);
         if (idx != idx_stack) ray_sys_free(idx);
         if (RAY_IS_ERR(part2)) return part2;
         ray_t* result = ray_concat_fn(vec1, part2);
@@ -1588,7 +1586,7 @@ ray_t* ray_sect_fn(ray_t* vec1, ray_t* vec2) {
                 idx[count++] = i;
         }
         hashset_destroy(&hs);
-        ray_t* result = gather_by_idx(vec1, idx, count);
+        ray_t* result = ray_gather_by_idx(vec1, idx, count);
         if (idx != idx_stack) ray_sys_free(idx);
         return result;
     }
@@ -2015,7 +2013,7 @@ ray_t* ray_at_fn(ray_t* vec, ray_t* idx) {
             ray_t* col = ray_table_get_col_idx(vec, c);
             int64_t name = ray_table_col_name(vec, c);
             if (!col) continue;
-            ray_t* gathered = gather_by_idx(col, ids, nidx);
+            ray_t* gathered = ray_gather_by_idx(col, ids, nidx);
             if (!gathered || RAY_IS_ERR(gathered)) {
                 ray_release(result);
                 return gathered ? gathered : ray_error("oom", NULL);
@@ -2768,95 +2766,10 @@ ray_t* ray_til_fn(ray_t* x) {
     return vec;
 }
 
-typedef struct {
-    ray_t* x;
-    const char* src;
-    char* dst;
-    int64_t len;
-    int esz;
-    bool nulls;
-} rev_t;
-
-#define REV_COPY(W)                                                                                \
-    for (int64_t i = start; i < end; i++) memcpy(r->dst + i * (W), r->src + (r->len - 1 - i) * (W), (W))
-
-/* Under nulls a NaN is rewritten as ray_vec_set_null writes it, as gather_rows does, so any NaN payload lands as the
- * one canonical null. */
-static int rev_rows(void* ctx, int64_t start, int64_t end) {
-    const rev_t* r = ctx;
-    switch (r->esz) {
-        case 1: REV_COPY(1); break;
-        case 2: REV_COPY(2); break;
-        case 4: REV_COPY(4); break;
-        case 8: REV_COPY(8); break;
-        case 16: REV_COPY(16); break;
-        default: REV_COPY(r->esz); break;
-    }
-    if (!r->nulls) return 0;
-    int any = 0;
-    int8_t t = r->x->type;
-    if (t == RAY_F64 || t == RAY_DATETIME) {
-        double* d = (double*)r->dst;
-        for (int64_t i = start; i < end; i++)
-            if (d[i] != d[i]) { d[i] = NULL_F64; any = 1; }
-    } else if (t == RAY_F32) {
-        float* f = (float*)r->dst;
-        for (int64_t i = start; i < end; i++)
-            if (f[i] != f[i]) { f[i] = NULL_F32; any = 1; }
-    } else {
-        for (int64_t i = start; i < end && !any; i++) any = ray_vec_is_null(r->x, r->len - 1 - i);
-    }
-    return any;
-}
-#undef REV_COPY
-
 /* Shared eager kernel — called by the OP_REVERSE executor and ray_reverse_fn. */
 ray_t* reverse_vec_eager(ray_t* x) {
-    int64_t len = x->len;
-    if (len <= 1) { ray_retain(x); return x; }
-    int8_t vtype = x->type;
-    if (vtype == RAY_STR) {
-        ray_t* result = ray_vec_new(RAY_STR, len);
-        if (RAY_IS_ERR(result)) return result;
-        bool has_nulls = (x->attrs & RAY_ATTR_HAS_NULLS) != 0;
-        if (has_nulls) {
-            for (int64_t i = 0; i < len; i++) {
-                if (ray_vec_is_null(x, len - 1 - i)) {
-                    result = ray_str_vec_append(result, "", 0);
-                    if (!RAY_IS_ERR(result))
-                        ray_vec_set_null(result, result->len - 1, true);
-                } else {
-                    size_t slen;
-                    const char* sp = ray_str_vec_get(x, len - 1 - i, &slen);
-                    result = ray_str_vec_append(result, sp ? sp : "", sp ? slen : 0);
-                }
-                if (RAY_IS_ERR(result)) return result;
-            }
-        } else {
-            for (int64_t i = 0; i < len; i++) {
-                size_t slen;
-                const char* sp = ray_str_vec_get(x, len - 1 - i, &slen);
-                result = ray_str_vec_append(result, sp ? sp : "", sp ? slen : 0);
-                if (RAY_IS_ERR(result)) return result;
-            }
-        }
-        return result;
-    }
-    ray_t* result = (vtype == RAY_SYM)
-        ? ray_sym_vec_new(x->attrs & RAY_SYM_W_MASK, len)
-        : ray_vec_new(vtype, len);
-    if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
-    result->len = len;
-    int esz = ray_elem_size(vtype);
-    if (vtype == RAY_SYM) esz = ray_sym_elem_size(vtype, x->attrs);
-    rev_t r = {.x = x, .src = ray_data(x), .dst = ray_data(result), .len = len, .esz = esz,
-               .nulls = (x->attrs & RAY_ATTR_HAS_NULLS) != 0};
-    /* a fresh vector has no index to drop, so with the sentinels written the attr is all ray_vec_set_null would add,
-     * set once after the join because a task never writes the shared header */
-    if (ray_run_any(len, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), rev_rows, &r)) result->attrs |= RAY_ATTR_HAS_NULLS;
-    /* SYM ids copied verbatim — resolve over the source domain. */
-    if (vtype == RAY_SYM) ray_sym_vec_adopt_domain(result, x);
-    return result;
+    if (x->len <= 1) { ray_retain(x); return x; }
+    return ray_gather_by_idx(x, NULL, x->len);
 }
 
 /* (reverse vec) — reverse a vector */
@@ -2875,18 +2788,7 @@ ray_t* ray_reverse_fn(ray_t* x) {
     x = unbox_vec_arg(x, &_bx);
     if (RAY_IS_ERR(x)) return x;
     if (!is_list(x)) { if (_bx) ray_release(_bx); return ray_error("type", "reverse: argument must be a list, got %s", ray_type_name(x->type)); }
-    int64_t len = ray_len(x);
-    ray_t** elems = (ray_t**)ray_data(x);
-
-    ray_t* result = ray_alloc(len * sizeof(ray_t*));
-    if (!result) { if (_bx) ray_release(_bx); return ray_error("oom", NULL); }
-    result->type = RAY_LIST;
-    result->len = len;
-    ray_t** out = (ray_t**)ray_data(result);
-    for (int64_t i = 0; i < len; i++) {
-        ray_retain(elems[len - 1 - i]);
-        out[i] = elems[len - 1 - i];
-    }
+    ray_t* result = ray_gather_by_idx(x, NULL, ray_len(x));
     if (_bx) ray_release(_bx);
     return result;
 }

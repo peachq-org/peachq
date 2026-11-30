@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <assert.h>
 
 #ifdef __cplusplus
@@ -346,6 +347,7 @@ static inline void* ray_data_fn(ray_t* v) {
 #define ray_slice_data(v) ray_data_fn(v)  /* alias — ray_data is always slice-safe */
 #define ray_data(v)       ray_data_fn(v)
 static inline uint8_t* ray_guid_bytes(ray_t* v) { return v->data; }
+static inline bool ray_guid_eq(const uint8_t* x, const uint8_t* y) { return memcmp(x, y, 16) == 0; }
 
 /* ===== Symbol domain access (RAY_SYM vectors) ===== */
 

@@ -2622,7 +2622,7 @@ static ray_t* exec_group_v2_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
  * aggs) — gathered at the surviving-row indices `idx` (length n_sel) under the
  * SAME column sym, so the table_get_col(sym) resolution in run + every strategy
  * works unchanged.  Distinct syms are gathered once (de-dup of columns shared
- * by multiple keys/aggs).  gather_by_idx produces a fresh column (no alias to
+ * by multiple keys/aggs).  ray_gather_by_idx produces a fresh column (no alias to
  * `tbl`'s buffers) preserving type / null bits / STR / GUID payload / SYM
  * domain.  Returns a new table (caller releases) or an error ray. */
 static ray_t* agg_build_compact(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
@@ -2656,7 +2656,7 @@ static ray_t* agg_build_compact(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     for (uint8_t i = 0; i < n_want; i++) {
         ray_t* src = ray_table_get_col(tbl, want[i]);
         if (!src) { ray_release(compact); return ray_error("nyi", NULL); }
-        ray_t* gcol = gather_by_idx(src, idx, n_sel);   /* fresh, no alias */
+        ray_t* gcol = ray_gather_by_idx(src, idx, n_sel);   /* fresh, no alias */
         if (!gcol || RAY_IS_ERR(gcol)) { ray_release(compact); return gcol ? gcol : ray_error("oom", NULL); }
         compact = ray_table_add_col(compact, want[i], gcol);  /* retains gcol */
         ray_release(gcol);                                    /* drop our ref */

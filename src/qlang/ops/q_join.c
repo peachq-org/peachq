@@ -16,6 +16,7 @@
 #include "qlang/q_builtins.h"    /* q_builtins_type_num — the time columns' q type */
 #include "lang/eval.h"     /* ray_left_join_fn, ray_window_join*_fn */
 #include "lang/internal.h" /* ray_asof_join_fn, ray_concat_fn, ray_vec_set_null, ray_error */
+#include "vec/vec.h"
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 */
 #include <stdio.h>         /* snprintf */
 #include <string.h>        /* strlen */
@@ -97,10 +98,10 @@ static ray_t* qj_col_gather_max(ray_t* col, const int64_t* idx, int64_t n, int64
      * gather (vectorized memcpy loops).  Any miss falls to the index home
      * below, whose null-fill is the miss law; LIST columns go there too
      * (a homogeneous result collapses after).
-     * gather_by_idx never mutates idx — the cast only drops the const
+     * ray_gather_by_idx never mutates idx — the cast only drops the const
      * this wrapper adds. */
     if (col && ray_is_vec(col) && col->type != RAY_LIST && hi < q_count(col))
-        return gather_by_idx(col, (int64_t*)idx, n);
+        return ray_gather_by_idx(col, (int64_t*)idx, n);
     ray_t* iv = ray_vec_new(RAY_I64, n > 0 ? n : 1);
     if (RAY_IS_ERR(iv)) return iv;
     iv->len = n;

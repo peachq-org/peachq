@@ -11,6 +11,7 @@
 #include "qlang/q_registry_internal.h"
 #include "qlang/base/q_type.h"       /* the type/shape axes: keyed, nested, iter */
 #include "lang/internal.h"   /* as_i64 — the int-atom payload accessor */
+#include "vec/vec.h"
 #include "table/dict.h"
 #include "mem/heap.h"        /* ray_cow + the vec attr bits — scatter_store, the grow bits */
 #include "ops/idxop.h"       /* ray_index_has / ray_index_drop — the block held across the grow */
@@ -474,7 +475,7 @@ static void drop_any(ray_t* r) {
     else if (r) ray_release(r);
 }
 
-/* The terminal vector-by-long-vector step in one pass of the base typed-gather owner (gather_by_idx): the boxed walk
+/* The terminal vector-by-long-vector step in one pass of the base typed-gather owner (ray_gather_by_idx): the boxed walk
  * costs ~3 allocations a row, which is what made 1M-row link deref lose to lj (2026-08-23 perf round).  The kernel
  * gathers blind and owns no miss law, so a miss (a null or out-of-range index) is gathered from position 0 and then
  * overwritten with the boxed walk's own answer for that index.  NULL when that answer is not an atom of x's type
@@ -489,7 +490,7 @@ static ray_t* gather_at(ray_t* x, ray_t* i, ray_t* const* rest) {
         if (x->type == RAY_STR || !(at = malloc((size_t)n * sizeof(int64_t)))) return NULL;
         for (int64_t m = 0; m < n; m++) at[m] = ix[m] >= 0 && ix[m] < xn ? ix[m] : 0;
     }
-    ray_t* r = gather_by_idx(x, at, n);
+    ray_t* r = ray_gather_by_idx(x, at, n);
     if (at != ix) free(at);
     if (!r || RAY_IS_ERR(r)) { drop_any(r); return NULL; }
     ray_t* fill = NULL;
@@ -522,7 +523,7 @@ static ray_t* list_gather(ray_t* x, ray_t* i) {
     if (n <= 0) return NULL;
     for (int64_t j = 0; j < n; j++)
         if (ix[j] < 0 || ix[j] >= xn || !xe[ix[j]]) return NULL;
-    ray_t* r = gather_by_idx(x, ix, n);
+    ray_t* r = ray_gather_by_idx(x, ix, n);
     return !r || RAY_IS_ERR(r) ? r : collapse(r);
 }
 

@@ -38,6 +38,10 @@
  * the same length. Internal helper. */
 ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);
 
+/* rows idx[0..n) of vec as a fresh vector of its type, sym width and domain; a list's items are retained.  With no
+ * idx the rows are n-1 down to 0. */
+ray_t* ray_gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
+
 /* ===== Null-model invariant validator (review item §2.1, invariant 16.4) =====
  *
  * Invariant 16.4: if a typed fixed-width column's payload contains a

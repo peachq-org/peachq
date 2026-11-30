@@ -47,21 +47,25 @@ void reduce_acc_init(reduce_acc_t* acc);
 /* rows [start, end) of input, or rows idx[start..end) when idx is given, folded into acc */
 void reduce_range(ray_t* input, int64_t start, int64_t end, reduce_acc_t* acc, bool has_nulls, const int64_t* idx);
 void reduce_merge(reduce_acc_t* dst, const reduce_acc_t* src, int8_t in_type, struct ray_sym_domain_s* sym_dom);
+/* THE variance finalizer: op (OP_VAR, OP_VAR_POP, OP_STDDEV, OP_STDDEV_POP) of cnt live items from their sum and sum
+ * of squares, clamped at zero; false when cnt is too few for op to answer */
+bool agg_var_final(uint16_t op, int64_t cnt, double sum, double sumsq, double* out);
 /* what a reduction of `input` answers from the scan's accumulators; n = the rows scanned */
 ray_t* reduction_result(ray_op_t* op, ray_t* input, const reduce_acc_t* acc, int64_t n);
 
 /* op (OP_SUM, OP_PROD, OP_AVG, OP_MIN, OP_MAX) of the vector x as an owned atom.  Above the parallel threshold the
  * rows are cut by core/runner.h: each task folds its rows into its own partial and the partials merge in task order,
- * so a float answer is fixed by the plan, never by which worker ran what. */
-ray_t* ray_reduce_vec(uint16_t op, ray_t* x);
+ * so a float answer is fixed by the plan, never by which worker ran what.  `sentinels`: a null sentinel in x is read
+ * as a null even where x's null flag is clear. */
+ray_t* ray_reduce_vec(uint16_t op, ray_t* x, bool sentinels);
 
-/* ray_reduce_vec once per RUN of x — run j is the lens[j] rows after run j-1 — as an owned LIST of n atoms.  NULL: a
+/* ray_reduce_vec, sentinels off, once per RUN of x — run j is the lens[j] rows after run j-1 — as an owned LIST of n atoms.  NULL: a
  * run long enough that ray_reduce_vec would cut it into tasks, whose merge is not one scan. */
 ray_t* ray_reduce_runs(uint16_t op, ray_t* x, const int64_t* lens, int64_t n);
 
 /* How ray_reduce_vec is built, for a caller that cuts the rows itself (the C unit): one task's partial of rows
  * [start, end), and the atom the partials answer once merged in order. */
-void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_acc_t* acc);
+void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_acc_t* acc, bool sentinels);
 ray_t* ray_reduce_finish(uint16_t op, ray_t* x, reduce_acc_t* parts, uint32_t n_parts);
 
 #endif /* RAY_AGG_REDUCE_H */

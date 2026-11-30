@@ -25,6 +25,7 @@
 #define RAY_OPS_H
 
 #include <rayforce.h>
+#include "core/runner.h" /* RAY_MORSEL_ELEMS, RAY_PARALLEL_THRESHOLD */
 #include "store/hnsw.h"  /* ray_hnsw_metric_t, ray_hnsw_t */
 #include "table/sym.h"   /* ray_read_sym — agg_read_key_i64's SYM lane */
 
@@ -113,10 +114,6 @@ void     ray_cancel(void);
 #define RAY_IS_PARTED(t)       ((t) >= RAY_PARTED_BASE && (t) < RAY_MAPCOMMON)
 #define RAY_PARTED_BASETYPE(t) ((t) - RAY_PARTED_BASE)
 
-/* ===== Morsel Constants ===== */
-
-#define RAY_MORSEL_ELEMS  1024
-
 /* ===== Slab Cache Constants ===== */
 
 #define RAY_SLAB_CACHE_SIZE  64                 /* max entries per slab order (array size) */
@@ -145,9 +142,6 @@ void     ray_cancel(void);
 #  define RAY_MEM_STATS 1
 #endif
 
-/* ===== Parallel Threshold ===== */
-
-#define RAY_PARALLEL_THRESHOLD  (64 * RAY_MORSEL_ELEMS)
 #define RAY_DISPATCH_MORSELS    8
 
 /* Radix-partitioned hash join tuning.

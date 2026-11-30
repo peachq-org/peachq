@@ -9,6 +9,9 @@
 
 #include <stdint.h>
 
+#define RAY_MORSEL_ELEMS        1024
+#define RAY_PARALLEL_THRESHOLD  (64 * RAY_MORSEL_ELEMS)   /* the rows below which a kernel runs as one task */
+
 typedef void (*ray_run_fn)(void* ctx, uint32_t task, int64_t start, int64_t end);
 
 typedef struct {

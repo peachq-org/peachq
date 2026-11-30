@@ -3251,7 +3251,7 @@ ray_t* ray_raze_fn(ray_t* x) {
  *   - Nested columns disagreeing on a row's length → ray_error("length").
  *
  * A nested cell that is an atom counts as length 1 (broadcast); otherwise
- * its `ray_len` is used.  Flat-column replication uses gather_by_idx
+ * its `ray_len` is used.  Flat-column replication uses ray_gather_by_idx
  * (preserves type/attrs/null bits/SYM domain); nested-column flatten
  * reuses ray_raze_fn (handles the fast memcpy path, nulls, empties). */
 ray_t* ray_ungroup_fn(ray_t* x) {
@@ -3333,7 +3333,7 @@ ray_t* ray_ungroup_fn(ray_t* x) {
             }
         } else if (col && !RAY_IS_ERR(col)) {
             /* Flat: gather row i repeated n_i times. */
-            newcol = gather_by_idx(col, idxd, total);
+            newcol = ray_gather_by_idx(col, idxd, total);
         } else {
             ray_release(out); ray_release(idx); ray_free_raw(counts);
             return ray_error("type", "ungroup: invalid column");

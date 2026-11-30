@@ -35,8 +35,6 @@
 #include "table/sym.h"
 #include "vec/vec.h"            /* ray_check_null_invariant (DEBUG null-model gate) */
 #include "core/profile.h"
-#include "core/pardbg.h"
-#include "core/runner.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
 /* ray_lang_print, ray_cast_fn, etc. moved to ops/builtins.c */
@@ -996,118 +994,6 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
 }
 
-
-/* ══════════════════════════════════════════
- * Sorting builtins
- * ══════════════════════════════════════════ */
-
-typedef struct {
-    ray_t* vec;
-    const char* src;
-    char* dst;
-    const int64_t* idx;
-    uint8_t esz;
-    bool nulls;
-} gather_t;
-
-/* rows [i0, i1) copied by width; under nulls, NaNs re-canonicalised as ray_vec_set_null writes them, and the answer
- * is whether a null landed */
-static int gather_rows(void* ctx, int64_t i0, int64_t i1) {
-    const gather_t* g = ctx;
-    const char* src = g->src;
-    char* dst = g->dst;
-    const int64_t* idx = g->idx;
-    /* Typed gather — compiler constant esz enables vectorization, alias-safe */
-    switch (g->esz) {
-    case 8: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*8, src + idx[i]*8, 8); break;
-    case 4: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*4, src + idx[i]*4, 4); break;
-    case 2: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*2, src + idx[i]*2, 2); break;
-    case 1: for (int64_t i = i0; i < i1; i++) dst[i] = src[idx[i]]; break;
-    case 16: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*16, src + idx[i]*16, 16); break;
-    default: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*g->esz, src + idx[i]*g->esz, g->esz); break;
-    }
-    if (!g->nulls) return 0;
-    int8_t type = g->vec->type;
-    bool any = false;
-    if (type == RAY_F64 || type == RAY_DATETIME) {
-        double* d = (double*)dst;
-        for (int64_t i = i0; i < i1; i++)
-            if (d[i] != d[i]) { d[i] = NULL_F64; any = true; }
-    } else if (type == RAY_F32) {
-        float* f = (float*)dst;
-        for (int64_t i = i0; i < i1; i++)
-            if (f[i] != f[i]) { f[i] = NULL_F32; any = true; }
-    } else {
-        for (int64_t i = i0; i < i1 && !any; i++) any = ray_vec_is_null(g->vec, idx[i]);
-    }
-    return any;
-}
-
-/* Reorder vector elements by an index array */
-ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
-    int8_t type = vec->type;
-
-    /* Check nulls once — resolve through slices */
-    bool has_nulls = (vec->attrs & RAY_ATTR_HAS_NULLS) ||
-                     ((vec->attrs & RAY_ATTR_SLICE) && vec->slice_parent &&
-                      (vec->slice_parent->attrs & RAY_ATTR_HAS_NULLS));
-
-    if (type == RAY_STR) {
-        ray_t* result = ray_vec_new(type, n);
-        if (RAY_IS_ERR(result)) return result;
-        result->len = n;
-        for (int64_t i = 0; i < n; i++) {
-            if (has_nulls && ray_vec_is_null(vec, idx[i])) {
-                result = ray_str_vec_set(result, i, "", 0);
-                ray_vec_set_null(result, i, true);
-            } else {
-                size_t slen;
-                const char* s = ray_str_vec_get(vec, idx[i], &slen);
-                result = ray_str_vec_set(result, i, s ? s : "", s ? slen : 0);
-            }
-        }
-        return result;
-    }
-
-    /* RAY_SYM: use adaptive width, create with matching width */
-    if (type == RAY_SYM) {
-        uint8_t w = vec->attrs & RAY_SYM_W_MASK;
-        ray_t* result = ray_sym_vec_new(w, n);
-        if (RAY_IS_ERR(result)) return result;
-        result->len = n;
-        gather_t g = {vec, ray_data(vec), ray_data(result), idx, (uint8_t)RAY_SYM_ELEM(w), false};
-        ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g);
-        /* Output-vec rule (Task-3 review): the gather raw-copies cell ids
-         * from a single source vec, so the output must resolve over the
-         * source's dictionary.  No-op while every domain is the runtime
-         * singleton. */
-        ray_sym_vec_adopt_domain(result, vec);
-        return result;
-    }
-
-    /* LIST: pointer gather with retain */
-    if (type == RAY_LIST) {
-        ray_t* result = ray_alloc(n * sizeof(ray_t*));
-        if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
-        result->type = type;
-        result->len = n;
-        ray_t** src_ptrs = (ray_t**)ray_data(vec);
-        ray_t** dst_ptrs = (ray_t**)ray_data(result);
-        for (int64_t i = 0; i < n; i++) {
-            dst_ptrs[i] = src_ptrs[idx[i]];
-            if (dst_ptrs[i]) ray_retain(dst_ptrs[i]);
-        }
-        return result;
-    }
-
-    ray_t* result = ray_vec_new(type, n);
-    if (RAY_IS_ERR(result)) return result;
-    result->len = n;
-    /* the copy carries every null sentinel, so only the HAS_NULLS flag is left to set, after the join */
-    gather_t g = {vec, ray_data(vec), ray_data(result), idx, ray_type_sizes[type], has_nulls};
-    if (ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g)) result->attrs |= RAY_ATTR_HAS_NULLS;
-    return result;
-}
 
 /* ══════════════════════════════════════════
  * Table construction and access

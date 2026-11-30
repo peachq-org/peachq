@@ -210,7 +210,7 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
     if (a->type == -RAY_SYM && b->type == -RAY_SYM)
         return make_bool(a->i64 == b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
-        return make_bool(memcmp(ray_guid_bytes(a), ray_guid_bytes(b), 16) == 0 ? 1 : 0);
+        return make_bool(ray_guid_eq(ray_guid_bytes(a), ray_guid_bytes(b)));
     if (CROSS_TEMPORAL(a, b))
         return make_bool(temporal_as_ns(a) == temporal_as_ns(b) ? 1 : 0);
     if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "=: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
@@ -233,7 +233,7 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
     if (a->type == -RAY_SYM && b->type == -RAY_SYM)
         return make_bool(a->i64 != b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
-        return make_bool(memcmp(ray_guid_bytes(a), ray_guid_bytes(b), 16) != 0 ? 1 : 0);
+        return make_bool(!ray_guid_eq(ray_guid_bytes(a), ray_guid_bytes(b)));
     if (CROSS_TEMPORAL(a, b))
         return make_bool(temporal_as_ns(a) != temporal_as_ns(b) ? 1 : 0);
     if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "<>: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));

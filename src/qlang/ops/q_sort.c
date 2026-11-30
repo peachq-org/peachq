@@ -17,6 +17,7 @@
 #include "qlang/ops/q_vecop.h"  /* q_vecop_binary — the vector lanes xbar steps on */
 #include "lang/eval.h"     /* ray_at_fn, ray_idiv_fn, ray_mul_fn */
 #include "lang/internal.h" /* ray_iasc_fn / ray_idesc_fn, as_f64 */
+#include "vec/vec.h"
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -33,7 +34,7 @@
 static ray_t* reindex_collapse(ray_t* vec, ray_t* grade) {
     if (!grade || RAY_IS_ERR(grade)) return grade;
     if (ray_is_vec(vec) && vec->type != RAY_LIST && vec->type != RAY_ENUM) {
-        ray_t* r = gather_by_idx(vec, (int64_t*)ray_data(grade), q_count(grade));
+        ray_t* r = ray_gather_by_idx(vec, (int64_t*)ray_data(grade), q_count(grade));
         ray_release(grade);
         return r;
     }

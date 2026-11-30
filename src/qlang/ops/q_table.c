@@ -27,6 +27,7 @@
 #include "qlang/io/q_provider.h" /* the flip pair; carrier cols from the snapshot, meta via hooks */
 #include "qlang/io/q_io.h"      /* q_io_is_fsym / q_io_resource_table — cols and meta of a decoded resource */
 #include "lang/internal.h"      /* ray_group_fn */
+#include "vec/vec.h"
 #include "ops/idxop.h"          /* ray_index_group_rows — group's per-key rows off the attribute index */
 #include "ops/ops.h"            /* agg_group_keys — the one dense group core */
 #include "table/sym.h"          /* ray_sym_intern_runtime, ray_sym_vec_cell, RAY_SYM_W64 */
@@ -1240,7 +1241,7 @@ ray_t* q_ungroup_wrap(ray_t* x) {
         ray_t* v = NULL;
         if (total > 0 && col && col->type == RAY_LIST) v = ungroup_raze(col);
         else if (total > 0 && col && ray_is_vec(col) && col->type != RAY_STR && col->type != RAY_TABLE && !q_enum_is(col))
-            v = gather_by_idx(col, ids, total);
+            v = ray_gather_by_idx(col, ids, total);
         acc[c] = v ? v : col ? ungroup_cells(col, nr, cnt, total) : q_err(QE_OOM);
     }
     ray_t* out = q_table_cols_from_accs((const int64_t*)ray_data(ray_table_schema(flat)), acc, nc, rows_col);

@@ -252,7 +252,8 @@ ray_t* q_prd_wrap(ray_t* x) {
     }
     if (!q_vec_is_num(x))
         return q_err(QE_TYPE);
-    return ray_reduce_vec(OP_PROD, x);
+    /* prd reads every sentinel as a null whatever the flag says: prds writes one on overflow and sets none */
+    return ray_reduce_vec(OP_PROD, x, x->type != RAY_BOOL && !ray_is_bytelike(x->type));
 }
 
 /* q `x wavg y` — weighted average (sum x*y) % sum x, pairs where EITHER side
