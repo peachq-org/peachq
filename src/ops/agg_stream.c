@@ -1,6 +1,7 @@
 /* src/ops/agg_stream.c — streaming accumulators (design §4.5).
  * Inner loops mirror group.c REDUCE_LOOP_I/F but carry ONLY this aggregate's
  * state, recovering the rowform density win generically. */
+#include "ops/agg_reduce.h"  /* agg_var_final */
 #include "ops/agg_registry.h"
 #include "ops/ops.h"
 #include "ops/internal.h"   /* ray_f64_fin (single-null float model) */
@@ -229,7 +230,7 @@ static const agg_vtable_t AVG_F64 = {
     .merge = avg_f64_merge, .finalize = avg_f64_final,
 };
 
-/* ---- variance family, I64 (sumsq as int64 unsigned-wrap; formula as reduction_result) -- */
+/* ---- variance family, I64 (sumsq as int64 unsigned-wrap) -- */
 typedef struct { double sum; int64_t sumsq; int64_t cnt; } var_i64_state;
 static void var_i64_init(void* s) { var_i64_state* st = s; st->sum = 0; st->sumsq = 0; st->cnt = 0; }
 static void var_i64_update(void* base, size_t stride, const uint32_t* gids,
@@ -247,31 +248,19 @@ static void var_i64_merge(void* dd, const void* ss, acc_arena_t* a) {
     (void)a; var_i64_state* d = dd; const var_i64_state* s = ss;
     d->sum += s->sum; d->sumsq = (int64_t)((uint64_t)d->sumsq + (uint64_t)s->sumsq); d->cnt += s->cnt;
 }
-static inline double var_i64_varpop(const var_i64_state* st) {
-    double mean = st->sum / (double)st->cnt;
-    double vp = (double)st->sumsq / (double)st->cnt - mean*mean;
-    return vp < 0 ? 0 : vp;
+static ray_t* var_fin(uint16_t op, int64_t cnt, double sum, double sumsq) {
+    double v;
+    return agg_var_final(op, cnt, sum, sumsq, &v) ? ray_f64(ray_f64_fin(v)) : ray_typed_null(-RAY_F64);
 }
-static ray_t* fin_var_pop_i64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_i64_state* st = s;
-    if (st->cnt <= 0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(var_i64_varpop(st)));
-}
-static ray_t* fin_var_i64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_i64_state* st = s;
-    if (st->cnt <= 1) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(var_i64_varpop(st) * (double)st->cnt / ((double)st->cnt - 1.0)));
-}
-static ray_t* fin_stddev_pop_i64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_i64_state* st = s;
-    if (st->cnt <= 0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(sqrt(var_i64_varpop(st))));
-}
-static ray_t* fin_stddev_i64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_i64_state* st = s;
-    if (st->cnt <= 1) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(sqrt(var_i64_varpop(st) * (double)st->cnt / ((double)st->cnt - 1.0))));
-}
+#define VAR_FIN(NAME, STATE, OP) \
+    static ray_t* NAME(const void* s, acc_arena_t* a, int64_t param) { \
+        (void)a; (void)param; const STATE* st = s; \
+        return var_fin(OP, st->cnt, st->sum, (double)st->sumsq); \
+    }
+VAR_FIN(fin_var_pop_i64, var_i64_state, OP_VAR_POP)
+VAR_FIN(fin_var_i64, var_i64_state, OP_VAR)
+VAR_FIN(fin_stddev_pop_i64, var_i64_state, OP_STDDEV_POP)
+VAR_FIN(fin_stddev_i64, var_i64_state, OP_STDDEV)
 static const agg_vtable_t VAR_I64 = {
     .state_size = sizeof(var_i64_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
     .init = var_i64_init, .update_batch = var_i64_update,
@@ -309,31 +298,11 @@ static void var_f64_merge(void* dd, const void* ss, acc_arena_t* a) {
     (void)a; var_f64_state* d = dd; const var_f64_state* s = ss;
     d->sum += s->sum; d->sumsq += s->sumsq; d->cnt += s->cnt;
 }
-static inline double var_f64_varpop(const var_f64_state* st) {
-    double mean = st->sum / (double)st->cnt;
-    double vp = st->sumsq / (double)st->cnt - mean*mean;
-    return vp < 0 ? 0 : vp;
-}
-static ray_t* fin_var_pop_f64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_f64_state* st = s;
-    if (st->cnt <= 0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(var_f64_varpop(st)));
-}
-static ray_t* fin_var_f64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_f64_state* st = s;
-    if (st->cnt <= 1) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(var_f64_varpop(st) * (double)st->cnt / ((double)st->cnt - 1.0)));
-}
-static ray_t* fin_stddev_pop_f64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_f64_state* st = s;
-    if (st->cnt <= 0) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(sqrt(var_f64_varpop(st))));
-}
-static ray_t* fin_stddev_f64(const void* s, acc_arena_t* a, int64_t param) {
-    (void)a; (void)param; const var_f64_state* st = s;
-    if (st->cnt <= 1) return ray_typed_null(-RAY_F64);
-    return ray_f64(ray_f64_fin(sqrt(var_f64_varpop(st) * (double)st->cnt / ((double)st->cnt - 1.0))));
-}
+VAR_FIN(fin_var_pop_f64, var_f64_state, OP_VAR_POP)
+VAR_FIN(fin_var_f64, var_f64_state, OP_VAR)
+VAR_FIN(fin_stddev_pop_f64, var_f64_state, OP_STDDEV_POP)
+VAR_FIN(fin_stddev_f64, var_f64_state, OP_STDDEV)
+#undef VAR_FIN
 static const agg_vtable_t VAR_F64 = {
     .state_size = sizeof(var_f64_state), .kind = ACC_STREAMING, .out_type = RAY_F64,
     .init = var_f64_init, .update_batch = var_f64_update,

@@ -396,7 +396,7 @@ static ray_t* pivot_fn_impl(ray_t* tbl, ray_t* index_arg, ray_t* pivot_col_name,
 
     for (int64_t gi = 0; gi < n_grps; gi++) {
         int64_t cnt = offs[gi + 1] - offs[gi];
-        ray_t* subset = gather_by_idx(vcol, sorted + offs[gi], cnt);
+        ray_t* subset = ray_gather_by_idx(vcol, sorted + offs[gi], cnt);
         if (RAY_IS_ERR(subset)) {
             ray_free(sorted_hdr); ray_free(off_hdr);
             ray_free(agg_results); ray_release(gid_vec); ray_release(dvals); ray_release(grouped);

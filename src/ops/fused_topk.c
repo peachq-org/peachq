@@ -427,7 +427,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
         int64_t alias = out_alias_syms ? out_alias_syms[c] : cs;
         ray_t* src = ray_table_get_col(tbl, cs);
         if (!src) { build_ok = 0; break; }
-        ray_t* col = gather_by_idx(src, global_idx, global_n);
+        ray_t* col = ray_gather_by_idx(src, global_idx, global_n);
         if (!col || RAY_IS_ERR(col)) { build_ok = 0; break; }
         result = ray_table_add_col(result, alias, col);
         ray_release(col);

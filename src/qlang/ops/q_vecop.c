@@ -43,7 +43,6 @@
  */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_vecop.h"
-#include "qlang/ops/q_vecop_lane.h"
 #include "qlang/q_registry_internal.h" /* the compare/min2/max2/fill/null/xbar wrapper roster */
 #include "qlang/base/q_type.h"         /* q_type_common + the numeric/float tag memberships */
 #include "qlang/q_builtins.h"         /* q_string_fn — a byte vector strings whole */
@@ -241,31 +240,22 @@ struct vctx_s {
 /* THE lane kernel: rows [start, end) of the answer, for ANY range, cut into the runs a body's scratch holds.  Ranges
  * that do not overlap may run at once: a kernel shares nothing it writes, which is why the null flag is returned
  * and not set on the vector. */
-int q_vecop_lane_kernel(const vctx_t* c, int64_t start, int64_t end) {
+static int lane_kernel(void* ctx, int64_t start, int64_t end) {
+    const vctx_t* c = ctx;
     int any = 0;
     for (int64_t i0 = start; i0 < end; i0 += LANE_RUN) any |= c->body(c, i0, end - i0 < LANE_RUN ? end - i0 : LANE_RUN);
     return any;
 }
 
-static int lane_rows(void* ctx, int64_t start, int64_t end) { return q_vecop_lane_kernel(ctx, start, end); }
-
-/* A lane cannot fail, so there is no error to carry back. */
-static int lane_walk(const vctx_t* c, int64_t n) {
-    return ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), lane_rows, (void*)c);
-}
-
-static q_lane_walk_fn lane_walk_now = lane_walk;   /* another only inside a q_vecop_*_walked call */
-
 /* THE driver: it allocates the answer, has the rows walked and sets the combined flag — after the join, never from
  * a task.  The loops write the sentinels themselves and a fresh vector has no index to drop, so the attr is all
- * ray_vec_set_null would add — once, not per null. */
+ * ray_vec_set_null would add — once, not per null.  A lane cannot fail, so there is no error to carry back. */
 static ray_t* lane_drive(vctx_t* c, int64_t n) {
     ray_t* out = ray_vec_new(c->rt, n);
     if (!out || RAY_IS_ERR(out)) return out;
     out->len = n;
     c->out = ray_data(out);
-    int any = lane_walk_now(c, n);
-    if (any) out->attrs |= RAY_ATTR_HAS_NULLS;
+    if (ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), lane_kernel, c)) out->attrs |= RAY_ATTR_HAS_NULLS;
     return out;
 }
 
@@ -445,7 +435,7 @@ static int guid_body(const vctx_t* c, int64_t i0, int64_t m) {
     const uint8_t* py = c->y.p ? (const uint8_t*)c->y.p + i0 * 16 : c->y.a.g;
     uint8_t* d = (uint8_t*)c->out + i0;
     uint8_t ne = c->op == VO_NE;
-    for (int64_t i = 0; i < m; i++, px += sx, py += sy) d[i] = (uint8_t)(memcmp(px, py, 16) == 0) ^ ne;
+    for (int64_t i = 0; i < m; i++, px += sx, py += sy) d[i] = (uint8_t)ray_guid_eq(px, py) ^ ne;
     return 0;
 }
 
@@ -927,20 +917,4 @@ ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
     }
     vctx_t c = {.body = null_body, .x = {.p = ray_data(x), .t = t}, .rt = RAY_BOOL};
     return lane_drive(&c, x->len);
-}
-
-/* ===== the unit-test seam (q_vecop_lane.h) ===== */
-
-ray_t* q_vecop_binary_walked(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y, q_lane_walk_fn walk) {
-    lane_walk_now = walk;
-    ray_t* r = q_vecop_binary(f, x, y);
-    lane_walk_now = lane_walk;
-    return r;
-}
-
-ray_t* q_vecop_unary_walked(ray_t* (*f)(ray_t*), ray_t* x, q_lane_walk_fn walk) {
-    lane_walk_now = walk;
-    ray_t* r = q_vecop_unary(f, x);
-    lane_walk_now = lane_walk;
-    return r;
 }

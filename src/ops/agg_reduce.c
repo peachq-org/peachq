@@ -260,6 +260,17 @@ static ray_t* reduction_sum_result(int64_t sum, int8_t in_type) {
     return agg_sum_overflows(t, sum) ? ray_typed_null(-RAY_I32) : reduction_i64_result(sum, t, NULL);
 }
 
+bool agg_var_final(uint16_t op, int64_t cnt, double sum, double sumsq, double* out) {
+    bool sample = op == OP_VAR || op == OP_STDDEV;
+    if (cnt <= sample) return false;
+    double mean = sum / cnt;
+    double v = sumsq / cnt - mean * mean;
+    if (v < 0) v = 0;
+    if (sample) v = v * cnt / (cnt - 1);
+    *out = (op == OP_STDDEV || op == OP_STDDEV_POP) ? sqrt(v) : v;
+    return true;
+}
+
 ray_t* reduction_result(ray_op_t* op, ray_t* input, const reduce_acc_t* acc, int64_t n) {
     int8_t in_type = input->type;
     bool isf = float_family(in_type);
@@ -274,17 +285,10 @@ ray_t* reduction_result(ray_op_t* op, ray_t* input, const reduce_acc_t* acc, int
         case OP_AVG:   return acc->cnt > 0 ? ray_f64((isf ? acc->sum_f : acc->sum_d) / acc->cnt) : ray_typed_null(-RAY_F64);
         case OP_VAR: case OP_VAR_POP:
         case OP_STDDEV: case OP_STDDEV_POP: {
-            bool insufficient = (op->opcode == OP_VAR || op->opcode == OP_STDDEV) ? acc->cnt <= 1 : acc->cnt <= 0;
-            if (insufficient) return ray_typed_null(-RAY_F64);
-            double mean = (isf ? acc->sum_f : acc->sum_d) / acc->cnt;
-            double var_pop = (isf ? acc->sum_sq_f : (double)acc->sum_sq_i) / acc->cnt - mean * mean;
-            if (var_pop < 0) var_pop = 0;
-            double val;
-            if (op->opcode == OP_VAR_POP) val = var_pop;
-            else if (op->opcode == OP_VAR) val = var_pop * acc->cnt / (acc->cnt - 1);
-            else if (op->opcode == OP_STDDEV_POP) val = sqrt(var_pop);
-            else val = sqrt(var_pop * acc->cnt / (acc->cnt - 1));
-            return ray_f64(val);
+            double v;
+            bool ok = agg_var_final(op->opcode, acc->cnt, isf ? acc->sum_f : acc->sum_d,
+                                    isf ? acc->sum_sq_f : (double)acc->sum_sq_i, &v);
+            return ok ? ray_f64(v) : ray_typed_null(-RAY_F64);
         }
         default:       return ray_error("nyi", NULL);
     }
@@ -380,8 +384,8 @@ static bool may_hold_nulls(const ray_t* x) {
         } \
     } while (0)
 
-void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_acc_t* acc) {
-    bool has_nulls = may_hold_nulls(x);
+void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_acc_t* acc, bool sentinels) {
+    bool has_nulls = sentinels || may_hold_nulls(x);
     reduce_acc_init(acc);
     if (op == OP_SUM && x->type == RAY_BOOL) {
         const uint8_t* d = (const uint8_t*)ray_data(x);
@@ -399,9 +403,7 @@ void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_a
         case RAY_F64: RAY_TEMPORALF_CASES:  FOLD_F(double); return;
         default: break;
     }
-    /* prd reads every sentinel as a null whatever the flag says: prds writes one on overflow and sets none */
-    bool sentinels = op == OP_PROD && x->type != RAY_BOOL && !ray_is_bytelike(x->type);
-    reduce_range(x, start, end, acc, has_nulls || sentinels, NULL);
+    reduce_range(x, start, end, acc, has_nulls, NULL);
 }
 
 ray_t* ray_reduce_finish(uint16_t op, ray_t* x, reduce_acc_t* parts, uint32_t n_parts) {
@@ -411,6 +413,7 @@ ray_t* ray_reduce_finish(uint16_t op, ray_t* x, reduce_acc_t* parts, uint32_t n_
 
 typedef struct {
     uint16_t op;
+    bool sentinels;
     ray_t* x;
     reduce_acc_t* parts;
 } fold_t;
@@ -418,11 +421,11 @@ typedef struct {
 static void fold_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
     const fold_t* f = ctx;
     reduce_acc_t acc;
-    ray_reduce_fold(f->op, f->x, start, end, &acc);
+    ray_reduce_fold(f->op, f->x, start, end, &acc, f->sentinels);
     f->parts[task] = acc;
 }
 
-ray_t* ray_reduce_vec(uint16_t op, ray_t* x) {
+ray_t* ray_reduce_vec(uint16_t op, ray_t* x, bool sentinels) {
     if (agg_is_wide_type(x->type) && (op == OP_MIN || op == OP_MAX))
         return agg_wide_reduce(x, op, NULL, x->len, may_hold_nulls(x));
     ray_run_plan_t alone = { .rows = x->len, .grain = x->len, .tasks = 1 };
@@ -432,7 +435,8 @@ ray_t* ray_reduce_vec(uint16_t op, ray_t* x) {
     ray_run_plan_t plan = cut ? ray_run_plan(x->len, ray_pardbg_min(RAY_PARALLEL_THRESHOLD)) : alone;
     reduce_acc_t one;
     ray_t* hdr = NULL;
-    fold_t f = { .op = op, .x = x, .parts = plan.tasks > 1 ? scratch_alloc(&hdr, plan.tasks * sizeof one) : NULL };
+    fold_t f = { .op = op, .sentinels = sentinels, .x = x,
+                 .parts = plan.tasks > 1 ? scratch_alloc(&hdr, plan.tasks * sizeof one) : NULL };
     if (!f.parts) {
         plan = alone;
         f.parts = &one;
@@ -444,7 +448,7 @@ ray_t* ray_reduce_vec(uint16_t op, ray_t* x) {
     for (uint32_t i = 0; i < plan.tasks; i++) total += f.parts[i].sum_f;
     if (plan.tasks > 1 && !isfinite(total)) {
         plan = alone;
-        ray_reduce_fold(op, x, 0, x->len, &f.parts[0]);
+        ray_reduce_fold(op, x, 0, x->len, &f.parts[0], sentinels);
     }
     ray_t* r = ray_reduce_finish(op, x, f.parts, plan.tasks);
     scratch_free(hdr);
@@ -456,7 +460,7 @@ ray_t* ray_reduce_runs(uint16_t op, ray_t* x, const int64_t* lens, int64_t n) {
     for (int64_t j = 0, off = 0; j < n && !RAY_IS_ERR(out); off += lens[j], j++) {
         if (ray_run_plan(lens[j], ray_pardbg_min(RAY_PARALLEL_THRESHOLD)).tasks > 1) { ray_release(out); return NULL; }
         reduce_acc_t acc;
-        ray_reduce_fold(op, x, off, off + lens[j], &acc);
+        ray_reduce_fold(op, x, off, off + lens[j], &acc, false);
         ray_t* v = reduction_result(&(ray_op_t){ .opcode = op }, x, &acc, lens[j]);
         if (!v || RAY_IS_ERR(v)) { ray_release(out); return v ? v : ray_error("oom", NULL); }
         out = ray_list_append(out, v);

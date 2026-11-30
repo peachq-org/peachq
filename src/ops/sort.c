@@ -3307,7 +3307,7 @@ static ray_t* topk_gather_rows(ray_t* tbl, ray_t* idx, int64_t k) {
             }
             dst->len = k;
         } else {
-            dst = gather_by_idx(src, idx_data, k);
+            dst = ray_gather_by_idx(src, idx_data, k);
             if (!dst || RAY_IS_ERR(dst)) {
                 ray_release(idx); ray_release(result);
                 return dst ? dst : ray_error("oom", NULL);
@@ -3397,7 +3397,7 @@ ray_t* topk_take_vec(ray_t* v, int64_t k, uint8_t desc) {
     ray_t* idx = topk_indices_single(v, desc, nf, len, k);
     if (idx && !RAY_IS_ERR(idx)) {
         const int64_t* idata = (const int64_t*)ray_data(idx);
-        ray_t* out = gather_by_idx(v, (int64_t*)idata, k);
+        ray_t* out = ray_gather_by_idx(v, (int64_t*)idata, k);
         ray_release(idx);
         if (out && !RAY_IS_ERR(out)) return out;
     } else if (idx && RAY_IS_ERR(idx)) {
@@ -3478,7 +3478,7 @@ ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
 
         /* Fallback: gather by index */
         if (keys_hdr) scratch_free(keys_hdr);
-        ray_t* result = gather_by_idx(cols[0], (int64_t*)ray_data(idx), nrows);
+        ray_t* result = ray_gather_by_idx(cols[0], (int64_t*)ray_data(idx), nrows);
         ray_release(idx);
         return result;
     }
@@ -3486,7 +3486,7 @@ ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
     /* Multi-column: index sort + gather (decode only helps single-key) */
     ray_t* idx = ray_sort_indices(cols, descs, nulls_first, n_cols, nrows);
     if (!idx || RAY_IS_ERR(idx)) return idx;
-    ray_t* result = gather_by_idx(cols[0], (int64_t*)ray_data(idx), nrows);
+    ray_t* result = ray_gather_by_idx(cols[0], (int64_t*)ray_data(idx), nrows);
     ray_release(idx);
     return result;
 }
@@ -4074,7 +4074,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
      * Heap-allocate the per-column scratch arrays so the fast path
      * handles arbitrarily wide tables — avoids a VLA stack blow-up
      * and matches the pre-regression xasc behavior which supported
-     * any column count via gather_by_idx. */
+     * any column count via ray_gather_by_idx. */
     ray_pool_t* gather_pool = (nrows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
                               ? ray_pool_get() : NULL;
 
@@ -4190,7 +4190,7 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
     /* Propagate str_pool / null bitmaps from source columns.
      * Null propagation was the reason this function got rewritten in
      * commit 87981c8; do it explicitly here instead of relying on
-     * gather_by_idx. */
+     * ray_gather_by_idx. */
     for (int64_t c = 0; c < ncols; c++) {
         if (!new_cols[c]) continue;
         ray_t* col = ray_table_get_col_idx(tbl, c);

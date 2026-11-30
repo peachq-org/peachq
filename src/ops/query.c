@@ -1819,7 +1819,7 @@ static ray_t* general_where_filter(ray_t* tbl, ray_t* where_expr) {
         ray_t* col = ray_table_get_col_idx(tbl, c);
         int64_t cn = ray_table_col_name(tbl, c);
         ray_t* g = NULL;
-        if (col && ray_is_vec(col)) g = gather_by_idx(col, (int64_t*)id, nkeep);
+        if (col && ray_is_vec(col)) g = ray_gather_by_idx(col, (int64_t*)id, nkeep);
         if (!g) g = ray_at_fn(col, idx);
         if (!g || RAY_IS_ERR(g)) {
             ray_release(out); ray_release(idx);
@@ -2421,7 +2421,7 @@ static ray_t* bind_col_slice(int64_t sym, ray_t* col, ray_t* idx_list) {
     if (col && ray_is_vec(col) && idx_list &&
         idx_list->type == RAY_I64 && ray_is_vec(idx_list)) {
         const int64_t* idx_data = (const int64_t*)ray_data(idx_list);
-        slice = gather_by_idx(col, (int64_t*)idx_data, ray_len(idx_list));
+        slice = ray_gather_by_idx(col, (int64_t*)idx_data, ray_len(idx_list));
     }
     if (!slice) slice = ray_at_fn(col, idx_list);
     if (!slice || RAY_IS_ERR(slice)) {
@@ -2935,7 +2935,7 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
 
 /* Per-group count(distinct) parallel kernel — one task per group, each
  * task does its own dedup with a scratch hash table.  Skips the
- * gather_by_idx + exec_count_distinct allocation that the serial path
+ * ray_gather_by_idx + exec_count_distinct allocation that the serial path
  * pays per group.
  *
  * Caller resolves `src` (typed vector with per-row layout matching
@@ -3497,7 +3497,7 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
 
     /* Parallel path: dispatch one task per group when src has a flat
      * numeric / SYM layout we can read with a typed pointer.  Each task
-     * does its own dedup with a scratch hash table — no gather_by_idx
+     * does its own dedup with a scratch hash table — no ray_gather_by_idx
      * allocation, no exec_count_distinct overhead per group.
      *
      * Q11/Q14/Q15-class workloads see ≥ 10× speedup at 28 workers
@@ -3550,12 +3550,12 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
     for (int64_t gi = 0; gi < n_groups; gi++) {
         int64_t cnt = grp_cnt[gi];
         if (cnt == 0) { odata[gi] = 0; continue; }
-        /* gather_by_idx preserves the source's typed layout (I64 stays
+        /* ray_gather_by_idx preserves the source's typed layout (I64 stays
          * I64, SYM stays SYM with adaptive width, etc.) — exactly what
          * exec_count_distinct expects.  ray_at_fn would coerce numeric
          * vec + numeric idx vec into a RAY_LIST of atoms, breaking the
          * type-dispatch in exec_count_distinct. */
-        ray_t* subset = gather_by_idx(src,
+        ray_t* subset = ray_gather_by_idx(src,
             (int64_t*)&idx_buf[offsets[gi]], cnt);
         if (!subset || RAY_IS_ERR(subset)) {
             ray_t* err = subset ? subset : ray_error("oom", NULL);
@@ -3668,13 +3668,13 @@ static ray_t* count_distinct_per_group_groups(ray_t* inner_expr, ray_t* tbl,
         int64_t cnt = ray_len(idx_list);
         if (cnt == 0) { odata[gi] = 0; continue; }
 
-        /* idx_list from ray_group_fn is an I64 vector — gather_by_idx
+        /* idx_list from ray_group_fn is an I64 vector — ray_gather_by_idx
          * needs a raw int64_t* + count, so resolve the pointer either
          * directly (typed I64 vec) or by walking the LIST cells. */
         ray_t* subset = NULL;
         ray_t* tmp_hdr = NULL;
         if (idx_list->type == RAY_I64) {
-            subset = gather_by_idx(src, (int64_t*)ray_data(idx_list), cnt);
+            subset = ray_gather_by_idx(src, (int64_t*)ray_data(idx_list), cnt);
         } else {
             /* Fallback: copy indices into a scratch buffer.  Rare path —
              * shouldn't trigger for well-formed ray_group_fn output. */
@@ -3690,7 +3690,7 @@ static ray_t* count_distinct_per_group_groups(ray_t* inner_expr, ray_t* tbl,
                 tmp[k] = e ? as_i64(e) : 0;
                 if (alloc && e) ray_release(e);
             }
-            subset = gather_by_idx(src, tmp, cnt);
+            subset = ray_gather_by_idx(src, tmp, cnt);
             scratch_free(tmp_hdr);
         }
         if (!subset || RAY_IS_ERR(subset)) {
@@ -7278,7 +7278,7 @@ by_dict_done:
                         ray_t* idx_list = gi_items[gi * 2 + 1];
                         ray_t* cell;
                         if (full_is_row_aligned) {
-                            cell = gather_by_idx(full_val,
+                            cell = ray_gather_by_idx(full_val,
                                 (int64_t*)ray_data(idx_list), idx_list->len);
                         } else {
                             /* Pure constant (no column refs) → broadcast */
@@ -9636,7 +9636,7 @@ by_dict_done:
                     for (int64_t gi = 0; gi < n_groups; gi++) {
                         ray_t* cell;
                         if (full_is_row_aligned) {
-                            cell = gather_by_idx(full_val,
+                            cell = ray_gather_by_idx(full_val,
                                 &idx_buf[offsets[gi]], grp_cnt[gi]);
                             if (!cell || RAY_IS_ERR(cell)) {
                                 gather_ok = 0;

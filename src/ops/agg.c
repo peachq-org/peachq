@@ -216,7 +216,7 @@ ray_t* ray_sum_fn(ray_t* x) {
         /* Canonical admission: numeric + TIME (duration); DATE/TIMESTAMP are
          * absolute points and SYM/STR/GUID are non-numeric → type error. */
         if (!agg_type_admitted(OP_SUM, x->type)) return ray_error("type", "sum expects a numeric or time-duration vector, got %s", ray_type_name(x->type));
-        return ray_reduce_vec(OP_SUM, x);
+        return ray_reduce_vec(OP_SUM, x, false);
     }
     if (!is_list(x)) return ray_error("type", "sum expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -267,7 +267,7 @@ ray_t* ray_avg_fn(ray_t* x) {
         /* Canonical admission: numeric + temporal (→ F64); SYM/STR/GUID are
          * non-numeric → type error (the DAG path otherwise averaged raw ids). */
         if (!agg_type_admitted(OP_AVG, x->type)) return ray_error("type", "avg expects a numeric or temporal vector, got %s", ray_type_name(x->type));
-        return ray_reduce_vec(OP_AVG, x);
+        return ray_reduce_vec(OP_AVG, x, false);
     }
     if (!is_list(x)) return ray_error("type", "avg expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -330,7 +330,7 @@ ray_t* ray_min_fn(ray_t* x) {
                 }
             }
         }
-        return ray_reduce_vec(OP_MIN, x);
+        return ray_reduce_vec(OP_MIN, x, false);
     }
     if (!is_list(x)) return ray_error("type", "min expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -393,7 +393,7 @@ ray_t* ray_max_fn(ray_t* x) {
                 }
             }
         }
-        return ray_reduce_vec(OP_MAX, x);
+        return ray_reduce_vec(OP_MAX, x, false);
     }
     if (!is_list(x)) return ray_error("type", "max expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);

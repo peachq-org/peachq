@@ -22,7 +22,9 @@
  */
 
 #include "vec.h"
+#include "core/pardbg.h"
 #include "core/platform.h"
+#include "core/runner.h"
 #include "mem/heap.h"
 #include "table/sym.h"
 #include "table/domain.h"
@@ -1475,4 +1477,113 @@ ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src) {
         }
     }
     return RAY_OK;
+}
+
+typedef struct {
+    ray_t* vec;
+    const char* src;
+    char* dst;
+    const int64_t* idx;
+    int64_t last;
+    uint8_t esz;
+    bool nulls;
+} gather_t;
+
+/* one loop per width and per way of finding the source row, so each copies at a compile-time size */
+#define GATHER_COPY(AT) \
+    switch (g->esz) { \
+    case 8: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*8, src + (AT)*8, 8); break; \
+    case 4: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*4, src + (AT)*4, 4); break; \
+    case 2: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*2, src + (AT)*2, 2); break; \
+    case 1: for (int64_t i = i0; i < i1; i++) dst[i] = src[AT]; break; \
+    case 16: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*16, src + (AT)*16, 16); break; \
+    default: for (int64_t i = i0; i < i1; i++) memcpy(dst + i*g->esz, src + (AT)*g->esz, g->esz); break; \
+    }
+
+/* rows [i0, i1) copied by width; under nulls, NaNs re-canonicalised as ray_vec_set_null writes them, and the answer
+ * is whether a null landed */
+static int gather_rows(void* ctx, int64_t i0, int64_t i1) {
+    const gather_t* g = ctx;
+    const char* src = g->src;
+    char* dst = g->dst;
+    const int64_t* idx = g->idx;
+    int64_t last = g->last;
+    if (idx) { GATHER_COPY(idx[i]) } else { GATHER_COPY(last - i) }
+    if (!g->nulls) return 0;
+    int8_t type = g->vec->type;
+    bool any = false;
+    if (type == RAY_F64 || type == RAY_DATETIME) {
+        double* d = (double*)dst;
+        for (int64_t i = i0; i < i1; i++)
+            if (d[i] != d[i]) { d[i] = NULL_F64; any = true; }
+    } else if (type == RAY_F32) {
+        float* f = (float*)dst;
+        for (int64_t i = i0; i < i1; i++)
+            if (f[i] != f[i]) { f[i] = NULL_F32; any = true; }
+    } else if (idx) {
+        for (int64_t i = i0; i < i1 && !any; i++) any = ray_vec_is_null(g->vec, idx[i]);
+    } else {
+        for (int64_t i = i0; i < i1 && !any; i++) any = ray_vec_is_null(g->vec, last - i);
+    }
+    return any;
+}
+#undef GATHER_COPY
+
+ray_t* ray_gather_by_idx(ray_t* vec, int64_t* idx, int64_t n) {
+    int8_t type = vec->type;
+    int64_t last = n - 1;
+
+    /* Check nulls once — resolve through slices */
+    bool has_nulls = (vec->attrs & RAY_ATTR_HAS_NULLS) ||
+                     ((vec->attrs & RAY_ATTR_SLICE) && vec->slice_parent &&
+                      (vec->slice_parent->attrs & RAY_ATTR_HAS_NULLS));
+
+    if (type == RAY_STR) {
+        ray_t* result = ray_vec_new(type, n);
+        for (int64_t i = 0; i < n && !RAY_IS_ERR(result); i++) {
+            size_t slen;
+            const char* s = ray_str_vec_get(vec, idx ? idx[i] : last - i, &slen);
+            result = ray_str_vec_append(result, s ? s : "", s ? slen : 0);
+        }
+        return result;
+    }
+
+    /* RAY_SYM: use adaptive width, create with matching width */
+    if (type == RAY_SYM) {
+        uint8_t w = vec->attrs & RAY_SYM_W_MASK;
+        ray_t* result = ray_sym_vec_new(w, n);
+        if (RAY_IS_ERR(result)) return result;
+        result->len = n;
+        gather_t g = {vec, ray_data(vec), ray_data(result), idx, last, (uint8_t)RAY_SYM_ELEM(w), false};
+        ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g);
+        /* Output-vec rule (Task-3 review): the gather raw-copies cell ids
+         * from a single source vec, so the output must resolve over the
+         * source's dictionary.  No-op while every domain is the runtime
+         * singleton. */
+        ray_sym_vec_adopt_domain(result, vec);
+        return result;
+    }
+
+    /* LIST: pointer gather with retain */
+    if (type == RAY_LIST) {
+        ray_t* result = ray_alloc(n * sizeof(ray_t*));
+        if (!result || RAY_IS_ERR(result)) return result ? result : ray_error("oom", NULL);
+        result->type = type;
+        result->len = n;
+        ray_t** src_ptrs = (ray_t**)ray_data(vec);
+        ray_t** dst_ptrs = (ray_t**)ray_data(result);
+        for (int64_t i = 0; i < n; i++) {
+            dst_ptrs[i] = src_ptrs[idx ? idx[i] : last - i];
+            if (dst_ptrs[i]) ray_retain(dst_ptrs[i]);
+        }
+        return result;
+    }
+
+    ray_t* result = ray_vec_new(type, n);
+    if (RAY_IS_ERR(result)) return result;
+    result->len = n;
+    /* the copy carries every null sentinel, so only the HAS_NULLS flag is left to set, after the join */
+    gather_t g = {vec, ray_data(vec), ray_data(result), idx, last, ray_type_sizes[type], has_nulls};
+    if (ray_run_any(n, ray_pardbg_min(RAY_PARALLEL_THRESHOLD), gather_rows, &g)) result->attrs |= RAY_ATTR_HAS_NULLS;
+    return result;
 }
