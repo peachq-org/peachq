@@ -11,6 +11,7 @@
 #include "qlang/q_registry_internal.h"
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"     /* q_type_is_table / _is_keyed — the \v|\a split */
+#include "qlang/base/q_symmap.h"
 #include "qlang/q_builtins.h"      /* q_type_is_fn — the \f split (needs the apply module) */
 #include "qlang/q_comment.h"          /* the armed doc header's one consumption point */
 #include "qlang/eval/q_view.h"    /* view hooks: set/unbind invalidation, dot-'nyi */
@@ -145,32 +146,26 @@ static size_t env_start(const char* p, size_t n) {
 }
 
 /* ---- the name cache: a sym's string never changes, so its parse is computed once ----
- * Entries live in an open-addressing table by sym id (ids are shared with data symbols, so a direct array would
- * scale with the data); the segments of every name sit end to end in one pool, addressed by offset so an entry
+ * Entries sit in one array, indexed by sym id through a q_symmap (ids are shared with data symbols, so a direct array
+ * would scale with the data); the segments of every name sit end to end in one pool, addressed by offset so an entry
  * copied out stays valid when a re-entrant lookup grows either store. `lib` is the q_pq_miss_gen at which the library
  * autoload last answered NULL for the name: while it stands, the name need not ask again; `claimed` marks a dotted name
  * whose write has claimed its namespace (env_claim), which no search-path move undoes. */
 enum { EN_PLAIN = 1, EN_ABS, EN_ROOTQ, EN_ROOT, EN_EMPTY, EN_BAD };   /* a.b  .a.b  ..a  `.`  ``  beyond any count */
-typedef struct { int64_t sym; uint32_t off, lib; uint16_t n; uint8_t kind, claimed; } env_name_t;
+typedef struct { uint32_t off, lib; uint16_t n; uint8_t kind, claimed; } env_name_t;
+static q_symmap_t g_name_ix;
 static env_name_t* g_names;
 static uint32_t g_names_cap, g_names_n;
 static int64_t* g_segs;
 static uint32_t g_segs_cap, g_segs_n;
 #define SEG(e, i) (g_segs[(e)->off + (uint32_t)(i)])
 
-static env_name_t* names_slot(env_name_t* t, uint32_t cap, int64_t sym) {
-    for (uint32_t i = (uint32_t)(((uint64_t)sym * 0x9E3779B97F4A7C15ull) >> 40) & (cap - 1);; i = (i + 1) & (cap - 1))
-        if (!t[i].kind || t[i].sym == sym) return &t[i];
-}
+static env_name_t* name_entry(int64_t sym) { return &g_names[q_symmap_get(&g_name_ix, sym)]; }
 
 static int names_grow(void) {
-    uint32_t nc = g_names_cap ? 2 * g_names_cap : 512;
-    env_name_t* nt = (env_name_t*)ray_sys_alloc(nc * sizeof *nt);
+    uint32_t nc = g_names_cap ? 2 * g_names_cap : 256;
+    env_name_t* nt = (env_name_t*)ray_sys_realloc(g_names, nc * sizeof *nt);
     if (!nt) return 0;
-    memset(nt, 0, nc * sizeof *nt);
-    for (uint32_t i = 0; i < g_names_cap; i++)
-        if (g_names[i].kind) *names_slot(nt, nc, g_names[i].sym) = g_names[i];
-    if (g_names) ray_sys_free(g_names);
     g_names = nt;
     g_names_cap = nc;
     return 1;
@@ -189,9 +184,9 @@ static int segs_reserve(uint32_t k) {
 
 /* the parse of sym, by value: NULL when the sym is unknown or the entry cannot be stored (nothing is cached then) */
 static const env_name_t* env_name(int64_t sym, env_name_t* out) {
-    if (sym < 0 || (!g_names_cap && !names_grow())) return NULL;
-    env_name_t* e = names_slot(g_names, g_names_cap, sym);
-    if (e->kind) { *out = *e; return out; }
+    if (sym < 0 || (!g_name_ix.cell && (!names_grow() || !q_symmap_init(&g_name_ix, 512)))) return NULL;
+    int64_t at = q_symmap_get(&g_name_ix, sym);
+    if (at >= 0) { *out = g_names[at]; return out; }
     const char* p; size_t n;
     ray_t* s = name_str(sym, &p, &n);
     if (!s) return NULL;
@@ -208,11 +203,10 @@ static const env_name_t* env_name(int64_t sym, env_name_t* out) {
         if (k) env_segs(p, n, start, g_segs + g_segs_n, k);
     }
     ray_release(s);
-    if (2 * (g_names_n + 1) > g_names_cap) {
-        if (!names_grow()) return NULL;
-        e = names_slot(g_names, g_names_cap, sym);
-    }
-    e->sym = sym;
+    int64_t* ord = g_names_n < g_names_cap || names_grow() ? q_symmap_put(&g_name_ix, sym) : NULL;
+    if (!ord) return NULL;
+    *ord = g_names_n;
+    env_name_t* e = &g_names[g_names_n];
     e->off = g_segs_n;
     e->kind = kind;
     e->n = (uint16_t)(k > 0 ? k : 0);
@@ -225,6 +219,7 @@ static const env_name_t* env_name(int64_t sym, env_name_t* out) {
 }
 
 static void names_free(void) {
+    q_symmap_free(&g_name_ix);
     if (g_names) ray_sys_free(g_names);
     if (g_segs) ray_sys_free(g_segs);
     g_names = NULL; g_segs = NULL;
@@ -251,7 +246,7 @@ static ray_t* env_lib_hook(int64_t sym, const env_name_t* e) {
     if (!s) return NULL;
     ray_t* r = q_pq_autoload_ns(ray_str_ptr(s), ray_str_len(s));
     ray_release(s);
-    if (!r && q_pq_miss_gen() == gen) names_slot(g_names, g_names_cap, sym)->lib = gen;
+    if (!r && q_pq_miss_gen() == gen) name_entry(sym)->lib = gen;
     return r;
 }
 
@@ -260,7 +255,7 @@ static void env_claim(int64_t sym, const env_name_t* e) {
     if (e->kind == EN_PLAIN && ENV_DEPTH) q_pq_claim_ns(ENV_PATH->seg[0]);
     else if (e->kind == EN_ABS && !e->claimed) {
         q_pq_claim_ns(SEG(e, 0));
-        names_slot(g_names, g_names_cap, sym)->claimed = 1;
+        name_entry(sym)->claimed = 1;
     }
 }
 
@@ -849,45 +844,35 @@ static _Thread_local int64_t g_watch_hits;
 
 int32_t q_env_frame_depth(void) { return g_fdepth; }
 
-/* A lambda's name -> slot table: a header, (sym, slot) buckets (sym -1 when empty; at most half full, so a probe
- * always ends), then the final slot of each declared name.  The names are the params then the locals, one slot
- * each; a name declared twice answers by its LAST slot, and the table says it has one (SLOT_DUP). */
-enum { SLOT_MASK, SLOT_SHIFT, SLOT_NPARAM, SLOT_COUNT, SLOT_DUP, SLOT_HDR };
-
-static inline int64_t* slot_bucket(const int64_t* t, int64_t sym) {
-    for (uint64_t h = ((uint64_t)sym * 0x9E3779B97F4A7C15ull) >> t[SLOT_SHIFT];; h = (h + 1) & (uint64_t)t[SLOT_MASK]) {
-        const int64_t* b = t + SLOT_HDR + 2 * h;
-        if (b[0] < 0 || b[0] == sym) return (int64_t*)b;
-    }
-}
+/* A lambda's name -> slot table: a header, the q_symmap cells of its name -> slot map, then the final slot of each
+ * declared name.  The names are the params then the locals, one slot each; a name declared twice answers by its
+ * LAST slot, and the table says it has one (SLOT_DUP). */
+enum { SLOT_MASK, SLOT_NPARAM, SLOT_COUNT, SLOT_DUP, SLOT_HDR };
 
 static inline int32_t slot_of(const int64_t* t, int64_t sym) {
-    const int64_t* b = slot_bucket(t, sym);
-    return b[0] < 0 ? -1 : (int32_t)b[1];
+    return (int32_t)q_symmap_cell((const q_symcell_t*)(t + SLOT_HDR), (uint64_t)t[SLOT_MASK], sym)->ord;
 }
 
 ray_t* q_env_frame_slots_new(ray_t* params, ray_t* locals) {
-    int64_t np = params ? q_count(params) : 0, n = np + (locals ? q_count(locals) : 0);
-    int bits = 1;
-    while ((1ll << bits) < 2 * n) bits++;
-    int64_t cap = 1ll << bits, len = SLOT_HDR + 2 * cap + n;
+    int64_t np = params ? q_count(params) : 0, n = np + (locals ? q_count(locals) : 0), cap = 2;
+    while (cap < 2 * n) cap *= 2;
+    int64_t len = SLOT_HDR + 2 * cap + n;
     ray_t* tab = ray_vec_new(RAY_I64, len);
     if (!tab || RAY_IS_ERR(tab)) return tab;
     tab->len = len;
     int64_t* t = ray_data(tab);
     t[SLOT_MASK] = cap - 1;
-    t[SLOT_SHIFT] = 64 - bits;
     t[SLOT_NPARAM] = np;
     t[SLOT_COUNT] = n;
     t[SLOT_DUP] = 0;
-    for (int64_t i = 0; i < cap; i++) t[SLOT_HDR + 2 * i] = -1;
+    q_symcell_t* cell = (q_symcell_t*)(t + SLOT_HDR);
+    memset(cell, 0xff, (size_t)cap * sizeof *cell);
     int64_t* last = t + SLOT_HDR + 2 * cap;
     for (int64_t i = 0; i < n; i++) {
         int64_t sym = i < np ? ray_vec_get_sym_id(params, i) : ray_vec_get_sym_id(locals, i - np);
-        int64_t* b = slot_bucket(t, sym);
-        if (b[0] == sym) t[SLOT_DUP] = 1;
-        b[0] = sym;
-        b[1] = i;
+        q_symcell_t* b = q_symmap_cell(cell, (uint64_t)(cap - 1), sym);
+        if (b->sym == sym) t[SLOT_DUP] = 1;
+        *b = (q_symcell_t){ sym, i };
         last[i] = sym;
     }
     for (int64_t i = 0; i < n; i++) last[i] = slot_of(t, last[i]);

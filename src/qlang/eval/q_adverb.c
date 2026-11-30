@@ -19,7 +19,7 @@
 #include "qlang/io/q_splay.h"  /* q_splay_contained — a result entering the list a map or scan assembles */
 #include "qlang/ops/q_dollar.h"
 #include "table/dict.h"
-#include "core/pardbg.h"   /* ray_pardbg_no_replace, ray_pardbg_replaced: temporary scaffolding */
+#include "core/pardbg.h"   /* ray_pardbg_env: temporary scaffolding */
 #include <string.h>
 
 /* An iterated dict argument IS its values — for the maps, and for the
@@ -415,16 +415,23 @@ static ray_t* join_each_tables(ray_t* x, ray_t* y, int64_t len) {
     return c;
 }
 
+static int64_t g_no_replace;
+static _Atomic(uint64_t) g_replaced;
+
+void q_adverb_seam_init(void) { g_no_replace = ray_pardbg_env("PEACHQ_NO_REPLACE", 1, 0); }
+
+uint64_t q_adverb_replaced(void) { return atomic_load_explicit(&g_replaced, memory_order_relaxed); }
+
 /* Each of an atomic value over simple vectors of one length IS the value applied once (ref/maps.md:66, "Each is
  * redundant with atomic functions"): the lift maps the same items.  An Each result is built item by item, so the
  * attribute a kernel may carry over is dropped.  NULL: the items go one at a time. */
 static ray_t* map_direct(ray_t* fv, const q_op_t* frow, ray_t** av, int64_t n, uint64_t iter, int64_t len) {
     const q_op_t* row;
-    if (ray_pardbg_no_replace || len <= 0 || n > 2) return NULL;
+    if (g_no_replace || len <= 0 || n > 2) return NULL;
     for (int64_t p = 0; p < n; p++)
         if (!(iter >> p & 1) || !ray_is_vec(av[p]) || av[p]->type == RAY_STR) return NULL;
     if (!q_eval_apply_lifts_atomic_at(fv, frow, n, &row)) return NULL;
-    atomic_fetch_add_explicit(&ray_pardbg_replaced, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_replaced, 1, memory_order_relaxed);
     ray_t* r = q_eval_apply(fv, row, av, n);
     if (!r || RAY_IS_ERR(r) || !ray_is_vec(r) || !q_attr_letter(r)) return r ? r : q_err(QE_TYPE);
     ray_t* b = q_attr_set_letter(0, r);

@@ -64,6 +64,7 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
      * unaffected — the flag governs only the next builtin registration. */
     ray_set_load_rayfall_ns(false);
     ray_pardbg_init();
+    q_adverb_seam_init();
     ray_runtime_t* rt = ray_runtime_create(argc, argv);
     ray_set_load_rayfall_ns(true);
     if (rt) {
@@ -81,6 +82,7 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
         q_kapi_init();         /* the RAY_QFN finalizer, so a `2:` foreign can run its destructor */
         q_ctx_install_remote_hooks();  /* paired with the teardown in q_runtime_destroy */
         q_builtins_register();
+        q_eval_apply_registry_ready();
         /* `.z.*` is an eval-time resolver, NOT a namespace: compute the
          * process-constant argv values once; q_eval resolves them directly
          * (no base name hook — one pipeline, cutover 2026-07-23). */
