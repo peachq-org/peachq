@@ -1,5 +1,6 @@
 / pkg.q - package loading: .pkg.loadq[`:dirlist] loads every .q file under the directories, then runs each namespace's init*
-/ The only public function intended to be called is .pkg.loadq[`:dirlist].
+/ The public functions are .pkg.loadq[`:dirlist] and the portable directory helpers .pkg.mkdir and .pkg.rmtree, plain q
+/ so a suite runs on kx q, where .fs.rmtree is absent.
 
 system "d .pkg";
 
@@ -34,4 +35,40 @@ findFuncs:{ [ns; pattern; logEmpty]
 run:{ [func]
     lg "Running func:",string func;
     @[value func;::;{'lg "setUpError",x}]};
+
+i.win:{[] "w"=first string .z.o};
+i.text:{[p] s:$[10h=abs type p; (),p; string p]; s:$[":"=first s; 1_s; s]; s:$[.pkg.i.win[]; ssr[s;"\\";"/"]; s];
+    $["-"=first s; "./",s; s]};
+/ cmd.exe expands %NAME% even inside quotes, so such a path cannot be passed literally
+i.sh:{[s] $[not .pkg.i.win[]; "'",ssr[s;"'";"'\\''"],"'"; "%" in s; '`domain; "\"",ssr[s;"/";"\\"],"\""]};
+i.dirForm:{[s] s:$[.pkg.i.win[]; lower ssr[s;"\\";"/"]; s]; s,$["/"=last s; ""; "/"]};
+
+/ make a directory and any missing parents; an existing directory is no error, an existing file is 'domain
+/ @param p (string, symbol or file symbol) the directory
+/ @return p
+mkdir:{[p]
+    s:.pkg.i.text p;
+    if[-11h=type key hsym `$s; '`domain];
+    a:.pkg.i.sh s;
+    system $[.pkg.i.win[]; "if not exist ",a," mkdir ",a; "mkdir -p ",a];
+    p};
+
+/ delete a directory and everything in it; a link inside it is removed, never followed. A root, the working
+/ directory, any directory above it, a last component of . or .., and a file are 'domain; a missing path is 'io
+/ @param p (string, symbol or file symbol) the directory
+/ @return p
+rmtree:{[p]
+    s:.pkg.i.text p;
+    while[(1<count s) and "/"=last s; s:-1_s];
+    if[(s~"") or (s~enlist "/") or (2=count s) and ":"=s 1; '`domain];
+    if[any (last "/" vs s)~/:(enlist ".";".."); '`domain];
+    k:type key hsym `$s;
+    if[-11h=k; '`domain];
+    if[11h<>k; '`io];
+    a:.pkg.i.sh s;
+    / physical, as rm resolves it: a logical cd takes link/.. back through the link, so link/../x would pass
+    t:.pkg.i.dirForm first system $[.pkg.i.win[]; "pushd ",a," && cd"; "(CDPATH= cd -P ",a," && pwd -P)"];
+    if[t~(count t)#.pkg.i.dirForm system "cd"; '`domain];
+    system $[.pkg.i.win[]; "rmdir /s /q ",a; "rm -rf ",a];
+    p};
 
