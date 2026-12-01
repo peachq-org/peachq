@@ -1,6 +1,6 @@
 /* io/q_crypto.c — the `.crypto.i.*` natives: digests, HMAC and random bytes from the platform's OpenSSL (libcrypto
  * through q_openssl, never linked), answering what DuckDB's crypto extension answers for the same name and bytes;
- * ALGOS below is its name map, the output law is in qlib/crypto.q. */
+ * ALGOS below is its name map, the output law is in .crypto. */
 #include "qlang/q_count.h"
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"    /* q_type_i64_or_err — the randbytes count gate */

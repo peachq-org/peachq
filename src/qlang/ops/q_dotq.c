@@ -73,7 +73,7 @@ ray_t* q_dotq_cells_fn(ray_t* x) {
  * (ej/aj/wj...) that means "resolvable in prefix position", not arity 1.
  * `deterministic`/`sideeffect`/`family` are manifest data: an `impl`q` row with
  * no manifest row of its own carries 1b/0b, audited pure by the roster in
- * qlib/test/qopsTest.q, and a NULL family — `none is an operative lift-law value (exception-catalogue membership),
+ * .qopsTest, and a NULL family — `none is an operative lift-law value (exception-catalogue membership),
  * so family is inapplicable here, not unclassified.
  * The x argument (`.Q.ops[]` passes `::`) is ignored. */
 static const char* dotq_lexclass_name(q_lex_class c, int64_t nm) {

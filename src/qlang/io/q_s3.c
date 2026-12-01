@@ -8,7 +8,7 @@
 #include "qlang/io/q_duckdb.h"         /* q_duckdb_s3_secret — each config mirrored as a DuckDB secret */
 #include "qlang/base/q_err.h"
 #include "qlang/q_env.h"              /* q_env_bind_native */
-#include "qlang/eval/q_eval.h"        /* q_eval_apply_call_name — .s3.config[::;::] is qlib/s3.q's, bound by name */
+#include "qlang/eval/q_eval.h"        /* q_eval_apply_call_name — .s3.config[::;::], bound by name */
 #include "qlang/q_prim.h"             /* q_str_text_bytes */
 #include "qlang/net/q_http_client.h"
 #include "qlang/net/q_sigv4.h"
@@ -55,7 +55,7 @@ static void cfg_clear(char** v) {
     }
 }
 
-/* The first access with the default unresolved applies `.s3.config[::;::]` (qlib/s3.q) by name.  Its own reads are
+/* The first access with the default unresolved applies `.s3.config[::;::]` by name.  Its own reads are
  * local files, but a shared file named by an s3:// path would come back here: that inner access finds it under way
  * and resolves without it rather than recursing. */
 static ray_t* cfg_ensure(void) {

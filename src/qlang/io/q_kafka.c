@@ -2,7 +2,7 @@
  * producer, each made on its first use.  The library is dlopen'd on first use (q_kafka_api.h is the whole surface):
  * PEACHQ_KAFKA_LIB, else $QHOME, beside `q`, then the system soname.  A client's queue writes one byte to a
  * socketpair when it goes non-empty; that fd is a poll selector, and its wake drains the queue into ONE table per
- * wake and hands it to `.kafka.i.deliver` (qlib/kafka.q) on the main loop — librdkafka's threads never run q.  A
+ * wake and hands it to `.kafka.i.deliver` on the main loop — librdkafka's threads never run q.  A
  * bounded read of a topic (the table coordinate) runs on a throwaway consumer over the alias's consumer config, so a
  * subscription's assignment is never disturbed.  Error texts are `'kafka: <librdkafka's text>`; q-side misuse is
  * 'type/'domain/'conn. */
