@@ -279,7 +279,7 @@ ray_t* ray_mod_fn(ray_t* a, ray_t* b);
  * compare exactly (±0w=±0w; the law covers FINITE floats), a NaN equals nothing.  This is the
  * exact inequality, NOT the integer-ULP approximation: ULP is a superset at binade bottoms, so
  * it cannot be swapped in without re-checking the pinned band grid in
- * test/q/aigenerated/compare_tolerance.qcmd.  Forced inline and branch-free (no early
+ * qlib/test/aiCompareTest.q.  Forced inline and branch-free (no early
  * return, no fmax): the vector lanes call it inside loops that must vectorize, and GCC's
  * early inliner otherwise leaves the call in place until after the vectorizer has run. */
 RAY_INLINE int ray_cmp_tol_eq(double x, double y) {

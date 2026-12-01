@@ -239,7 +239,7 @@ ray_t* q_eval_dot_cast(int64_t id) {
     if (cut > 0 && cut + 1 < n) {
         /* the base must be a STORED name (global or qSQL-column local), never
          * the registry or a `.z` builtin: `.z.p.year` is 'name until `.z.p` is
-         * assigned to a variable (temporal_dot_accessor.qcmd pins the oddity) */
+         * assigned to a variable (.aiTemporalTest pins the oddity) */
         ray_t* base = q_env_resolve(ray_sym_intern_runtime(p, (int64_t)cut));
         ray_t* attr = ray_sym(ray_sym_intern_runtime(p + cut + 1, (int64_t)(n - cut - 1)));
         if (base && !RAY_IS_ERR(base) && !q_view_is(base) && q_dollar_names_field(attr)) {
@@ -322,7 +322,7 @@ static void release_args(ray_t** argv, int64_t argc) {
 
 /* `;` statement sequence: LEFT-to-right; the sequence's value is its LAST
  * statement's — an empty statement yields the silent null, so `2+2;` prints
- * nothing (kdb console; parser_pinned_defects.qcmd defect 3). */
+ * nothing (kdb console; .aiParseTest). */
 static ray_t* seq_eval(ray_t** e, int64_t n) {
     ray_t* r = RAY_NULL_OBJ;
     for (int64_t i = 0; i < n; i++) {

@@ -93,7 +93,5 @@ make && make q-test
 ```
 
 Bumping the pin changes `.regexp.version`, so every golden asserting it moves
-with it: `test/q/aigenerated/regex_version.qcmd` (the pin's ledger, and the row
-that also compares the pin against the DuckDB actually shipped) and
-`wasm/node/01-basics.qcmd`, which is outside `make q-test` and so fails later
+with it, such as `wasm/node/01-basics.qcmd`, which is outside `make q-test` and so fails later
 rather than in the gate. `grep -rn "$OLD_PIN"` before you call the bump done.
