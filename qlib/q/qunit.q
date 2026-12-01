@@ -385,8 +385,16 @@ findFuncs:{ [ns; pattern; logEmpty]
         if[logEmpty or 0<count fl; lg pattern," found: `","`" sv string fl];
         $[ns~`.; fl; `${"." sv x} each string ns,/:fl]};
 
-/ attempt to run 0-arg function or throw an error
-run:{@[value lg x;::;{'lg "setUpError",x}]};        
+/ Run fixture functions in turn: "" when all ran, else the first error's text, so the caller fails only what it owns
+/ and the run goes on. In debug mode an error is not caught, as a test's is not.
+run:{ [fl] $[debug; [{(value lg x)[]} each fl; ""]; @[{{(value lg x)[]} each x; ""}; fl; {lg "fixtureError ",x; x}]]};
+
+/ the result row of a test whose fixture failed: error, unless its config skips it; a knownFail reads as kfail
+fixtureRow:{ [fn; msg]
+    c:getConf fn; k:`result`time`mem`status`actual`expected`msg`maxTime`maxMem;
+    if[count c`skip; :k!(::;0N;0N;`skip;`;`;c`skip;c`maxTime;c`maxMem)];
+    r:k!(::;0N;0N;`error;`;`;msg;c`maxTime;c`maxMem);
+    $[count c`knownFail; r,`status`msg!(`kfail;c`knownFail); r]};
         
 
 / Run all tests for a single namespace, return table of pass/fails/timings.
@@ -398,25 +406,27 @@ runNsTests:{ [ns]
     / 0b: a sweep that found nothing says nothing. Every namespace announcing every
     / fixture pattern it does not have is most of what buries the result table.
     ff:findFuncs[ns;;0b];
-    run each findFuncs[ns;"beforeParameters*";0b];
+    / an after* fixture failed: the block's passing rows are errors, the rest keep what they found
+    afterFailed:{ [t; m] update status:`error, msg:(count i)#enlist m from t where status=`pass};
+    bp:run findFuncs[ns;"beforeParameters*";0b];
     pFunc:first findFuncs[ns;"parameters*";0b];
-    pVals:$[0<count pFunc; @[run;pFunc;()]; ()];
+    pVals:$[0<count pFunc; @[{(value lg x)[]}; pFunc; ()]; ()];
     if[count pVals; lg "parameters = ",-3!pVals];
     idx:0;
     c:();
     do[max 1,count pVals;
         if[count pVals; lg "parameter = ",-3!pVals idx];
         @[ns;`parameter;:;pVals idx];
-        run each ff "beforeNamespace*";
+        be:$[count bp; "beforeParameters: ",bp; count e:run ff "beforeNamespace*"; "beforeNamespace: ",e; ""];
         testList: ff "test*";
-        runRes: runTest each  testList;
+        runRes: $[count be; fixtureRow[;be] each testList; runTest each testList];
         / a namespace with setup but no tests yet runs none and answers ()
         if[count testList; runRes:update parameter:(count testList)#enlist pVals idx from runRes];
+        if[count e:run ff "afterNamespace*"; runRes:afterFailed[runRes; "afterNamespace: ",e]];
         / uj, not comma: peachq signals type joining a typed column onto a general one; for same-column tables they agree
         c:$[count c; c uj runRes; runRes];
-        run each ff "afterNamespace*";
         idx+:1];
-    run each findFuncs[ns;"afterParameters*";0b];
+    if[count e:run findFuncs[ns;"afterParameters*";0b]; c:afterFailed[c; "afterParameters: ",e]];
     if[0=count c; :()];
     / c holds one block of testList rows per parameter, so the names cycle
     `status`name`result`actual`expected`msg`time`mem xcols update namespace:ns,name:(count c)#testList from c };
@@ -444,15 +454,18 @@ runTest:{ [fn]
     ns:();
     if[2<=sum "."=a:string fn; 
         ns:`$(last ss[a;"."])#a;
-        run each findFuncs[ns;"setUp*";0b]];
+        if[count e:run findFuncs[ns;"setUp*";0b];
+            run findFuncs[ns;"tearDown*";0b];
+            :fixtureRow[fn; "setUp: ",e]]];
     // run actual test
 /   r:@[{(1b; value[x] y)}[fn;]; ::; {(0b;x)}]; / safer non escaping version.
     r:value "{a:system \"ts .qunit.r:@[{(1b; value[`",string[fn],"] x)}; ::",$[debug;"";"; {(0b;x)}"],"];\"; `ran`result`time`mem!.qunit.r,a}[]";
     if[not r `ran; lg "test threw exception"];
-    if[count ns; run each findFuncs[ns;"tearDown*";0b]];
+    td:$[count ns; run findFuncs[ns;"tearDown*";0b]; ""];
     // cleanup dict format
     r[`status]: $[failFlag; `fail; $[not r `ran; `error; `pass]];
     r,:ar,`maxTime`maxMem#c; / show last assert on failure
+    if[count[td] and `pass=r`status; r[`status`msg]:(`error; "tearDown: ",td)];
     if[not[failFlag] and any r[`time`mem]>r`maxTime`maxMem;
         r[`status`msg]:(`fail;"exceeded max config time/mem")];
     if[count k:c`knownFail;
