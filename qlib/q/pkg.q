@@ -1,5 +1,4 @@
 / pkg.q - package loading: .pkg.loadq[`:dirlist] loads every .q file under the directories, then runs each namespace's init*
-/ Nothing here reaches .fs until .pkg.qunit has loaded the project's q/, so on kx q that q/ must hold fs.q and path.q.
 
 system "d .pkg";
 
@@ -53,12 +52,12 @@ setRoot:{[dir] .pkg.root:hsym `$.pkg.i.trim .pkg.i.abs .pkg.i.text dir};
 getPath:{[p] if[not `root in key `.pkg; '"root: no project root, call .pkg.setRoot or .pkg.loadProject first"];
     hsym `$(1_string .pkg.root),"/",.pkg.i.text p};
 
-/ Set the root and load every file in its q/ directory, as named relative to the working directory; a failing
-/ file fails the call.
+/ Set the root and load path.q, fs.q and pkg.q from its q/ directory, as named relative to the working directory;
+/ a failing file fails the call.
 / @param dir (string, symbol or file symbol) the project root
 / @return the files loaded
-loadProject:{[dir] .pkg.setRoot dir; d:hsym `$(.pkg.i.trim .pkg.i.text dir),"/q";
-    $[11h=type key d; .pkg.loadQFilesIn enlist d; `$()]};
+loadProject:{[dir] .pkg.setRoot dir; d:(.pkg.i.trim .pkg.i.text dir),"/q/";
+    {system "l ",x; x} each d,/:("path.q";"fs.q";"pkg.q")};
 
 qunitDefaults:`root`include`exclude`scratch!(`:.;"";"";`:build/qunit);
 
@@ -73,12 +72,17 @@ i.bin:{[b] $[any "/\\" in b; .pkg.i.abs b; any e:{-11h=type key hsym `$x} each c
 / @return the .qunit.runTests table
 qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
     .pkg.loadProject o`root;
-    .pkg.loadQFilesIn enlist hsym `$(.pkg.i.trim .pkg.i.text o`root),"/test";
+    system "l ",(.pkg.i.trim .pkg.i.text o`root),"/q/qunit.q";
+    d:hsym `$(.pkg.i.trim .pkg.i.text o`root),"/test";
+    tf:{x where x like "*.[kq]"} {` sv x,y}[d] each key d;
+    / a file that fails to load is reported and becomes an error row, so the rest still run
+    bad:tf where 0<count each e:{@[{system "l ",1_string x; ""}; x; {[f;e] -1 "Failed to load ",(1_string f)," Error:",e; e}[x]]} each tf;
     s:.pkg.i.text o`scratch; if[.fs.isdir s; .fs.rmtree s]; .fs.makedirs s;
     system "cd ",s;
     .qunit.expectedPath:.pkg.getPath `:test/expected;
     system "c 2000 2000";
-    .qunit.runTests `include`exclude#o};
+    r:.qunit.runTests `include`exclude#o;
+    r uj ([] status:(count bad)#`error; name:bad; msg:"load: ",/:e where 0<count each e)};
 
 / What a run is worth to its caller, the place a run's results are handled once it ends.
 / @param r (table) as returned by .pkg.qunit
