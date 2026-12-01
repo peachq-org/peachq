@@ -712,8 +712,9 @@ static ray_t* scatter_store(ray_t* x, ray_t* sel, ray_t* y) {
     if (!esz) return NULL;
     int bc = ray_is_atom(y);
     if (bc) {
-        if (!q_eval_apply_store_elem_ok(x->type)) return NULL;
-        if (!RAY_ATOM_IS_NULL(y) && (int8_t)-y->type != x->type) return NULL;
+        int guid = x->type == RAY_GUID && y->type == -RAY_GUID;
+        if (!guid && !q_eval_apply_store_elem_ok(x->type)) return NULL;
+        if (!guid && !RAY_ATOM_IS_NULL(y) && (int8_t)-y->type != x->type) return NULL;
     } else {
         if (y->type != x->type || (y->attrs & RAY_ATTR_SLICE)) return NULL;
     }

@@ -138,6 +138,38 @@ static void runscan_int(ray_t* x, ray_t* out, int64_t n, q_rs_kind k, int64_t in
     }
 }
 
+/* KDB-X 5.0: guids order by unsigned byte order, the null (all-zero bytes) competing as the least.  N 0 is mins/maxs;
+ * an N window keeps a monotone deque of positions whose front is the window's extreme, in a ring of at most N+1. */
+static ray_t* guid_window(ray_t* x, int64_t N, int want_max) {
+    int64_t n = x->len, cap = (N < n ? N : n) + 1;
+    ray_t* out = agg_vec_out(RAY_GUID, n); if (RAY_IS_ERR(out)) return out;
+    ray_t* dq = N > 0 ? agg_vec_out(RAY_I64, cap) : NULL;
+    if (dq && RAY_IS_ERR(dq)) { ray_release(out); return dq; }
+    const uint8_t* d = (const uint8_t*)ray_data(x);
+    uint8_t* o = (uint8_t*)ray_data(out);
+    int64_t* q = dq ? (int64_t*)ray_data(dq) : NULL;
+    int64_t h = 0, t = 0, best = 0;
+    int any = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (q) {
+            while (t > h && (memcmp(d + i * 16, d + q[(t - 1) % cap] * 16, 16) > 0) == want_max) t--;
+            q[t++ % cap] = i;
+            while (q[h % cap] <= i - N) h++;
+            best = q[h % cap];
+        } else {
+            int c = memcmp(d + i * 16, d + best * 16, 16);
+            if (want_max ? c > 0 : c < 0) best = i;
+        }
+        memcpy(o + i * 16, d + best * 16, 16);
+        uint64_t w[2];
+        memcpy(w, o + i * 16, 16);
+        any |= !(w[0] | w[1]);
+    }
+    if (dq) ray_release(dq);
+    if (any) out->attrs |= RAY_ATTR_HAS_NULLS;
+    return out;
+}
+
 static ray_t* runscan(ray_t* x, q_rs_kind k) {
     if (!x) return q_err(QE_TYPE);
     if (ray_is_atom(x)) {                 /* avgs -> float; the others keep the atom (sum.md:92, prd.md:50) */
@@ -147,6 +179,7 @@ static ray_t* runscan(ray_t* x, q_rs_kind k) {
     }
     if ((k == RS_MAXS || k == RS_MINS) && ray_is_vec(x) && ray_is_bytelike(x->type))
         return runscan_bytes(x, k);
+    if ((k == RS_MAXS || k == RS_MINS) && ray_is_vec(x) && x->type == RAY_GUID) return guid_window(x, 0, k == RS_MAXS);
     /* a char is not a number in arithmetic: `sums "abc"` is 'type (sum.md:113, owner ruling 2026-10-09);
      * a temporal is ordered, so maxs/mins keep it (max.md:65-66), and sums takes the temporals sum takes */
     int ordered = (k == RS_MAXS || k == RS_MINS) && ray_is_vec(x) && temporal_tag(x->type);
@@ -453,7 +486,7 @@ static ray_t* mwin(ray_t* nx, ray_t* x, q_mw_kind k) {
     if (!nx || RAY_IS_TEMPORAL(-nx->type) || !q_type_count_i64(nx, &N)) return q_err(QE_TYPE);   /* grid rows b x h i j */
     if (!x) return q_err(QE_TYPE);
     if (ray_is_atom(x)) {          /* the dyadic grids probe atoms (tools.q ddt2): an atom answers as its one-item window */
-        if (!is_numeric_or_temporal(x)) {
+        if (!is_numeric_or_temporal(x) && x->type != -RAY_GUID) {
             if (k != MW_MAX && k != MW_MIN) return q_err(QE_TYPE);
             ray_retain(x); return x;
         }
@@ -465,6 +498,15 @@ static ray_t* mwin(ray_t* nx, ray_t* x, q_mw_kind k) {
         ray_t* a = q_index_elem_at(r, 0);
         ray_release(r);
         return a;
+    }
+    if (x->type == RAY_GUID && (k == MW_MAX || k == MW_MIN)) {
+        if (N > 0) return guid_window(x, N, k == MW_MAX);
+        if (k == MW_MIN) { ray_retain(x); return x; }
+        ray_t* z = agg_vec_out(RAY_GUID, x->len);   /* empty windows answer null, as the numeric lanes do */
+        if (RAY_IS_ERR(z)) return z;
+        memset(ray_data(z), 0, (size_t)x->len * 16);
+        if (x->len) z->attrs |= RAY_ATTR_HAS_NULLS;
+        return z;
     }
     if (!q_vec_is_num(x) && !RAY_IS_TEMPORAL(x->type) && !RAY_IS_TEMPORALF(x->type)) return q_err(QE_TYPE);
     if (k == MW_MIN && N <= 0) { ray_retain(x); return x; }

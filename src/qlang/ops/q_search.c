@@ -625,7 +625,7 @@ static int bin_lane(ray_t* x, ray_t* y) {
     if (!ray_is_vec(x) || (y->type != x->type && y->type != -x->type)) return 0;
     switch (x->type) {
     case RAY_BOOL: RAY_BYTE_CASES: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
-    RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: case RAY_SYM:
+    RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: case RAY_SYM: case RAY_GUID:
         return 1;
     default:
         return 0;

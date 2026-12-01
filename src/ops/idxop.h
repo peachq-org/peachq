@@ -376,8 +376,9 @@ bool ray_index_bloom_absent(ray_t* col, int64_t key);
  *
  * Eligibility (and the canonical hashing used) match
  * ray_index_attach_hash: every integer-family width numeric_elem_size admits.
- * A float-family column declines here: its key is a canonical word, which
- * only ray_index_atom_key hands out — probe it through ray_index_eq_rowsel. */
+ * A float-family or guid column declines here: its key is a canonical word or a
+ * needle's address, which only ray_index_atom_key hands out — probe it through
+ * ray_index_eq_rowsel. */
 ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key);
 
 /* ===== Hash-index IN probe =====
@@ -420,8 +421,9 @@ int64_t ray_index_find_row(ray_t* col, int64_t key);
 /* Kind-neutral fronts: a consumer asks by value and the column's kind answers or declines (NULL / -2).  atom_key is
  * the key an atom presents to col's index under atom_eq's cross-type law: an int-backed atom by the width
  * numeric_elem_size gives, a float-family atom (real, float, datetime) as the canonical word the builder hashed
- * (-0.0 is 0.0; a NaN declines — its rows are per-row buckets), a symbol as its id in col's domain.  The three
- * probes below (and find_row) take THAT key and no other; has_key stops at the first hit. */
+ * (-0.0 is 0.0; a NaN declines — its rows are per-row buckets), a symbol as its id in col's domain, a guid as the
+ * address of the atom's 16 bytes (valid while the atom lives).  The three probes below (and find_row) take THAT key
+ * and no other; has_key stops at the first hit. */
 bool   ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key);
 ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key);
 int    ray_index_has_key(ray_t* col, int64_t key);
@@ -520,6 +522,6 @@ ray_t* ray_attr_drop_fn(ray_t* v);              /* (.attr.drop v) -> v cleared *
 ray_t* ray_attr_stamp_marker(ray_t* v, uint8_t mark); /* borrow v -> owned; stamp marker bit */
 ray_t* ray_attr_mark_attach (ray_t* v, uint8_t mark); /* no cow — mutates v in place (see impl) */
 bool   ray_attr_verify_contiguous(const ray_t* v);    /* each value one contiguous run? */
-int    ray_attr_numeric_class(int8_t t);              /* 1=numeric (int and float families), -1=non-numeric */
+bool   ray_attr_keyable(int8_t t);                    /* a hash index can key it: numeric families and guid */
 
 #endif /* RAY_IDXOP_H */
