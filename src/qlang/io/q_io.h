@@ -14,6 +14,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>   /* ssize_t */
+#include <fcntl.h>
+
+/* No descriptor this engine opens is inherited by a `system` or `\q` child (kx 2010.09.08, 3.5 release notes): every
+ * raw open in io/ and net/ carries O_CLOEXEC, and every stdio open comes through q_io_fopen. */
+#ifndef O_CLOEXEC
+#define O_CLOEXEC _O_NOINHERIT   /* msvcrt's spelling */
+#endif
+FILE* q_io_fopen(const char* path, const char* mode);
 
 /* Sym-or-string -> OWNED RAY_STR path; a SYM must carry the file symbol's ':'
  * (stripped), a string may.  NULL otherwise: 'type, or fall through.  A string

@@ -87,12 +87,23 @@ static int sock_map_err(int e) { return e; }
 static int sock_errno(void) { return errno; }
 #endif
 
+/* No socket survives into a `system` or `\q` child: an inherited listener keeps the port after `\p 0` and
+ * swallows its connections, and an inherited peer keeps the connection open. */
+static void sock_noinherit(ray_sock_t fd)
+{
+#ifdef RAY_OS_WINDOWS
+    SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
+#else
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+}
+
 #ifndef RAY_OS_WINDOWS
 /* musl matches /etc/hosts case-sensitively, but host names are case-insensitive (RFC 4343):
  * retry under the file's own spelling so the libc still returns every address listed under it. */
 static int hosts_lookup(const char* host, const char* port, const struct addrinfo* hints, struct addrinfo** res)
 {
-    FILE* f = fopen("/etc/hosts", "r");
+    FILE* f = fopen("/etc/hosts", "re");
     if (!f) return -1;
     char line[512];
     int rc = -1;
@@ -148,12 +159,7 @@ ray_sock_t ray_sock_listen_at(uint32_t ip, uint16_t port, bool reuseport)
 {
     ray_sock_t fd = (ray_sock_t)socket(AF_INET, SOCK_STREAM, 0);
     if (fd == RAY_INVALID_SOCK) { (void)sock_errno(); return RAY_INVALID_SOCK; }
-    /* A `system` child that inherits the listener keeps the port after `\p 0` and swallows its connections. */
-#ifdef RAY_OS_WINDOWS
-    SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
-#else
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-#endif
+    sock_noinherit(fd);
 
     int yes = 1;
 #ifdef RAY_OS_WINDOWS
@@ -199,6 +205,7 @@ ray_sock_t ray_sock_accept(ray_sock_t srv)
     } while (fd == RAY_INVALID_SOCK && sock_errno() == EINTR);
 
     if (fd == RAY_INVALID_SOCK) return RAY_INVALID_SOCK;
+    sock_noinherit(fd);
 
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&yes, sizeof(yes));
@@ -236,15 +243,15 @@ int ray_sock_pair(ray_sock_t sv[2])
     }
     int yes = 1;
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char*)&yes, sizeof(yes));
-    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    sock_noinherit(c);
+    sock_noinherit(s);
     sv[0] = s;
     sv[1] = c;
 #else
     int fd[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) return -1;
-    fcntl(fd[0], F_SETFD, FD_CLOEXEC);
-    fcntl(fd[1], F_SETFD, FD_CLOEXEC);
+    sock_noinherit(fd[0]);
+    sock_noinherit(fd[1]);
     sv[0] = fd[0];
     sv[1] = fd[1];
 #endif
@@ -279,8 +286,8 @@ int ray_sock_pair_unix(ray_sock_t sv[2])
         ray_sock_close(c);
         return -1;
     }
-    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    sock_noinherit(c);
+    sock_noinherit(s);
     sv[0] = s;
     sv[1] = c;
     return 0;
@@ -368,6 +375,7 @@ ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms)
     for (rp = res; rp != NULL; rp = rp->ai_next) {
         fd = (ray_sock_t)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd == RAY_INVALID_SOCK) { saved_errno = sock_errno(); continue; }
+        sock_noinherit(fd);
         if (sock_connect_one(fd, rp->ai_addr, (socklen_t)rp->ai_addrlen,
                              timeout_ms) == 0)
             break;                          /* connected */

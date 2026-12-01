@@ -316,7 +316,7 @@ int q_http_open_doc(const char* rel, size_t n, int64_t* size_out) {
     char rootbuf[Q_HTTP_MAX_PATH];
     const char* root = q_http_docroot(rootbuf, sizeof rootbuf);   /* `.h.HOME` or "html" */
 #ifndef RAY_OS_WINDOWS
-    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) return -1;
     size_t i = 0;
     while (i < n) {
@@ -332,7 +332,7 @@ int q_http_open_doc(const char* rel, size_t n, int64_t* size_out) {
         for (size_t k = j; k < n; k++)
             if (rel[k] != '/') { more = true; break; }
         int fd = openat(dir, seg,
-                        O_RDONLY | O_NOFOLLOW | (more ? O_DIRECTORY : 0));
+                        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (more ? O_DIRECTORY : 0));
         close(dir);
         if (fd < 0) return -1;                          /* missing or symlink (ELOOP) */
         dir = fd;

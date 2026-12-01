@@ -792,7 +792,7 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out) {
     if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) return q_err(QE_CORRUPT);
     size_t fsz = (size_t)st.st_size;
     uint8_t buf[WF_D_OFF];
-    FILE* fp = fopen(p, "rb");
+    FILE* fp = q_io_fopen(p, "rb");
     if (!fp) return q_err(QE_IO);
     size_t got = fread(buf, 1, sizeof buf, fp);
     fclose(fp);
@@ -1145,7 +1145,7 @@ static ray_t* wf_write_flat(ray_t* x, ray_t* y, int lbs, int alg, int lvl) {
  * element ('corrupt on read) or a shape-A tail -11!(-2;x) names.  Best-effort ordering, like every writer here (no
  * fsync). */
 static ray_t* wf_append_bytes(ray_t* path, const void* p, size_t n, long coff, const void* cnt, size_t cw) {
-    FILE* fp = fopen(ray_str_ptr(path), "r+b");
+    FILE* fp = q_io_fopen(ray_str_ptr(path), "r+b");
     if (!fp) return q_err(QE_IO);
     int bad = fseek(fp, 0, SEEK_END) != 0 || q_io_fwrite(fp, p, n) != 0;
     if (!bad && cw) bad = fflush(fp) != 0 || fseek(fp, coff, SEEK_SET) != 0 || fwrite(cnt, cw, 1, fp) != 1;
@@ -1207,7 +1207,7 @@ static ray_t* wf_append_syms(ray_t* path, ray_t* y) {
     size_t total = 0;
     uint8_t* buf = wf_sym_bytes(y, &total);
     if (!buf) return q_err(QE_OOM);
-    FILE* fp = fopen(ray_str_ptr(path), "ab");
+    FILE* fp = q_io_fopen(ray_str_ptr(path), "ab");
     int bad = !fp || fwrite(buf, 1, total, fp) != total;
     if (fp && fclose(fp) != 0) bad = 1;
     free(buf);
@@ -1310,7 +1310,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
     }
     if (!h.zipped && h.tag == RAY_SYM) {
         uint8_t hd[4] = {0};
-        FILE* fp = fopen(ray_str_ptr(path), "rb");
+        FILE* fp = q_io_fopen(ray_str_ptr(path), "rb");
         int plain = fp && fread(hd, 1, 4, fp) == 4 && hd[3] == 0;
         if (fp) fclose(fp);
         bad = plain ? wf_append_syms(path, y) : wf_append_rewrite(path, y, 0);
@@ -1839,7 +1839,7 @@ static ray_t* wf_sa_save(wf_sa_col* c) {
     size_t tail = (size_t)(c->size - c->end);
     c->saved = (uint8_t*)malloc(c->hlen + tail + 1);
     if (!c->saved) return q_err(QE_OOM);
-    FILE* fp = fopen(ray_str_ptr(c->path), "rb");
+    FILE* fp = q_io_fopen(ray_str_ptr(c->path), "rb");
     int bad = !fp || fread(c->saved, 1, c->hlen, fp) != c->hlen ||
               (tail && (fseek(fp, (long)c->end, SEEK_SET) != 0 || fread(c->saved + c->hlen, 1, tail, fp) != tail));
     if (fp) fclose(fp);
@@ -1861,7 +1861,7 @@ static ray_t* wf_sa_nested(wf_sa_col* c, ray_t* cells) {
     size_t total = 0;
     ray_t* bad = wf_nested_parts(cells, c->h.tag, base, &offs, &body, &total);
     if (bad) return bad;
-    FILE* fp = fopen(ray_str_ptr(c->arena), "ab");
+    FILE* fp = q_io_fopen(ray_str_ptr(c->arena), "ab");
     int fail = !fp || q_io_fwrite(fp, body, total) != 0;
     if (fp && fclose(fp) != 0) fail = 1;
     free(body);
@@ -1902,7 +1902,7 @@ static void wf_sa_undo(wf_sa_col* c) {
         ray_t* e = q_io_write_all(c->path, c->saved, c->hlen);
         if (e) { ray_error_free(e); q_err_drop(); }
     } else {
-        FILE* fp = fopen(p, "r+b");
+        FILE* fp = q_io_fopen(p, "r+b");
         if (fp) {
             if (fwrite(c->saved, 1, c->hlen, fp) == c->hlen && c->end < c->size && fseek(fp, (long)c->end, SEEK_SET) == 0)
                 (void)!fwrite(c->saved + c->hlen, 1, (size_t)(c->size - c->end), fp);

@@ -32,13 +32,14 @@ int q_exedir_path(char* dst, size_t cap) {
     uint32_t rawn = (uint32_t)sizeof raw;
     if (_NSGetExecutablePath(raw, &rawn) != 0) return 0;
     char* real = realpath(raw, NULL);   /* NULL out: no PATH_MAX buffer to get wrong */
-    snprintf(exe, sizeof exe, "%s", real ? real : raw);
+    int   rn   = snprintf(exe, sizeof exe, "%s", real ? real : raw);
     free(real);
+    if (rn < 0 || (size_t)rn >= sizeof exe) return 0;
 #elif defined(__EMSCRIPTEN__)
     return 0;                                   /* nothing ships beside a .wasm */
 #else
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n <= 0) return 0;
+    if (n <= 0 || (size_t)n >= sizeof exe - 1) return 0;   /* a full buffer may be truncated: never exec half a path */
     exe[n] = '\0';
 #endif
     size_t len = strlen(exe);

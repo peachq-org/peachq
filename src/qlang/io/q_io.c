@@ -245,6 +245,18 @@ void q_io_mkdir_parents(const char* path, size_t n) {
     free(dir);
 }
 
+FILE* q_io_fopen(const char* path, const char* mode) {
+#ifdef RAY_OS_WINDOWS
+    char m[16];
+    if (snprintf(m, sizeof m, "%sN", mode) >= (int)sizeof m) return NULL;
+    return fopen(path, m);
+#else
+    FILE* fp = fopen(path, mode);
+    if (fp) fcntl(fileno(fp), F_SETFD, FD_CLOEXEC);
+    return fp;
+#endif
+}
+
 int q_io_fwrite(FILE* fp, const void* bytes, size_t n) {
     uint8_t buf[65536];
     for (size_t off = 0; off < n; ) {
@@ -277,8 +289,8 @@ static int io_truncate_aside(const char* path, int64_t len) {
     char* aside = q_io_stage_name(path);
     if (!aside) return 1;
     if (!MoveFileExA(path, aside, 0)) { free(aside); return 1; }
-    FILE* in = fopen(aside, "rb");
-    FILE* out = in ? fopen(path, "wb") : NULL;
+    FILE* in = q_io_fopen(aside, "rb");
+    FILE* out = in ? q_io_fopen(path, "wb") : NULL;
     int bad = !out;
     uint8_t buf[65536];
     for (int64_t left = len; !bad && left > 0; ) {
@@ -296,7 +308,7 @@ static int io_truncate_aside(const char* path, int64_t len) {
 #endif
 
 ray_t* q_io_truncate(const char* path, int64_t len) {
-    FILE* fp = fopen(path, "r+b");
+    FILE* fp = q_io_fopen(path, "r+b");
     int bad = !fp || ftruncate(fileno(fp), (off_t)len) != 0;
     if (fp && fclose(fp) != 0) bad = 1;
 #ifdef RAY_OS_WINDOWS
@@ -344,7 +356,7 @@ ssize_t q_io_read_fd(int fd, void* buf, size_t n) {
 /* A POSIX record lock, so a kdb writer's lockf waits on it and it on lockf.  The open-file-description form is
  * dropped by this descriptor's close alone; the classic form by any close of the file, hence the one descriptor. */
 int q_io_open_locked(const char* path) {
-    int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_BINARY, 0666);
+    int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_BINARY | O_CLOEXEC, 0666);
     if (fd < 0) return -1;
 #ifdef RAY_OS_WINDOWS
     /* a Windows lock is MANDATORY over its range: on the file's own bytes it fails every other reader, so the one
@@ -376,7 +388,7 @@ ray_t* q_io_write_all(ray_t* pathstr, const void* bytes, size_t n) {
     if (refused) return refused;
     if (q_s3_is(p, ray_str_len(pathstr)) || q_io_is_member(pathstr)) return q_err(QE_NYI);
     q_io_mkdir_parents(p, ray_str_len(pathstr));
-    FILE* fp = fopen(p, "wb");
+    FILE* fp = q_io_fopen(p, "wb");
     if (!fp) return q_err(QE_IO);
     int bad = q_io_fwrite(fp, bytes, n);
     fclose(fp);
@@ -403,7 +415,7 @@ static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
     if (!p) return q_err(QE_DOMAIN);
     ray_t* refused = io_guard_str(pathstr);
     if (refused) return refused;
-    int fd = open(p, O_RDONLY | O_BINARY | O_NONBLOCK);
+    int fd = open(p, O_RDONLY | O_BINARY | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
     if (fd < 0) return q_err(QE_IO);
     FILE* fp = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;

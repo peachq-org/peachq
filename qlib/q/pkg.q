@@ -63,7 +63,8 @@ loadProject:{[dir] .pkg.setRoot dir; d:hsym `$(.pkg.i.trim .pkg.i.text dir),"/q"
 qunitDefaults:`root`include`exclude`scratch!(`:.;"";"";`:build/qunit);
 
 / The q binary as an absolute path, so a test that starts a child q still finds it after qunit changes directory.
-i.bin:{[b] $[any "/\\" in b; .pkg.i.abs b; any {-11h=type key hsym `$x} each (b;b,".exe"); .pkg.i.abs b; b]};
+/ It names the file that exists: `q` started as q.exe is q.exe.
+i.bin:{[b] $[any "/\\" in b; .pkg.i.abs b; any e:{-11h=type key hsym `$x} each c:(b;b,".exe"); .pkg.i.abs first c where e; b]};
 
 / Run a project's qunit tests: load its q/ and test/ files, then run in a wiped scratch directory, so files the
 / tests write never land in the project; known values are read from test/expected under the root.
