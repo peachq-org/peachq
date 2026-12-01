@@ -43,8 +43,12 @@
 #include "ops/ops.h"
 #include "lang/eval.h"             /* ray_eval_set_restricted / _blocked — reval's two modes */
 #include "table/sym.h"             /* ray_read_sym — sym vectors are width-adaptive */
+#include "core/platform.h"         /* ray_thread_create / ray_sem_* — the deadline timer */
+#include "core/timer.h"            /* ray_time_now_ms — a deadline's monotonic clock */
 #include <signal.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 #if defined(RAY_OS_WINDOWS)
 #include <windows.h>
 #else
@@ -105,16 +109,177 @@ _Thread_local const ray_t* q_eval_node;
 
 volatile sig_atomic_t q_eval_stop_pending;
 static volatile sig_atomic_t g_unserviced;   /* reset only where a seam SERVED the stop: a trapped loop keeps counting */
+static volatile sig_atomic_t g_sigint;      /* a SIGINT is pending: a deadline's disarm must not drop it */
+
+/* Deadlines (.pq.timeoutRun, `\T`): the evaluating thread pushes and pops; the stack holds each level's EFFECTIVE due
+ * (monotonic ms, the min with every outer one), so the innermost is the one to watch.  The timer thread posts the
+ * stop under g_dl_lock, the lock pop clears it under, so a post can never land after its deadline is gone.  While a
+ * human holds q)) the levels below g_dl_base are paused: they hold the time LEFT, and g_dl_due ignores them. */
+#define DL_MAX 64
+#define DL_SLICE_MS 10
+static int64_t     g_dl_stack[DL_MAX];
+static uint8_t     g_dl_local[DL_MAX];   /* .pq.timeoutRun's: no error under one suspends */
+static int         g_dl_n, g_dl_locals, g_dl_base;
+static int64_t     g_dl_due;
+static int         g_dl_fired;
+static atomic_flag g_dl_lock = ATOMIC_FLAG_INIT;
+static ray_sem_t   g_dl_wake;
+static int         g_dl_thread;   /* 0 not started, 1 running, -1 cannot start (single-threaded build) */
+
+static void dl_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_dl_lock, memory_order_acquire)) {} }
+static void dl_unlock(void) { atomic_flag_clear_explicit(&g_dl_lock, memory_order_release); }
+
+static void dl_sleep(int64_t ms) {
+#if defined(RAY_OS_WINDOWS)
+    Sleep((DWORD)ms);
+#else
+    nanosleep(&(struct timespec){ ms / 1000, (long)(ms % 1000) * 1000000L }, NULL);
+#endif
+}
+
+static void dl_post(void) {
+    __atomic_store_n(&q_eval_stop_pending, 1, __ATOMIC_RELEASE);
+    ray_request_interrupt();
+}
+
+/* re-posts every slice while the deadline stays expired: a consumer that clears only the base flag is re-armed */
+static void dl_timer(void* arg) {
+    (void)arg;
+    for (;;) {
+        int64_t due = __atomic_load_n(&g_dl_due, __ATOMIC_ACQUIRE), now = ray_time_now_ms();
+        if (!due) { ray_sem_wait(&g_dl_wake); continue; }
+        if (now >= due) {
+            dl_lock();
+            if (g_dl_due && now >= g_dl_due) {
+                __atomic_store_n(&g_dl_fired, 1, __ATOMIC_RELEASE);
+                dl_post();
+            }
+            dl_unlock();
+        }
+        dl_sleep(now < due && due - now < DL_SLICE_MS ? due - now : DL_SLICE_MS);
+    }
+}
+
+/* a deadline that stops firing drops its own stop, never a SIGINT's (one landing between the check and the clear is
+ * re-posted) */
+static void dl_quiet(void) {
+    if (g_sigint) return;
+    __atomic_store_n(&q_eval_stop_pending, 0, __ATOMIC_RELEASE);
+    ray_clear_interrupt();
+    if (g_sigint) dl_post();
+}
+
+static int dl_push(int64_t ms, int local) {
+    if (g_dl_n == DL_MAX) return -1;
+    if (!g_dl_thread) {
+        ray_thread_t t;
+        g_dl_thread = ray_sem_init(&g_dl_wake, 0) == RAY_OK && ray_thread_create(&t, dl_timer, NULL) == RAY_OK ? 1 : -1;
+    }
+    if (g_dl_thread < 0) return -2;
+    int64_t now = ray_time_now_ms(), due = ms < INT64_MAX - now ? now + ms : INT64_MAX;
+    if (g_dl_n > g_dl_base && g_dl_stack[g_dl_n - 1] < due) due = g_dl_stack[g_dl_n - 1];
+    dl_lock();
+    g_dl_locals += g_dl_local[g_dl_n] = (uint8_t)local;
+    g_dl_stack[g_dl_n++] = due;
+    int64_t was = g_dl_due;
+    __atomic_store_n(&g_dl_due, due, __ATOMIC_RELEASE);
+    dl_unlock();
+    if (!was) ray_sem_signal(&g_dl_wake);
+    return 0;
+}
+
+/* the clock, not only the timer, decides: a call that ends between its due time and the timer's next look still
+ * answers 'stop */
+static int dl_pop(void) {
+    if (!g_dl_n) return 0;
+    dl_lock();
+    int64_t now = ray_time_now_ms();
+    int fired = g_dl_fired || now >= g_dl_stack[g_dl_n - 1];
+    g_dl_locals -= g_dl_local[--g_dl_n];
+    int64_t due = g_dl_n > g_dl_base ? g_dl_stack[g_dl_n - 1] : 0;
+    __atomic_store_n(&g_dl_due, due, __ATOMIC_RELEASE);
+    int still = fired && due && now >= due;
+    __atomic_store_n(&g_dl_fired, still, __ATOMIC_RELEASE);
+    if (fired && !still) dl_quiet();
+    dl_unlock();
+    return fired;
+}
+
+ray_t* q_eval_deadline_open(int64_t ms, int local) {
+    int rc = dl_push(ms, local);
+    return rc == 0 ? NULL : q_err(rc == -1 ? QE_LIMIT : QE_NYI);
+}
+
+ray_t* q_eval_deadline_close(ray_t* r) {
+    if (!dl_pop()) return r;
+    if (!(r && q_err_is(r, QE_STOP))) {
+        if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+        r = q_err(QE_STOP);
+    }
+    q_err_drop();   /* the text of an error the stop cut short never re-renders */
+    return r;
+}
+
+int q_eval_deadline_local(void) { return g_dl_locals > 0; }
+int q_eval_deadline_fired(void) { return __atomic_load_n(&g_dl_fired, __ATOMIC_ACQUIRE); }
+
+/* a suspension freezes the levels armed since the one it sits in as the time they have left */
+int q_eval_deadline_pause(void) {
+    int prev = g_dl_base;
+    if (g_dl_n == prev) return prev;
+    dl_lock();
+    int64_t now = ray_time_now_ms();
+    for (int i = prev; i < g_dl_n; i++) g_dl_stack[i] -= now;
+    g_dl_base = g_dl_n;
+    __atomic_store_n(&g_dl_due, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dl_fired, 0, __ATOMIC_RELEASE);
+    dl_quiet();
+    dl_unlock();
+    return prev;
+}
+
+/* the clock runs on with the time that was left: one already spent fires at once */
+void q_eval_deadline_resume(int prev) {
+    if (g_dl_base == prev) return;
+    dl_lock();
+    int64_t now = ray_time_now_ms();
+    for (int i = prev; i < g_dl_base; i++) g_dl_stack[i] += now;
+    g_dl_base = prev;
+    int64_t due = g_dl_n > prev ? g_dl_stack[g_dl_n - 1] : 0;
+    __atomic_store_n(&g_dl_due, due, __ATOMIC_RELEASE);
+    if (due && now >= due) {
+        __atomic_store_n(&g_dl_fired, 1, __ATOMIC_RELEASE);
+        dl_post();
+    }
+    dl_unlock();
+    if (due) ray_sem_signal(&g_dl_wake);
+}
+
+/* fork copies the deadlines but not the timer thread: the child starts afresh and starts its own timer on demand */
+void q_eval_deadline_forked(void) {
+    g_dl_n = g_dl_locals = g_dl_base = 0;
+    g_dl_due = 0;
+    g_dl_fired = 0;
+    g_dl_thread = 0;
+    atomic_flag_clear(&g_dl_lock);
+}
 
 int q_eval_interrupt_post(void) {
+    g_sigint = 1;
     ray_request_interrupt();
     q_eval_stop_pending = 1;
     return __atomic_add_fetch(&g_unserviced, 1, __ATOMIC_ACQ_REL);
 }
 
+/* an expired deadline is level-triggered: taking it leaves it pending, so a trapped 'stop cannot outlive it */
 int q_eval_interrupt_consume(void) {
     int n = __atomic_exchange_n(&q_eval_stop_pending, 0, __ATOMIC_ACQ_REL);
+    g_sigint = 0;
     ray_clear_interrupt();
+    if (__atomic_load_n(&g_dl_fired, __ATOMIC_ACQUIRE)) {
+        dl_post();
+        return 1;
+    }
     return n != 0;
 }
 

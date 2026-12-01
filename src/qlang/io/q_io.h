@@ -184,7 +184,8 @@ ray_t* q_io_truncate(const char* path, int64_t len);
  * than asked without erroring).  0, or -1 on an error. */
 int q_io_write_fd(int fd, const void* bytes, size_t n);
 
-/* THE blocking forward read (a fifo): one read(2), retrying EINTR until Ctrl+C.  Bytes read, 0 at EOF, or -1 with
+/* THE blocking forward read (a fifo): one read(2), retrying EINTR until Ctrl+C (and, the evaluator's on POSIX, a
+ * deadline).  Bytes read, 0 at EOF, or -1 with
  * errno EINTR for 'stop and anything else for 'io. */
 ssize_t q_io_read_fd(int fd, void* buf, size_t n);
 

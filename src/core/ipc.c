@@ -2095,14 +2095,15 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     /* Accept = one common-capability byte; reject = the server closes
      * the connection without sending anything (kdb behaviour). */
     uint8_t common;
-    int64_t got = ray_sock_recv(fd, &common, 1);
+    int64_t got = ray_sock_io_active(fd) || ray_sock_wait_recv(fd) > 0 ? ray_sock_recv(fd, &common, 1) : -1;
     if (got != 1) {
         /* the handshake SO_RCVTIMEO expiring is a silent server, not a rejection; an overlay that fails rather than
          * closes is the transport refusing (a TLS 1.3 server judges the client certificate only after the handshake) */
         bool timed_out = got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT);
         bool refused   = got < 0 && errno == EIO && ray_sock_io_active(fd);
+        bool stopped   = got < 0 && errno == EINTR;
         ray_sock_close(fd);
-        return timed_out ? -5 : refused ? -8 : -3;
+        return timed_out ? -5 : refused ? -8 : stopped ? -1 : -3;
     }
     /* A compliant kdb server replies with the NEGOTIATED capability =
      * min(client, server), so it can never exceed what we offered.  A byte

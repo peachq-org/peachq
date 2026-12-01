@@ -7,6 +7,7 @@
 #include "qlang/q_count.h"
 #include "qlang/q_ctx.h"
 #include "qlang/base/q_err.h"     /* q_err / q_err_drop — the statement-entry backstop */
+#include "qlang/base/q_type.h"    /* q_type_as_i64 — a .pq.timeoutRun duration's payload */
 #include "qlang/q_comment.h"          /* doc headers: the run above a definition */
 #include "qlang/parse/q_parse.h"
 #include "qlang/eval/q_eval.h"
@@ -21,8 +22,9 @@
 #include "qlang/q_dotz.h"         /* q_dotz_quiet — `-q` silences a transcript's prompt and echo, as the piped console's */
 #include "qlang/ops/q_sys.h"      /* q_sys_gc_mode / q_sys_err_trap_mode — the statement-seam policy; q_sys_prompt */
 #include "qlang/io/q_io.h"        /* q_io_read_slice — THE byte core a load reads through */
-#include "lang/env.h"             /* ray_fn_unary — the .pq.i.console native */
+#include "lang/env.h"             /* ray_fn_binary / ray_fn_vary — the .pq.i.console and .pq.i.timeoutRun natives */
 #include "lang/eval.h"            /* ray_eval_set_remote_value_fn, RAY_FN_NONE */
+#include "lang/internal.h"        /* duration_unit_ns — a .pq.timeoutRun duration's unit */
 #include "mem/heap.h"             /* ray_heap_gc — the `\g 1` statement-end collect */
 #include "mem/sys.h"              /* ray_sys_alloc — a statement's C-string scratch */
 #include "ops/ops.h"              /* ray_is_lazy, ray_lazy_materialize */
@@ -771,9 +773,34 @@ static ray_t* pq_console_fn(ray_t* x, ray_t* nested) {
     return RAY_NULL_OBJ;
 }
 
+/* `.pq.timeoutRun` duration: a timespan, minute, second or time atom, or an int/long count of ms as `\t` reports */
+static ray_t* timeout_ms(ray_t* d, int64_t* ms) {
+    int64_t ns = d && d->type < 0 ? duration_unit_ns(d->type) : 0;
+    if (!ns && !(d && (d->type == -RAY_I64 || d->type == -RAY_I32))) return q_err(QE_TYPE);
+    int64_t v = q_type_as_i64(d);
+    if (RAY_ATOM_IS_NULL(d) || v < 0) return q_err(QE_DOMAIN);
+    int64_t unit = ns / 1000000;
+    *ms = ns == 1 ? v / 1000000 + (v % 1000000 != 0) : !ns ? v : v > INT64_MAX / unit ? INT64_MAX : v * unit;
+    return NULL;
+}
+
+/* `.pq.i.timeoutRun[dur;f;args]` — f . args under a deadline: its value, its own error, or 'stop once dur passed */
+static ray_t* pq_timeout_run_fn(ray_t** a, int64_t n) {
+    (void)n;
+    int64_t ms = 0;
+    ray_t*  bad = timeout_ms(a[0], &ms);
+    if (!bad && ms) bad = q_eval_deadline_open(ms, 1);
+    if (bad) return bad;
+    ray_t* r = q_eval_dot_wrap(a + 1, 2);
+    return ms ? q_eval_deadline_close(r) : r;
+}
+
 void q_ctx_pq_register(void) {
     ray_t* fn = ray_fn_binary(".pq.i.console", RAY_FN_NONE, pq_console_fn);
     q_env_bind_native(".pq.i.console", fn, 2);
+    ray_release(fn);
+    fn = ray_fn_vary(".pq.i.timeoutRun", RAY_FN_NONE, pq_timeout_run_fn);
+    q_env_bind_native(".pq.i.timeoutRun", fn, 3);
     ray_release(fn);
 }
 
@@ -912,14 +939,20 @@ ray_t* q_ctx_remote_call(ray_t* fn, ray_t* msg, int kind, char** trace, size_t* 
     ray_t* r;
     q_ctx_callback_begin();
     q_ctx_interrupt_take(1);                   /* a request is a client's seam: an idle SIGINT before it is served */
-    if (fn) {
+    int32_t tmo = q_sys_client_timeout_s();
+    ray_t*  bad = tmo > 0 ? q_eval_deadline_open((int64_t)tmo * 1000, 0) : NULL;
+    if (bad)
+        r = bad;
+    else if (fn) {
         ray_retain(fn);                        /* a body that rebinds its own name frees what we hold */
         r = q_eval_apply_concrete(q_eval_apply_value(fn, &msg, 1));
         ray_release(fn);
     } else
         r = q_eval_value_wrap(msg);
+    if (tmo > 0 && !bad) r = q_eval_deadline_close(r);
     if (q_ctx_interrupt_take(0)) {               /* a SIGINT a kernel ran through answers THIS request, not the next */
         if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+        q_err_drop();                            /* the text of an error the stop cut short never reaches the client */
         r = q_err(QE_STOP);
     }
     if (r && q_err_is(r, QE_STOP)) q_eval_interrupt_served();   /* the client receives it */

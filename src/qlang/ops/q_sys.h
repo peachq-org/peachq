@@ -50,6 +50,8 @@ bool q_sys_utc_offset_secs(int64_t* secs);
 int  q_sys_err_trap_mode(void);
 void q_sys_err_trap_set(int mode);
 
+int32_t q_sys_client_timeout_s(void);   /* `\T` seconds, the deadline on each client callback: 0 none */
+
 /* How the process was started: -u 1 (or -u file) and -b (basics/cmdline.md:57-94, 367-384).  Configuration, apart
  * from the modes an evaluation runs under: _update_blocked is what `\_` and `.z.r` report, an update here would be
  * blocked — in reval, on a -b remote handle, or anywhere in a -b process (ref/dotz.md:864-874). */

@@ -20,6 +20,18 @@ extern volatile sig_atomic_t q_eval_stop_pending;   /* SIGINT → `'stop` (conso
 int q_eval_interrupt_post(void);      /* the handler's: answers the unserviced count */
 int q_eval_interrupt_consume(void);
 void q_eval_interrupt_served(void);   /* a human or client saw the stop: the count restarts */
+/* A deadline is the interrupt on a timer, posted without counting toward the three-^C exit (console-architecture).
+ * open arms ms from now (NULL, or 'limit nested too deep / 'nyi no timer thread in this build), `local` for
+ * .pq.timeoutRun's, under which nothing suspends; close disarms the innermost and, once it has passed, answers 'stop
+ * for r (CONSUMED) whatever the call made of it.  fired: an armed one has passed.  pause/resume bracket a q))
+ * suspension, which a `\T` deadline waits out with its clock stopped. */
+ray_t* q_eval_deadline_open(int64_t ms, int local);
+ray_t* q_eval_deadline_close(ray_t* r);
+int  q_eval_deadline_local(void);
+int  q_eval_deadline_fired(void);
+int  q_eval_deadline_pause(void);   /* answers the token resume takes */
+void q_eval_deadline_resume(int prev);
+void q_eval_deadline_forked(void);   /* a forked child: no deadlines, and no timer thread until it arms one */
 int q_eval_active(void);              /* a statement is in the walker (0 at an event-loop callback's entry) */
 #define Q_EVAL_DEPTH_CEIL 2560          /* the walker's depth with every q)) reserve spent: the live-frame and env bounds */
 typedef struct { int cap; uintptr_t floor; } q_eval_reserve_t;

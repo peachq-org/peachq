@@ -882,6 +882,7 @@ static _Thread_local int g_resume_bare;   /* the last suspension ended with a ba
 
 static ray_t* dbg_suspend(ray_t* err) {
     q_profile_pause_t pause = q_profile_pause();
+    int dl_paused = q_eval_deadline_pause();
     g_dbg_depth++;
     q_eval_reserve_t depth_cap = q_eval_depth_reserve();   /* at 'stack too, the prompt's lines run */
     int bare = 0;
@@ -967,6 +968,7 @@ static ray_t* dbg_suspend(ray_t* err) {
     q_dbg_release(hold);
     if (!--g_dbg_depth && g_reader) g_reader(NULL, NULL, 0);   /* a callback's suspension: the console prompt comes back */
     q_profile_resume(pause);
+    q_eval_deadline_resume(dl_paused);
     return out;
 }
 
@@ -980,9 +982,11 @@ static int dbg_in_lambda(void) {
     return i > g_frame_base && (i < g_live_depth || is_view(live_lam(i)));
 }
 
-/* Local errors ALWAYS suspend (debug.md — no toggle); `\e` gates only whether
- * the REMOTE door marks its statements console (q_ctx.c remote seams). */
+/* Local errors ALWAYS suspend (debug.md — no toggle) except under .pq.timeoutRun, and a deadline's own 'stop never
+ * does (resuming would re-fire it); `\e` gates only whether the REMOTE door marks its statements console (q_ctx.c
+ * remote seams). */
 static int dbg_suspendable(ray_t* r) {
+    if (q_eval_deadline_local() || (q_eval_deadline_fired() && q_err_is(r, QE_STOP))) return 0;
     return g_reader && g_console_stmt && g_trap_depth == 0 && dbg_in_lambda();
 }
 
@@ -1047,7 +1051,7 @@ ray_t* q_dbg_lambda_filter(ray_t* r) { return dbg_observe(r, NULL, NULL, 0); }
 ray_t* q_dbg_load_filter(ray_t* r) {
     if (!r || !RAY_IS_ERR(r) || q_err_is(r, QE_RETURN) || q_dbg_reported(r))
         return NULL;
-    if (!(g_reader && g_console_stmt == 2 && g_trap_depth == 0 &&
+    if (!(g_reader && g_console_stmt == 2 && g_trap_depth == 0 && !q_eval_deadline_local() &&
           !q_err_is(r, QE_STOP)))
         return NULL;
     if (g_snap.err != r) snap_take(r, NULL, NULL, 0);
