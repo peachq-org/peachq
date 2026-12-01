@@ -18,7 +18,7 @@ loadq:{ [dirList]
     .pkg.loadQFilesIn dirList;
     / find all namespaces
     nsList:`$".",/:string (key `) except `q`Q`h`j`o;
-    run each raze findFuncs[;"init*";0b] each nsList; };
+    .pkg.i.init each raze findFuncs[;"init*";0b] each nsList; };
 
 
 / find functions with a certain name pattern within the selected namespace
@@ -30,7 +30,7 @@ findFuncs:{ [ns; pattern; logEmpty]
 
 
 / attempt to run 0-arg function or throw an error
-run:{ [func]
+i.init:{ [func]
     lg "Running func:",string func;
     @[value func;::;{'lg "setUpError",x}]};
 
@@ -62,8 +62,13 @@ loadProject:{[dir] .pkg.setRoot dir; d:(.pkg.i.trim .pkg.i.text dir),"/q/";
 qunitDefaults:`root`include`exclude`scratch!(`:.;"";"";`:build/qunit);
 
 / The q binary as an absolute path, so a test that starts a child q still finds it after qunit changes directory.
-/ It names the file that exists: `q` started as q.exe is q.exe.
-i.bin:{[b] $[any "/\\" in b; .pkg.i.abs b; any e:{-11h=type key hsym `$x} each c:(b;b,".exe"); .pkg.i.abs first c where e; b]};
+/ A bare name is looked up as the OS's shell does: on Windows in the cwd and then PATH, as b or b.exe (`q` started as
+/ q.exe is q.exe); elsewhere in PATH only, where an empty entry is the cwd.  A name found nowhere stays bare.
+i.bin:{[b] if[any "/\\" in b; :.pkg.i.abs b];
+    w:.pkg.i.win[];
+    d:.pkg.i.text each (w#enlist system "cd"),{$[count x; x; enlist "."]} each $[w; ";"; ":"] vs getenv `PATH;
+    c:raze {[n;d] (d,"/"),/:n}[$[w; (b;b,".exe"); enlist b]] each d;
+    $[any e:{-11h=type key hsym `$x} each c; .pkg.i.abs first c where e; b]};
 
 / Run a project's qunit tests: load its q/ and test/ files, then run in a wiped scratch directory, so files the
 / tests write never land in the project; known values are read from test/expected under the root.
@@ -133,21 +138,33 @@ i.ended:{[dir;port] if[not .[.pkg.i.waitFor; (.pkg.i.exited; enlist dir); 0b];
 / a Windows child still holds its files a moment after it exits, so the remove is retried
 i.rm:{[dir] .pkg.i.waitFor[{.fs.rmtree x; 1b}; enlist dir]};
 
+/ a string as a q string literal
+i.lit:{"\"",ssr[ssr[x;"\\";"\\\\"];"\"";"\\\""],"\""};
+
+/ Apply f to x with the environment variables of the dict env set, then put each back.  A variable that was unset
+/ comes back set to "", as plain q's getenv cannot tell unset from empty.
+i.withEnv:{[env;f;x] k:key env; old:getenv each k;
+    r:@[{[k;v;f;x] k setenv' v; f x}[k;value env;f]; x; {[k;old;e] k setenv' old; 'e}[k;old]];
+    k setenv' old;
+    r};
+
 / Start a q script in a child of this q, listening on a port the OS picks unless args name one.  Its stdout and
 / stderr go to the out and err files of its temp dir, and it exits when the handle answered here closes.
 /   h:.pkg.start[`:server.q; ("-s";"2")]; h "1+1"; .pkg.stop h
+/   h:.pkg.start[`:server.q; `args`env!(("-s";"2"); enlist[`TZ]!enlist "UTC")]
 / @param script (string, symbol or file symbol) the script, relative to the working directory or absolute
-/ @param args (string list) the child's .z.x and flags, one string each and none holding a space
+/ @param args (string list) the child's .z.x and flags, one string each and none holding a space; or a dict of
+/   args and env, env a dict of environment variable to string, set for the child only
 / @return the handle, a key of .pkg.i.handles: port, pid, the temp dir and the out and err files
 / @throws start: <error> when the script fails to load, the error the child wrote to its err file
-start:{[script;args]
+start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`args]!enlist args];
     dir:hsym `$.fs.mkdtemp[];
     / `\1` and `\2` take one token, and sh and cmd read the rest even inside quotes
     if[any (1_string dir) in " \"$`\\%"; .pkg.i.rm dir; '"start: the temp dir cannot be named on a command line: ",1_string dir];
-    lit:{"\"",ssr[ssr[x;"\\";"\\\\"];"\"";"\\\""],"\""};
-    .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",lit[1_string dir],";",
-        lit[.pkg.i.abs .pkg.i.text script],"];";
-    @[system; " " sv (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),args; {[d;e] .pkg.i.rm d; 'e}[dir]];
+    .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
+        .pkg.i.lit[.pkg.i.abs .pkg.i.text script],"];";
+    @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),o`args;
+        {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
     h:@[hopen; port; 0Ni];
@@ -170,3 +187,40 @@ stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     .pkg.i.ended[c`dir; c`port];
     .pkg.i.rm c`dir;
     h};
+
+/ The child's bootstrap for a (file; function) run: load the project and the file, call the function, exit.
+i.runBoot:"{[c] system \"l \",c 0; .pkg.loadProject c 1; system \"l \",c 2; @[value c 3; c 4; {-2 \"'\",x; exit 1}]; exit 0} get hsym `$";
+
+/ Run a child q to completion and wait for it, started by the binary's path: kx's blocking spelling, as a bare q is
+/ the background launcher.  Its stdin, stdout, stderr and exit code go through files in a temp dir, removed after.
+/   r:.pkg.run[(`:test/fooTest.q;`.fooTest.child); 42; ::]
+/   r:.pkg.run[`:s.q; ("-q";"a"); `stdin`env!(enlist "\\\\"; enlist[`TZ]!enlist "UTC")]
+/ @param x a (file; function) pair: the file, relative to the project root or absolute, is loaded after the project's
+/   path.q, fs.q and pkg.q, the function is called with args, and the child exits 0, or 1 after writing its error to
+/   stderr.  Else a script run with args as its command line, for a test whose subject is the file; () or :: is q alone.
+/ @param args the function's argument, or else the command line: strings, none holding a space
+/ @param opts (dict or ::) stdin (string list, else empty) and env (dict of environment variable to string)
+/ @return `rc`out`err!(exit code; stdout lines; stderr lines)
+run:{[x;args;opts] o:(`stdin`env!(();()!())),$[99h=type opts; opts; ()!()];
+    dir:hsym `$.fs.mkdtemp[];
+    r:@[.pkg.i.run[x;args;o]; dir; {[d;e] .pkg.i.rm d; 'e}[dir]];
+    .pkg.i.rm dir;
+    r};
+
+i.run:{[x;args;o;dir] f:.pkg.i.file dir;
+    pair:(type[x] in 0 11h) and 2=count x;
+    if[pair; s:.pkg.i.text x 0;
+        f["call"] set (1_string .pkg.getPath `:q/pkg.q; 1_string .pkg.root;
+            $[s~.pkg.i.abs s; s; 1_string .pkg.getPath s]; x 1; args);
+        f["boot.q"] 0: enlist .pkg.i.runBoot,.pkg.i.lit 1_string f"call"];
+    cmd:$[pair; (.fs.quote 1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args;
+        (enlist .fs.quote .pkg.i.abs .pkg.i.text x),args];
+    f["in"] 0: o`stdin;
+    q:$[`bin in key `.pkg; .pkg.bin; .pkg.i.bin first .z.X];
+    io:{.fs.quote 1_string x} each f each ("in";"out";"err");
+    cmd:" " sv (enlist .fs.quote q),cmd,("<",io 0;">",io 1;"2>",io 2);
+    / system's own capture redirect is appended, so the exit code is echoed into it, not into a file.  cmd /c strips a
+    / leading quote, and reads %errorlevel% before the line runs, so call reads it again after.
+    cmd:$[.pkg.i.win[]; "call ",cmd," & call echo %^errorlevel%"; cmd,"; echo $?"];
+    rc:.pkg.i.withEnv[o`env; system; cmd];
+    `rc`out`err!("J"$trim last rc; read0 f"out"; read0 f"err")};

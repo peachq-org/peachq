@@ -1,7 +1,7 @@
 / The filesystem: .fs.exists, .fs.isfile, .fs.isdir, .fs.size answer for a path, a symbol or a list of them;
 / .fs.remove deletes the files named and .fs.rmdir the empty directories named - never anything below them;
 / .fs.rmtree deletes a directory tree and .fs.makedirs makes one.  .fs.walk lists a tree's files, .fs.gettempdir
-/ names the temporary directory and .fs.mkdtemp makes a new one in it.
+/ names the temporary directory and .fs.mkdtemp makes a new one in it.  .fs.quote quotes a path for the shell.
 / @implNote Every path argument converts through .path.path, so .fs takes a string, a symbol or a path and inherits
 / .path's refusal of `:pq: provider handles and scheme:// URLs.  The names are Python's os/shutil/tempfile spellings.
 / .fs.remove and .fs.rmdir are one hdel per element, and hdel's refusal of a populated directory is their whole guard;
@@ -57,8 +57,10 @@
 
 .fs.i.win:{[] .z.o like "w*"};
 
-/ cmd.exe expands %NAME% even inside quotes, so such a path cannot be passed literally
-.fs.i.sh:{[s] $[not .fs.i.win[]; "'",ssr[s;"'";"'\\''"],"'"; "%" in s; '`domain; "\"",ssr[s;"/";"\\"],"\""]};
+/ a path quoted as one word for this OS's shell: sh's single quotes, or cmd's double quotes with "\" separators.
+/ cmd.exe expands %NAME% even inside quotes, so on Windows a path holding "%" is 'domain.
+/ @param s (string) the path
+.fs.quote:{[s] $[not .fs.i.win[]; "'",ssr[s;"'";"'\\''"],"'"; "%" in s; '`domain; "\"",ssr[s;"/";"\\"],"\""]};
 .fs.i.dirForm:{[s] s:$[.fs.i.win[]; lower ssr[s;"\\";"/"]; s]; s,$["/"=last s; ""; "/"]};
 
 / the empty path, "/", a drive root, or on Windows a \\server\share root
@@ -73,7 +75,7 @@
     if[.fs.i.win[]; s:ssr[s;"\\";"/"]];
     while[(1<count s) and "/"=last s; s:-1_s];
     if[.fs.i.isRoot[s] or any (last "/" vs s)~/:(enlist ".";".."); '`domain];
-    a:.fs.i.sh s;
+    a:.fs.quote s;
     if[not .fs.i.win[]; if[count system "if [ -L ",a," ]; then rm -f -- ",a," && echo y; fi"; :p]];
     k:.fs.i.kind hsym `$s;
     if[-11h=k; '`domain];
@@ -98,7 +100,7 @@
     k:.fs.i.kind p;
     if[11h=k; :p];
     if[0h<>k; '`domain];
-    a:.fs.i.sh 1_string p;
+    a:.fs.quote 1_string p;
     system $[.fs.i.win[]; "mkdir ",a; "mkdir -p -- ",a];
     p};
 
