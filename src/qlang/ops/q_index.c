@@ -1043,7 +1043,7 @@ static ray_t* row_cols(ray_t* v, ray_t* row) {
     return hit;
 }
 
-/* the keyed table's run of one, `kt[k]:v` (ref/assign.md; amend_tables.qcmd): the key and the value each the one
+/* the keyed table's run of one, `kt[k]:v` (ref/assign.md; .aiAmendTest): the key and the value each the one
  * row of their slot's schema (q_table_rows_normalize) — a dict value names its columns, the rest retained on a
  * hit and null on a miss; a list or an atom is the whole row.  x consumed on success. */
 static ray_t* keyed_put1(ray_t* x, ray_t* key, ray_t* v) {
