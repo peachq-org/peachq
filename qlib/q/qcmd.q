@@ -1,7 +1,8 @@
 / @ignore
-/ Score .qcmd console transcripts: each file is replayed in a forked worker exactly as `q f.qcmd` replays it, the
-/ replay lands under an out directory at the file's own relative path, and each replayed row is scored against the
-/ transcript's by the row rule of tools/qcmd/run.sh.  The worker copies this session, so its flags set the replay's.
+/ Score .qcmd console transcripts: each file is replayed in a fresh peachq worker exactly as `q f.qcmd` replays it,
+/ the replay lands under an out directory at the file's own relative path, and each replayed row is scored against the
+/ transcript's by the row rule of tools/qcmd/run.sh.  The worker is launched with the setting flags this session was
+/ started with (.z.X), not with settings changed since.
 / .qcmd.e is never defined here: it is the whole-file load hook every .qcmd load looks up, set with .qcmd.set_load_hook.
 / @eg exit .qcmd.run `test/q/ipc
 / @eg .qcmd.check[`tx.qcmd;`out`n!(`:replays;4)]
@@ -31,8 +32,9 @@
 
 / Replay and score every transcript under a path.
 / @param path (any) a .qcmd file, or a directory whose *.qcmd files at every depth are scored (*.win.qcmd excluded)
-/ @param opts (dict) `out the replay directory (by default a temporary one, deleted after scoring), `n the forks run
-/ at once (10), `setup a function each worker runs on its directory's path, from inside it, before the replay
+/ @param opts (dict) `out the replay directory (by default a temporary one, deleted after scoring), `n the workers
+/ run at once (10), `setup a function each worker runs on its directory's path, from inside it, before the replay;
+/ it runs in that fresh worker, so it can use only what it is given and what a fresh peachq has
 / @return (table) file line prompt want got why, one row per transcript row, line its prompt's 1-based line in the
 / file; why is "" for a pass, else output, prompt, no error, error, worker died or missing row
 .qcmd.check:{[path;opts]
@@ -47,18 +49,19 @@
     ([] file:`$src keep; src:absolute keep; out:join[out] each rel keep; k:til count keep)};
   batch:{[setup;jobs]
     / Answers (worker;pid).  The worker appends, so a stale replay goes first; it replays in a directory of its own,
-    / at the root context whatever the caller's \d, as a fresh `q f.qcmd` does.
+    / at the root context whatever a QINIT file left, as a fresh `q f.qcmd` does.
     / No local may share a .pq.conns[] column name: `where spec=alias` would compare two columns.
     start:{[setup;job]
       target:.path.path job`out;
       @[hdel;target;::];
-      worker:@[.pq.hopen_qfork[`$"qcmdrun",string job`k];`stdout`stderr!2#target;{[err] `}];
+      launch:`argv`stdout`stderr!(.qcmd.i.flags .z.X;target;target);
+      worker:@[.pq.hopen_qspawn[`$"qcmdrun",string job`k];launch;{[err] `}];
       if[null worker; :(worker;0Ni)];
       conn:exec handle:first handle, pid:first pid from .pq.conns[] where spec=worker;
       replay:{[dir;setup;file] system "d ."; system "cd ",dir; setup dir; system "l ",file};
       @[neg conn`handle;(replay;job`dir;setup;job`src);::];
       (worker;conn`pid)};
-    / A sync call on a dead qfork alias forks a fresh worker, so a changed .z.i is a death too.
+    / A sync call on a dead worker's alias launches a fresh one, so a changed .z.i is a death too.
     finish:{[started]
       worker:first started;
       if[null worker; :1b];
@@ -125,13 +128,31 @@
 
 / ---------------------------------------- the peachq test corpus ----------------------------------------
 
-/ A setup that links, into a worker's directory, each symlink now in the working directory (read once, here).
+/ The setting flags in argv, each with its parameters: the options a `\` command also sets, -classic and -q.
+/ Arities are Q_OPTS' (src/qlang/q_dotz.c), so the parameters of an option left out are never read as flags.
+.qcmd.i.flags:{[argv]
+  arity:(`$("-b";"-c";"-C";"-e";"-E";"-g";"-l";"-L";"-m";"-o";"-p";"-P";"-q";"-r";"-s";"-S";"-t";"-T";"-u";"-U";"-w";
+    "-W";"-z";"--port";"-classic";"-eval";"-eval-before";"-duckdb";"-conn"))!0 2 2 1 1 1 0 0 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1;
+  kept:`$("-c";"-C";"-e";"-g";"-o";"-P";"-q";"-s";"-S";"-t";"-T";"-W";"-z";"-classic");
+  i:1; out:();
+  while[i<count argv;
+    n:1+0^arity a:`$argv i;
+    if[a in kept; out,:argv i+til n];
+    i+:n];
+  out};
+
+/ A setup that links, into a worker's directory, each entry now in the working directory (read once, here): q cannot
+/ tell a link from what it names, and in the gate's scratch directory every entry is one (tools/qscratch.sh).  q has no
+/ verb that makes a link, so each is a shell command.
 .qcmd.i.linkset:{[]
-  quote:{[s] "'",ssr[s;"'";"'\\''"],"'"};
-  names:system "find . -maxdepth 1 -type l";
-  if[0=count names; :{[dir]}];
-  sources:" " sv quote each (system["cd"],"/"),/:2_'names;
-  {[quote;sources;dir] system "ln -s ",sources," ",quote dir}[quote;sources]};
+  here:system "cd";
+  names:string key `:.;
+  dirs:.fs.isdir names;
+  link:$["w"=first string .z.o;
+    {[here;dir;name;isdir] f:{"\"",ssr[x;"/";"\\"],"\""};
+      system "mklink ",$[isdir; "/D "; ""],f[dir,"/",name]," ",f here,"/",name};
+    {[here;dir;name;isdir] f:{"'",ssr[x;"'";"'\\''"],"'"}; system "ln -s ",f[here,"/",name]," ",f dir,"/",name}];
+  {[link;here;names;dirs;dir] link[here;dir]'[names;dirs];}[link;here;names;dirs]};
 
 / .qcmd.check over a corpus run from the gate's scratch directory, each worker seeing its links (tools/qscratch.sh).
 / @param dir (any) as .qcmd.check's path
