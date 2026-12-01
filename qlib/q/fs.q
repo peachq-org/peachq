@@ -5,9 +5,8 @@
 / @implNote Every path argument converts through .path.path, so .fs takes a string, a symbol or a path and inherits
 / .path's refusal of `:pq: provider handles and scheme:// URLs.  The names are Python's os/shutil/tempfile spellings.
 / .fs.remove and .fs.rmdir are one hdel per element, and hdel's refusal of a populated directory is their whole guard;
-/ .fs.rmtree is the ONE recursive delete, and native, because a q walk over `key` follows links.
-
-.pq.load_natives`fs;
+/ .fs.rmtree is the ONE recursive delete: rm -rf or rmdir /s /q here, because a q walk over `key` follows links,
+/ replaced by the native where the q runs one.
 
 / THE SHAPE LAW, and the one place the three kinds are told apart: `key` answers a symbol ATOM for a file, a symbol
 / VECTOR for a directory and a GENERAL empty for a missing path.  So an EMPTY directory is `symbol$() - 11h, a
@@ -56,6 +55,40 @@
 / @param p (any) a path, a string or a symbol - or a list of them
 .fs.rmtree:{[p] .fs.i.map[.fs.i.rmtree;p]};
 
+.fs.i.win:{[] .z.o like "w*"};
+
+/ cmd.exe expands %NAME% even inside quotes, so such a path cannot be passed literally
+.fs.i.sh:{[s] $[not .fs.i.win[]; "'",ssr[s;"'";"'\\''"],"'"; "%" in s; '`domain; "\"",ssr[s;"/";"\\"],"\""]};
+.fs.i.dirForm:{[s] s:$[.fs.i.win[]; lower ssr[s;"\\";"/"]; s]; s,$["/"=last s; ""; "/"]};
+
+/ the empty path, "/", a drive root, or on Windows a \\server\share root
+.fs.i.isRoot:{[s]
+    drive:(1<count s) and (":"=s 1) and (lower first s) in .Q.a;
+    unc:.fs.i.win[] and ("//"~2#s) and 2>=count ("/" vs 2_s) except enlist "";
+    (s~"") or (s~enlist "/") or unc or drive and all (2_s) in "/\\"};
+
+/ The plain-q .fs.i.rmtree: the native's contract, with the shell's own tree delete doing the walk.
+.fs.i.rmtreeQ:{[p]
+    s:1_string p;
+    if[.fs.i.win[]; s:ssr[s;"\\";"/"]];
+    while[(1<count s) and "/"=last s; s:-1_s];
+    if[.fs.i.isRoot[s] or any (last "/" vs s)~/:(enlist ".";".."); '`domain];
+    a:.fs.i.sh s;
+    if[not .fs.i.win[]; if[count system "if [ -L ",a," ]; then rm -f -- ",a," && echo y; fi"; :p]];
+    k:.fs.i.kind hsym `$s;
+    if[-11h=k; '`domain];
+    if[11h<>k; '`io];
+    / physical, as rm resolves it: a logical cd takes link/.. back through the link, so link/../x would pass
+    r:system $[.fs.i.win[]; "pushd ",a," && cd"; "(CDPATH= cd -P -- ",a," && pwd -P)"];
+    / a newline in the name splits the answer, and the guard cannot judge a part of it
+    if[1<>count r; '`domain];
+    t:.fs.i.dirForm first r;
+    if[t~(count t)#.fs.i.dirForm system "cd"; '`domain];
+    @[system; $[.fs.i.win[]; "rmdir /s /q ",a; "rm -rf -- ",a]; {'`io}];
+    p};
+
+.fs.i.rmtree:.fs.i.rmtreeQ;
+
 / the files at any depth under a directory whose names match a `like` pattern, as strings relative to it, in `key`
 / order.  A file answers its own name when it matches; an empty directory or a missing path answers ().
 / @param p (any) a path, a string or a symbol
@@ -74,7 +107,7 @@
 .fs.gettempdir:{[]
     dirs:getenv each `TMPDIR`TEMP`TMP;
     dir:first (dirs where 0<count each dirs),enlist "/tmp";
-    $[.z.o like "w*"; ssr[dir;"\\";"/"]; dir]};
+    $[.fs.i.win[]; ssr[dir;"\\";"/"]; dir]};
 
 / a new, empty directory under .fs.gettempdir[], its path as a string.
 .fs.mkdtemp:{[]
@@ -83,3 +116,5 @@
     while[.fs.exists dir; dir:draw[]];
     hdel (` sv (.path.path dir),`.placeholder) set 0;
     dir};
+
+@[{.pq.load_natives x};`fs;::];
