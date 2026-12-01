@@ -1671,13 +1671,70 @@ ray_t* q_duckdb_schema_cast_select(int slot, qd_buf* b, ray_t* tbl, const qd_col
     return NULL;
 }
 
+/* one column's exactness term n<k>, the count of rows whose staged value cast out and back IS DISTINCT FROM itself,
+ * written after a ", " unless k is 0: 1 when written, 0 when the column has nothing to judge, -1 out of
+ * memory.  count(*) FILTER, not count_if: count_if over no rows is NULL, not 0.  Named n<k>, never by its
+ * expression, because a result column's name is interned as a symbol for the life of the process. */
+static int qd_exact_term(qd_buf* q, int64_t k, const qd_colmap_t* cm, const char* dtype, ray_t* mask, ray_t* keep,
+                         const char* np, size_t nl) {
+    /* ADR 15: exactness is a property of VALUES, and an empty placeholder column has none to hold */
+    if (!dtype || cm->undet) return 0;
+    /* ADR 21: the zone is put on after the fact, so exactness judges the wall time the cast leg builds */
+    qd_buf dt = {0};
+    char   dbase[QD_BASE_MAX];
+    qd_naive_of(&dt, dtype, NULL);
+    int  d  = dt.oom ? -1 : qd_base_of(dt.p, dbase, sizeof dbase, NULL);
+    bool hi = qd_co_of(cm, mask, keep) == QD_CO_HI;
+    const char* word = d >= 0 ? qd_word_type(dbase) : NULL;
+    if (d < 0 || (hi && !word)) { q_duckdb_buf_free(&dt); return 0; }   /* the cast leg refuses it, with the reason */
+    qd_buf ident = {0}, co = {0}, val = {0}, stage = {0}, out = {0}, back = {0};
+    q_duckdb_put_ident(&ident, np, nl);
+    /* the staged value and its type: the column, or — a hi pair — the word its halves compose, its own NULL
+     * pair answered as NULL so the round-trip below compares NULL with NULL there and needs no guard */
+    if (hi) {
+        qd_put_co_ident(&co, np, nl, QD_CO_HI);
+        q_duckdb_puts(&stage, word);
+        q_duckdb_puts(&stage, dt.p + strlen(dbase));
+        if (!ident.oom && !co.oom && !stage.oom) {
+            const char* cols[QD_LIFT_COLS] = { ident.p, co.p, NULL };
+            qd_lift(&val, d, stage.p, cols, qd_leaf_word, (void*)dbase);
+        }
+    } else {
+        q_duckdb_puts(&val, QD_TEXT(ident.p));
+        q_duckdb_codec_spell_map(cm, &stage);
+    }
+    bool ok = !(ident.oom || co.oom || val.oom || stage.oom);
+    if (ok) { qd_put_cast(&out, val.p, stage.p, dt.p); ok = !out.oom; }
+    if (ok) { qd_put_cast(&back, out.p, dt.p, stage.p); ok = !back.oom; }
+    if (ok) {
+        char nk[32];
+        snprintf(nk, sizeof nk, ") AS n%lld", (long long)k);
+        if (k) q_duckdb_puts(q, ", ");
+        q_duckdb_puts(q, "count(*) FILTER (WHERE ");
+        q_duckdb_puts(q, back.p);
+        q_duckdb_puts(q, " IS DISTINCT FROM ");
+        q_duckdb_puts(q, val.p);
+        q_duckdb_puts(q, nk);
+    }
+    q_duckdb_buf_free(&dt); q_duckdb_buf_free(&ident); q_duckdb_buf_free(&co); q_duckdb_buf_free(&val);
+    q_duckdb_buf_free(&stage); q_duckdb_buf_free(&out); q_duckdb_buf_free(&back);
+    return ok ? 1 : -1;
+}
+
 /* THE exactness law of a declared cast: a value DuckDB would narrow on the way to its declared type (sub-second
  * bits declared TIMESTAMP_S, sub-µs declared TIMESTAMP or TIMESTAMPTZ) is refused, never truncated — every staged
- * column cast out and back must be what it was.  Runs against the staging table before the move. */
+ * column cast out and back must be what it was.  Runs against the staging table before the move, as ONE statement
+ * of a term per declared column, read back in column order so the first refusal is the one a column walk meets.
+ * A row DuckDB itself refuses to cast fails that statement, ahead of any count (try() cannot wrap error()). */
 ray_t* q_duckdb_schema_exact_check(int slot, ray_t* tbl, const qd_colmap_t* cms, const char* const* dtypes,
                                    ray_t* const* masks, ray_t* const* offs, ray_t* const* keeps) {
-    int64_t ncols = ray_table_ncols(tbl);
-    for (int64_t c = 0; c < ncols; c++) {
+    int64_t ncols = ray_table_ncols(tbl), nt = 0, zc = -1;
+    const char* zwhy = NULL;
+    int64_t* at = malloc((size_t)(ncols > 0 ? ncols : 1) * sizeof *at);
+    qd_buf q = {0};
+    if (!at) return q_err(QE_WSFULL);
+    q_duckdb_puts(&q, "SELECT ");
+    for (int64_t c = 0; c < ncols && !q.oom; c++) {
         size_t nl;
         const char* np = q_duckdb_col_name(tbl, c, &nl);
         /* ADR 21, the two ways an offset companion can be a lie.  Only a ZONED declaration has anywhere to put one,
@@ -1686,63 +1743,41 @@ ray_t* q_duckdb_schema_exact_check(int slot, ray_t* tbl, const qd_colmap_t* cms,
         if (offs[c]) {
             char zb[QD_BASE_MAX];
             bool zoned = dtypes[c] && qd_base_of(dtypes[c], zb, sizeof zb, NULL) >= 0 && qd_any_zoned(zb);
-            const char* why = !zoned ? "an offset companion needs a zoned declaration; nothing else stores one"
-                              : qd_zoned(zb) && !q_duckdb_codec_tz_all_zero(offs[c])
-                                  ? "a zoned timestamp stores a UTC instant, so its offset is 0"
-                                  : NULL;
-            if (why) return q_duckdb_fail_col(slot, np, nl, "%s", why);
+            zwhy = !zoned ? "an offset companion needs a zoned declaration; nothing else stores one"
+                   : qd_zoned(zb) && !q_duckdb_codec_tz_all_zero(offs[c])
+                       ? "a zoned timestamp stores a UTC instant, so its offset is 0"
+                       : NULL;
+            if (zwhy) { zc = c; break; }   /* refused only once no column before it is */
         }
-        if (!dtypes[c]) continue;
-        /* ADR 15: exactness is a property of VALUES, and an empty placeholder column has none to hold */
-        if (cms[c].undet) continue;
-        /* ADR 21: the zone is put on after the fact, so exactness judges the wall time the cast leg builds */
-        qd_buf dt = {0};
-        char   dbase[QD_BASE_MAX];
-        qd_naive_of(&dt, dtypes[c], NULL);
-        int  d  = dt.oom ? -1 : qd_base_of(dt.p, dbase, sizeof dbase, NULL);
-        bool hi = qd_co_of(&cms[c], masks[c], keeps[c]) == QD_CO_HI;
-        const char* word = d >= 0 ? qd_word_type(dbase) : NULL;
-        if (d < 0 || (hi && !word)) { q_duckdb_buf_free(&dt); continue; }   /* the cast leg refuses it, with the reason */
-        qd_buf ident = {0}, co = {0}, val = {0}, stage = {0}, out = {0}, back = {0}, q = {0};
-        q_duckdb_put_ident(&ident, np, nl);
-        /* the staged value and its type: the column, or — a hi pair — the word its halves compose, its own NULL
-         * pair answered as NULL so the round-trip below compares NULL with NULL there and needs no guard */
-        if (hi) {
-            qd_put_co_ident(&co, np, nl, QD_CO_HI);
-            q_duckdb_puts(&stage, word);
-            q_duckdb_puts(&stage, dt.p + strlen(dbase));
-            if (!ident.oom && !co.oom && !stage.oom) {
-                const char* cols[QD_LIFT_COLS] = { ident.p, co.p, NULL };
-                qd_lift(&val, d, stage.p, cols, qd_leaf_word, (void*)dbase);
-            }
-        } else {
-            q_duckdb_puts(&val, QD_TEXT(ident.p));
-            q_duckdb_codec_spell_map(&cms[c], &stage);
-        }
-        bool ok = !(ident.oom || co.oom || val.oom || stage.oom);
-        if (ok) { qd_put_cast(&out, val.p, stage.p, dt.p); ok = !out.oom; }
-        if (ok) { qd_put_cast(&back, out.p, dt.p, stage.p); ok = !back.oom; }
-        if (ok) {
-            q_duckdb_puts(&q, "SELECT count(*) AS n FROM \"" QD_STAGE_TBL "\" WHERE ");
-            q_duckdb_puts(&q, back.p);
-            q_duckdb_puts(&q, " IS DISTINCT FROM ");
-            q_duckdb_puts(&q, val.p);
-            ok = !q.oom;
-        }
-        q_duckdb_buf_free(&ident); q_duckdb_buf_free(&co); q_duckdb_buf_free(&val); q_duckdb_buf_free(&stage);
-        q_duckdb_buf_free(&out); q_duckdb_buf_free(&back);
-        if (!ok) { q_duckdb_buf_free(&q); q_duckdb_buf_free(&dt); return q_err(QE_WSFULL); }
-        ray_t* got = q_duckdb_query_buf(slot, &q, 1);
-        if (RAY_IS_ERR(got)) { q_duckdb_buf_free(&dt); return got; }
-        ray_t* cnt = got->type == RAY_TABLE ? ray_table_get_col_idx(got, 0) : NULL;   /* borrowed */
-        int64_t n = cnt && cnt->type == RAY_I64 && q_count(cnt) ? *(int64_t*)ray_vec_get(cnt, 0) : -1;
-        ray_release(got);
-        if (n == 0) { q_duckdb_buf_free(&dt); continue; }
-        ray_t* e = n < 0 ? q_duckdb_fail_col(slot, np, nl, "the exactness check of %s answered no count", dt.p)
-                         : q_duckdb_fail_col(slot, np, nl, "declared %s does not hold the value exactly in %lld row%s, "
-                                             "never truncated", dt.p, (long long)n, n == 1 ? "" : "s");
-        q_duckdb_buf_free(&dt);
-        return e;
+        int t = qd_exact_term(&q, nt, &cms[c], dtypes[c], masks[c], keeps[c], np, nl);
+        if (t < 0) q.oom = 1;
+        else if (t) at[nt++] = c;
     }
-    return NULL;
+    if (q.oom) { q_duckdb_buf_free(&q); free(at); return q_err(QE_WSFULL); }
+    q_duckdb_puts(&q, " FROM \"" QD_STAGE_TBL "\"");
+    ray_t* got = nt ? q_duckdb_query_buf(slot, &q, 1) : NULL;
+    ray_t* e = got && RAY_IS_ERR(got) ? got : NULL;
+    for (int64_t k = 0; k < nt && !e; k++) {
+        ray_t* cnt = got->type == RAY_TABLE && k < ray_table_ncols(got) ? ray_table_get_col_idx(got, k) : NULL;   /* borrowed */
+        int64_t n = cnt && cnt->type == RAY_I64 && q_count(cnt) ? *(int64_t*)ray_vec_get(cnt, 0) : -1;
+        if (n == 0) continue;
+        size_t nl;
+        const char* np = q_duckdb_col_name(tbl, at[k], &nl);
+        qd_buf dt = {0};
+        qd_naive_of(&dt, dtypes[at[k]], NULL);
+        e = dt.oom ? q_err(QE_WSFULL)
+            : n < 0 ? q_duckdb_fail_col(slot, np, nl, "the exactness check of %s answered no count", dt.p)
+                    : q_duckdb_fail_col(slot, np, nl, "declared %s does not hold the value exactly in %lld row%s, "
+                                        "never truncated", dt.p, (long long)n, n == 1 ? "" : "s");
+        q_duckdb_buf_free(&dt);
+    }
+    if (got && !RAY_IS_ERR(got)) ray_release(got);
+    q_duckdb_buf_free(&q);
+    free(at);
+    if (!e && zc >= 0) {
+        size_t nl;
+        const char* np = q_duckdb_col_name(tbl, zc, &nl);
+        e = q_duckdb_fail_col(slot, np, nl, "%s", zwhy);
+    }
+    return e;
 }
