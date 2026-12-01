@@ -183,7 +183,9 @@ ray_fd_t ray_file_open(const char* path, int flags) {
 
     if (flags & RAY_OPEN_CREATE) oflags |= O_CREAT;
 
-    return open(path, oflags, 0644);
+    int fd = open(path, oflags, 0644);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);   /* not inherited by a `system` child (strict C17: no O_CLOEXEC) */
+    return fd;
 }
 
 void ray_file_close(ray_fd_t fd) {

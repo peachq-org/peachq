@@ -464,7 +464,7 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
                  h->swap_path, (int)getpid(), (unsigned)h->id,
                  (unsigned long long)cnt);
 
-        swap_fd = open(swap_path, O_RDWR | O_CREAT | O_EXCL, 0600);
+        swap_fd = open(swap_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (swap_fd < 0) {
             ray_sys_free(swap_path);
             return false;

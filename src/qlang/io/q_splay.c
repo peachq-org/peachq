@@ -195,7 +195,7 @@ static int splay_open_ro(const char* path) {
 
 #else
 
-static int splay_open_ro(const char* path) { return open(path, O_RDONLY); }
+static int splay_open_ro(const char* path) { return open(path, O_RDONLY | O_CLOEXEC); }
 
 static ray_t* splay_vm_reserve(size_t need, splay_vm* r) {
     size_t g = (size_t)sysconf(_SC_PAGESIZE);
@@ -227,7 +227,7 @@ static void splay_vm_release(const splay_vm* r) { if (r->base) munmap(r->base, r
  * mapped: a truncation in place discards even a copy-on-write page, which would hand the header the file's own bytes
  * when the rewrite lands.  The rest maps after them. */
 static ray_t* splay_vm_mapfile(const char* path, size_t need, size_t head, splay_vm* r) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return q_err(QE_IO);
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < need) {

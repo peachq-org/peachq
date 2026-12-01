@@ -37,7 +37,7 @@
 
 ray_poll_t* ray_poll_create(void)
 {
-    int fd = epoll_create1(0);
+    int fd = epoll_create1(EPOLL_CLOEXEC);
     if (fd < 0) return NULL;
 
     ray_poll_t* poll = (ray_poll_t*)ray_sys_alloc(sizeof(ray_poll_t));

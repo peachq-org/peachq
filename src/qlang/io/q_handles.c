@@ -276,7 +276,9 @@ int q_handles_get(int64_t i, q_handle_info_t* out) {
 #define O_BINARY 0           /* only Windows has a text mode to opt out of */
 #endif
 
-/* fcntl(fd, F_DUPFD, 3) — a duplicate >= 3, fd left open for the caller. */
+/* fcntl(fd, F_DUPFD_CLOEXEC, 3) — a duplicate >= 3, fd left open for the caller.
+ * The CLOEXEC twin, because a plain F_DUPFD would drop the flag off the original
+ * and hand the copy to every `system`/`\q` child. */
 #ifdef RAY_OS_WINDOWS
 static int dup_above_std(int fd) {
     int low[3], n = 0, hi;
@@ -285,16 +287,16 @@ static int dup_above_std(int fd) {
     return hi;
 }
 #else
-static int dup_above_std(int fd) { return fcntl(fd, F_DUPFD, 3); }
+static int dup_above_std(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
 #endif
 
 /* A real fd (>= 3) reserved on the null device — a collision-free int in the
  * one handle space with no I/O behind it (provider handles). */
 int q_handles_reserve_fd(void) {
 #ifdef RAY_OS_WINDOWS
-    int fd = open("NUL", O_RDONLY);
+    int fd = open("NUL", O_RDONLY | O_CLOEXEC);
 #else
-    int fd = open("/dev/null", O_RDONLY);
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 #endif
     if (fd >= 0 && fd < 3) {
         int hi = dup_above_std(fd);
@@ -314,7 +316,7 @@ ray_t* q_handles_open(const char* path, size_t plen, int is_fifo) {
     if (!is_fifo)                    /* hopen.md: a missing filepath "is created,
                                       * including directories" (fifos must exist) */
         q_io_mkdir_parents(p, plen);
-    int flags = O_BINARY |           /* a handle writes/reads bytes VERBATIM */
+    int flags = O_BINARY | O_CLOEXEC |  /* a handle writes/reads bytes VERBATIM */
                 (is_fifo ? O_RDONLY : (O_WRONLY | O_CREAT | O_APPEND));
 #ifndef RAY_OS_WINDOWS
     if (is_fifo == 2) flags |= O_NONBLOCK;

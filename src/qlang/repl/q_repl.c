@@ -70,7 +70,7 @@ static char g_qhist_path[4108];
 static int  g_qhist_on;
 
 static int qhist_write(const char* path, int flags, const char* b, size_t n) {
-    int fd = open(path, O_BINARY | O_WRONLY | O_CREAT | flags, 0600);
+    int fd = open(path, O_BINARY | O_WRONLY | O_CREAT | O_CLOEXEC | flags, 0600);
     if (fd < 0) return -1;
     int rc = write(fd, b, n) == (ssize_t)n ? 0 : -1;
     return close(fd) || rc ? -1 : 0;
@@ -161,7 +161,7 @@ static char* qhist_read(size_t* n) {
     struct stat st;
     if (stat(g_qhist_path, &st) != 0) return errno == ENOENT ? (*n = 0, (char*)calloc(1, 1)) : NULL;
     if (!S_ISREG(st.st_mode)) return NULL;
-    int fd = open(g_qhist_path, O_BINARY | O_RDONLY);
+    int fd = open(g_qhist_path, O_BINARY | O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     int64_t off = st.st_size > QHIST_READ_MAX ? (int64_t)st.st_size - QHIST_READ_MAX : 0;
     size_t  want = (size_t)((int64_t)st.st_size - off);

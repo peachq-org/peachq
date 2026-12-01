@@ -54,7 +54,7 @@ static ray_t* log_open(log_cur_t* c, ray_t* path) {
     c->stream = S_ISFIFO(st.st_mode);
 #endif
     if (!S_ISREG(st.st_mode) && !c->stream) return q_err(QE_NYI);
-    do c->fd = open(p, O_RDONLY | O_BINARY);                  /* a fifo waits here for its writer */
+    do c->fd = open(p, O_RDONLY | O_BINARY | O_CLOEXEC);      /* a fifo waits here for its writer */
     while (c->fd < 0 && errno == EINTR && !q_eval_stop_pending);
     if (c->fd < 0) return q_err(errno == EINTR ? QE_STOP : QE_IO);
     c->size = c->stream ? INT64_MAX : (int64_t)st.st_size;

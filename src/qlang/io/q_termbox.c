@@ -237,8 +237,8 @@ static int headless_open(const char* in, const char* out) {
     tb.fd_out = _open(out, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, 0644);
     if (tb.fd_in < 0 || tb.fd_out < 0) { if (tb.fd_in >= 0) _close(tb.fd_in); if (tb.fd_out >= 0) _close(tb.fd_out); return 0; }
 #else
-    tb.fd_in  = open(in, O_RDONLY);
-    tb.fd_out = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    tb.fd_in  = open(in, O_RDONLY | O_CLOEXEC);
+    tb.fd_out = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (tb.fd_in < 0 || tb.fd_out < 0) { if (tb.fd_in >= 0) close(tb.fd_in); if (tb.fd_out >= 0) close(tb.fd_out); return 0; }
 #endif
     return 1;

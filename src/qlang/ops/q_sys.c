@@ -71,13 +71,15 @@
 #include <sys/stat.h>        /* stat / S_ISREG — `\l` regular-file gate */
 #include "qlang/q_registry.h" /* q_str_text_bytes / q_str_charv_out — charv text accessors */
 #include "qlang/q_registry_internal.h" /* q_exit_wrap + the q_type_* atom helpers */
+#include "qlang/io/q_exedir.h"  /* q_exedir_path — `\q` starts THIS binary */
 #ifndef RAY_OS_WINDOWS
 #include <sys/wait.h>        /* waitpid / waitid / WIFEXITED / WEXITSTATUS — shell-capture status */
 #ifndef __EMSCRIPTEN__
-#include <spawn.h>           /* posix_spawn — the shell-capture child */
+#include <spawn.h>           /* posix_spawn — the shell-capture child and the `\q` child */
 #include <errno.h>
-#include <signal.h>          /* kill — a stopped shell's process group */
+#include <signal.h>          /* kill — a stopped shell's process group; sigset_t — the `\q` child's default signals */
 #include <time.h>            /* nanosleep — the shell wait's slices */
+#include <stdatomic.h>       /* atomic_flag — the `\q` pid list's lock */
 #ifdef __linux__
 #include <sys/mman.h>        /* memfd_create */
 #endif
@@ -1230,6 +1232,194 @@ static ray_t* sh_run(const char* cmd, sh_buf_t* b) {
 }
 #endif
 
+/* `\q` (kx: mserve.q, kb/assets/record.q, kb/profiler.md): a FIRST token of exactly `q` starts THIS q as a background
+ * child and returns at once.  The system shell is only the tail's redirect parser: the leading `q` becomes this binary's
+ * own path, so PATH never picks the q.  stdin is the null device so the child never competes for the console; stdout
+ * and stderr are the parent's unless the tail redirects them; it runs in its own process group, so neither a Ctrl+C
+ * at the parent's console nor a `system` deadline's group kill reaches it.  The child outlives the parent. */
+#if defined(__EMSCRIPTEN__)
+static void   launch_reap(void) {}
+static ray_t* sys_q_launch(const char* tail, size_t tlen) { (void)tail; (void)tlen; return q_err(QE_NYI); }
+#else
+/* `<quoted exe><tail>`, owned: only the exe is quoted, so the tail keeps the caller's own quoting and redirects.  A
+ * Windows path cannot hold `"`, so there the wrap alone is total. */
+static char* launch_cmdline(const char* exe, const char* tail, size_t tlen) {
+    size_t elen = strlen(exe);
+    char*  cmd  = (char*)malloc(4 * elen + tlen + 3);
+    if (!cmd) return NULL;
+    size_t k = 0;
+#ifdef RAY_OS_WINDOWS
+    cmd[k++] = '"';
+    memcpy(cmd + k, exe, elen);
+    k += elen;
+    cmd[k++] = '"';
+#else
+    cmd[k++] = '\'';
+    for (size_t i = 0; i < elen; i++) {
+        if (exe[i] != '\'') { cmd[k++] = exe[i]; continue; }
+        memcpy(cmd + k, "'\\''", 4);
+        k += 4;
+    }
+    cmd[k++] = '\'';
+#endif
+    memcpy(cmd + k, tail, tlen);
+    cmd[k + tlen] = '\0';
+    return cmd;
+}
+
+#ifdef RAY_OS_WINDOWS
+static void launch_reap(void) {}   /* both process handles close at the launch: Windows keeps no zombie */
+
+static HANDLE launch_inheritable(HANDLE h) {
+    HANDLE d = NULL;
+    if (h && h != INVALID_HANDLE_VALUE)
+        DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    return d;
+}
+
+/* cmd /c strips the first and the LAST quote of a wholly quoted line and parses the rest, so the exe keeps its own
+ * quotes and the tail's `>` is still cmd's.  bInheritHandles must be TRUE for the std handles to cross, and the handle
+ * list keeps every other inheritable handle (a winsock socket is one by birth) out: no list, no launch. */
+static ray_t* sys_q_launch(const char* tail, size_t tlen) {
+    if (!g_own_process) return q_err(QE_NYI);
+    char exe[1024];
+    if (!q_exedir_path(exe, sizeof exe)) return q_err(QE_OS);
+    /* cmd expands %NAME% even inside quotes, but never the text a variable expands to: a path holding `%` stays literal */
+    if (!SetEnvironmentVariableA("PEACHQ_LAUNCH_EXE", exe)) return q_err(QE_OS);
+    char* inner = launch_cmdline("%PEACHQ_LAUNCH_EXE%", tail, tlen);
+    if (!inner) return q_err(QE_OOM);
+    const char* sh = getenv("COMSPEC");
+    size_t clen = strlen(inner) + 16;
+    char*  cmd  = (char*)malloc(clen);
+    if (cmd) snprintf(cmd, clen, "cmd.exe /c \"%s\"", inner);
+    free(inner);
+    if (!cmd) return q_err(QE_OOM);
+
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE out = launch_inheritable(GetStdHandle(STD_OUTPUT_HANDLE));
+    HANDLE err = launch_inheritable(GetStdHandle(STD_ERROR_HANDLE));
+    HANDLE list[3];
+    DWORD  nl = 0;
+    SIZE_T asz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+    LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz);
+    int  al_live = 0;
+    BOOL ok = FALSE;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (nul != INVALID_HANDLE_VALUE && al && (al_live = InitializeProcThreadAttributeList(al, 1, 0, &asz))) {
+        list[nl++] = nul;
+        if (out) list[nl++] = out;
+        if (err) list[nl++] = err;
+        STARTUPINFOEXA si;
+        memset(&si, 0, sizeof si);
+        si.StartupInfo.cb         = sizeof si;
+        si.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput  = nul;
+        si.StartupInfo.hStdOutput = out ? out : nul;
+        si.StartupInfo.hStdError  = err ? err : nul;
+        si.lpAttributeList        = al;
+        if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, nl * sizeof *list, NULL, NULL))
+            ok = CreateProcessA(sh && *sh ? sh : NULL, cmd, NULL, NULL, TRUE,
+                                CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
+                                &si.StartupInfo, &pi);
+    }
+    if (al_live) DeleteProcThreadAttributeList(al);
+    free(al);
+    free(cmd);
+    if (out) CloseHandle(out);
+    if (err) CloseHandle(err);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) return q_err(QE_OS);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return ray_list_new(0);
+}
+#else
+/* The pids `\q` started, each reaped by its OWN pid: a waitpid(-1) would steal the shell `system` is waiting on.  The
+ * sweep rides q_sys_run's entry, the door every `\`-command and `system` call takes, so a session that launches and
+ * then never issues another keeps its last child a zombie until it exits.  A tail ending in `&` makes the tracked pid
+ * the shell, which exits at once and is reaped; the q it backgrounded is then init's to reap. */
+static pid_t*      g_launched;
+static int64_t     g_launched_cap, g_launched_n;
+static atomic_flag g_launched_lock = ATOMIC_FLAG_INIT;
+
+static void launch_lock(void) { while (atomic_flag_test_and_set_explicit(&g_launched_lock, memory_order_acquire)) {} }
+static void launch_unlock(void) { atomic_flag_clear_explicit(&g_launched_lock, memory_order_release); }
+
+static void launch_reap(void) {
+    launch_lock();
+    int64_t keep = 0;
+    int     st;
+    for (int64_t i = 0; i < g_launched_n; i++)
+        if (waitpid(g_launched[i], &st, WNOHANG) == 0) g_launched[keep++] = g_launched[i];
+    g_launched_n = keep;
+    launch_unlock();
+}
+
+/* room for one more pid, taken BEFORE the spawn so no child goes untracked */
+static int launch_reserve(void) {
+    if (g_launched_n < g_launched_cap) return 1;
+    int64_t nc = g_launched_cap ? g_launched_cap * 2 : 16;
+    pid_t*  nk = (pid_t*)realloc(g_launched, (size_t)nc * sizeof *nk);
+    if (!nk) return 0;
+    g_launched     = nk;
+    g_launched_cap = nc;
+    return 1;
+}
+
+static ray_t* sys_q_launch(const char* tail, size_t tlen) {
+    if (!g_own_process) return q_err(QE_NYI);
+    char exe[1024];
+    if (!q_exedir_path(exe, sizeof exe)) return q_err(QE_OS);
+#ifdef __linux__
+    /* a binary replaced in place reads `<path> (deleted)`; this process's own image is still reachable by its pid */
+    static const char gone[] = " (deleted)";
+    size_t el = strlen(exe);
+    if (el > sizeof gone - 1 && !strcmp(exe + el - (sizeof gone - 1), gone))
+        snprintf(exe, sizeof exe, "/proc/%ld/exe", (long)getpid());
+#endif
+    char* cmd = launch_cmdline(exe, tail, tlen);
+    if (!cmd) return q_err(QE_OOM);
+    char  sh[] = "sh", c[] = "-c";
+    char* argv[] = { sh, c, cmd, NULL };
+    sigset_t none, dfl;
+    sigemptyset(&none);
+    sigfillset(&dfl);
+    sigdelset(&dfl, SIGKILL);
+    sigdelset(&dfl, SIGSTOP);
+    pid_t pid = -1;
+    int   rc;
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t          at;
+    launch_lock();
+    if (!launch_reserve()) rc = ENOMEM;
+    else if ((rc = posix_spawn_file_actions_init(&fa)) == 0) {
+        if ((rc = posix_spawnattr_init(&at)) == 0) {
+            /* a descriptor this process inherited itself carries no CLOEXEC: glibc closes those too */
+            if ((rc = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)) == 0 &&
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+                (rc = posix_spawn_file_actions_addclosefrom_np(&fa, 3)) == 0 &&
+#endif
+                (rc = posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK |
+                                                        POSIX_SPAWN_SETSIGDEF)) == 0 &&
+                (rc = posix_spawnattr_setpgroup(&at, 0)) == 0 && (rc = posix_spawnattr_setsigmask(&at, &none)) == 0 &&
+                (rc = posix_spawnattr_setsigdefault(&at, &dfl)) == 0)
+                rc = posix_spawn(&pid, "/bin/sh", &fa, &at, argv, environ);
+            posix_spawnattr_destroy(&at);
+        }
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    if (rc == 0) g_launched[g_launched_n++] = pid;
+    launch_unlock();
+    free(cmd);
+    if (rc != 0) return q_err(rc == ENOMEM ? QE_OOM : QE_OS);
+    return ray_list_new(0);
+}
+#endif
+#endif
+
 /* Shell escape for the q `system "…"` STRING form.  Runs the command in the
  * current PROCESS cwd and captures its STDOUT as a q LIST of character vectors,
  * one per line, with the line feed and any associated carriage return removed
@@ -1329,6 +1519,7 @@ static int sys_reads_only(const char* cmd, size_t n, size_t alen) {
 }
 
 ray_t* q_sys_run(const char* line, size_t n) {
+    launch_reap();
     size_t i = 0;
     while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
     if (i >= n || line[i] != '\\') return q_err(QE_TYPE);  /* q_system_fn prepends it */
@@ -1410,6 +1601,11 @@ ray_t* q_sys_run(const char* line, size_t n) {
             case '1': return h_redirect(1, arg, alen);           /* stdout redirect     */
             case '2': return h_redirect(2, arg, alen);           /* stderr redirect     */
             case 'x': return h_x(arg, alen);                     /* expunge a .z callback */
+            /* `\q` takes the bare token only: `\q:1`, `qq` and a full path to this binary stay shell commands */
+            case 'q':
+                if (rem0 + 1 == n || line[rem0 + 1] == ' ' || line[rem0 + 1] == '\t')
+                    return sys_q_launch(line + rem0 + 1, n - rem0 - 1);
+                break;
             /* Silent setter/action form (arg present) → NULL; getter → 'nyi:
              * \r replicate, \u user-pwd. */
             case 'r': case 'u':

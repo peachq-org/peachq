@@ -1694,7 +1694,7 @@ ray_err_t ray_ipc_server_init(ray_ipc_server_t* srv, uint16_t port)
     ray_sock_set_nonblocking(srv->listen_fd);
 
 #if defined(__linux__)
-    srv->poll_fd = epoll_create1(0);
+    srv->poll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (srv->poll_fd < 0) {
         ray_sock_close(srv->listen_fd);
         return RAY_ERR_IO;
