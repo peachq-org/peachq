@@ -1,6 +1,5 @@
 / pkg.q - package loading: .pkg.loadq[`:dirlist] loads every .q file under the directories, then runs each namespace's init*
-/ The public functions are .pkg.loadq[`:dirlist] and the portable directory helpers .pkg.mkdir and .pkg.rmtree, plain q
-/ so a suite runs on kx q, where .fs.rmtree is absent.
+/ Nothing here reaches .fs until .pkg.qunit has loaded the project's q/, so on kx q that q/ must hold fs.q and path.q.
 
 system "d .pkg";
 
@@ -39,39 +38,6 @@ run:{ [func]
 i.win:{[] "w"=first string .z.o};
 i.text:{[p] s:$[10h=abs type p; (),p; string p]; s:$[":"=first s; 1_s; s]; s:$[.pkg.i.win[]; ssr[s;"\\";"/"]; s];
     $["-"=first s; "./",s; s]};
-/ cmd.exe expands %NAME% even inside quotes, so such a path cannot be passed literally
-i.sh:{[s] $[not .pkg.i.win[]; "'",ssr[s;"'";"'\\''"],"'"; "%" in s; '`domain; "\"",ssr[s;"/";"\\"],"\""]};
-i.dirForm:{[s] s:$[.pkg.i.win[]; lower ssr[s;"\\";"/"]; s]; s,$["/"=last s; ""; "/"]};
-
-/ make a directory and any missing parents; an existing directory is no error, an existing file is 'domain
-/ @param p (string, symbol or file symbol) the directory
-/ @return p
-mkdir:{[p]
-    s:.pkg.i.text p;
-    if[-11h=type key hsym `$s; '`domain];
-    a:.pkg.i.sh s;
-    system $[.pkg.i.win[]; "if not exist ",a," mkdir ",a; "mkdir -p ",a];
-    p};
-
-/ delete a directory and everything in it; a link inside it is removed, never followed. A root, the working
-/ directory, any directory above it, a last component of . or .., and a file are 'domain; a missing path is 'io
-/ @param p (string, symbol or file symbol) the directory
-/ @return p
-rmtree:{[p]
-    s:.pkg.i.text p;
-    while[(1<count s) and "/"=last s; s:-1_s];
-    if[(s~"") or (s~enlist "/") or (2=count s) and ":"=s 1; '`domain];
-    if[any (last "/" vs s)~/:(enlist ".";".."); '`domain];
-    k:type key hsym `$s;
-    if[-11h=k; '`domain];
-    if[11h<>k; '`io];
-    a:.pkg.i.sh s;
-    / physical, as rm resolves it: a logical cd takes link/.. back through the link, so link/../x would pass
-    t:.pkg.i.dirForm first system $[.pkg.i.win[]; "pushd ",a," && cd"; "(CDPATH= cd -P ",a," && pwd -P)"];
-    if[t~(count t)#.pkg.i.dirForm system "cd"; '`domain];
-    system $[.pkg.i.win[]; "rmdir /s /q ",a; "rm -rf ",a];
-    p};
-
 
 / A q project is a root holding q/ (code), test/ (tests and the files beside them) and files/ (other data,
 / files/large for data that may be absent). .pkg.root is the absolute root, set only by setRoot.
@@ -107,7 +73,7 @@ i.bin:{[b] $[any "/\\" in b; .pkg.i.abs b; any {-11h=type key hsym `$x} each (b;
 qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
     .pkg.loadProject o`root;
     .pkg.loadQFilesIn enlist hsym `$(.pkg.i.trim .pkg.i.text o`root),"/test";
-    s:.pkg.i.text o`scratch; if[11h=type key hsym `$s; .pkg.rmtree s]; .pkg.mkdir s;
+    s:.pkg.i.text o`scratch; if[.fs.isdir s; .fs.rmtree s]; .fs.makedirs s;
     system "cd ",s;
     .qunit.expectedPath:.pkg.getPath `:test/expected;
     system "c 2000 2000";
