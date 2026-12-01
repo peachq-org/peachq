@@ -2395,6 +2395,73 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
     }
 }
 
+/* idx receives the stable ascending grade of keys[0..n), which it may reorder.  False = out of memory. */
+static bool word_grade(uint64_t* keys, int64_t* idx, int64_t n) {
+    if (n > RADIX_SORT_THRESHOLD && sort_is_serial(n)) return packed_grade(keys, idx, n);
+    for (int64_t i = 0; i < n; i++) idx[i] = i;
+    if (n <= RADIX_SORT_THRESHOLD) {
+        key_introsort(keys, idx, n);
+        return true;
+    }
+    ray_pool_t* pool = ray_pool_get();
+    ray_t *ktmp_hdr, *itmp_hdr;
+    uint64_t* ktmp = (uint64_t*)scratch_alloc(&ktmp_hdr, (size_t)n * sizeof(uint64_t));
+    int64_t* itmp = (int64_t*)scratch_alloc(&itmp_hdr, (size_t)n * sizeof(int64_t));
+    int64_t* sorted = ktmp && itmp
+        ? msd_radix_sort_run(pool, keys, idx, ktmp, itmp, n, compute_key_nbytes(pool, keys, n, 8), NULL)
+        : NULL;
+    if (sorted && sorted != idx) memcpy(idx, sorted, (size_t)n * sizeof(int64_t));
+    scratch_free(ktmp_hdr);
+    scratch_free(itmp_hdr);
+    return sorted != NULL;
+}
+
+static inline uint64_t guid_word(const uint8_t* g, int64_t row, int half, uint64_t flip) {
+    uint64_t w;
+    memcpy(&w, g + row * 16 + half * 8, 8);
+    return strkey_lex_u64(w) ^ flip;
+}
+
+/* idx receives the stable grade of a guid column in q's order, its bytes unsigned as printed: the low words graded,
+ * then the high words stably in that order.  desc complements both words.  The all-zero null sorts least, so a
+ * placement against that moves the null run to the other end.  A column already in order is its own grade.
+ * False = out of memory. */
+static bool guid_grade(ray_t* col, bool desc, bool nf, int64_t* idx, int64_t n) {
+    const uint8_t* g = (const uint8_t*)ray_data(col);
+    int64_t run = 1;
+    while (nf != desc && run < n && (desc ? -1 : 1) * memcmp(g + (run - 1) * 16, g + run * 16, 16) <= 0) run++;
+    if (run == n) {
+        for (int64_t i = 0; i < n; i++) idx[i] = i;
+        return true;
+    }
+    uint64_t flip = desc ? ~(uint64_t)0 : 0;
+    ray_t *keys_hdr, *pos_hdr;
+    uint64_t* keys = (uint64_t*)scratch_alloc(&keys_hdr, (size_t)n * sizeof(uint64_t));
+    int64_t* pos = (int64_t*)scratch_alloc(&pos_hdr, (size_t)n * sizeof(int64_t));
+    bool ok = keys && pos;
+    if (ok) {
+        for (int64_t i = 0; i < n; i++) keys[i] = guid_word(g, i, 1, flip);
+        ok = word_grade(keys, idx, n);
+    }
+    if (ok) {
+        for (int64_t j = 0; j < n; j++) keys[j] = guid_word(g, idx[j], 0, flip);
+        ok = word_grade(keys, pos, n);
+    }
+    if (ok) {
+        int64_t* out = (int64_t*)keys;
+        for (int64_t j = 0; j < n; j++) out[j] = idx[pos[j]];
+        int64_t k = 0, last = desc ? n - 1 : 0, step = desc ? -1 : 1;
+        if (nf == desc)
+            while (k < n && ray_vec_is_null(col, out[last + step * k])) k++;
+        int64_t head = desc ? n - k : k;
+        memcpy(idx, out + head, (size_t)(n - head) * sizeof(int64_t));
+        memcpy(idx + n - head, out, (size_t)head * sizeof(int64_t));
+    }
+    scratch_free(keys_hdr);
+    scratch_free(pos_hdr);
+    return ok;
+}
+
 /* Sort columns and return index array (extended: optionally returns sorted keys).
  * cols:        array of n_cols vectors (sort keys, most significant first)
  * descs:       array of n_cols flags (0=asc, 1=desc), or NULL for all-asc
@@ -2429,17 +2496,19 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
     memset(enum_rank_hdrs, 0, n_cols * sizeof(ray_t*));
 
     if (nrows > 64) {
-        /* RAY_STR single-key fast path — dedicated MSD byte-radix
-         * sort.  Handles variable-width strings, nulls, and DESC
-         * internally; skips the rest of sort_indices_ex on success. */
-        if (n_cols == 1 && cols[0]->type == RAY_STR) {
+        /* Single-key wide fast paths — RAY_STR by MSD byte-radix,
+         * RAY_GUID by two stable passes over its 64-bit words.  Each
+         * handles nulls and DESC itself; skips the rest of
+         * sort_indices_ex on success. */
+        if (n_cols == 1 && (cols[0]->type == RAY_STR || cols[0]->type == RAY_GUID)) {
             bool desc = descs ? descs[0] : 0;
             bool nf   = nulls_first ? nulls_first[0] : !desc;
-            if (sort_str_msd_inplace(indices, nrows, cols[0], desc, nf)) {
+            if (cols[0]->type == RAY_STR ? sort_str_msd_inplace(indices, nrows, cols[0], desc, nf)
+                                         : guid_grade(cols[0], desc, nf, indices, nrows)) {
                 sorted_idx = indices;
                 iota_done = true;
                 radix_done = true;
-                goto str_msd_done;
+                goto wide_key_done;
             }
             /* OOM — fall through to comparison merge sort. */
         }
@@ -2449,8 +2518,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
          * they have no packed uint64 encoding, so the composite-radix
          * path can't fit them, but the rank-then-compose fallback handles
          * them via single-key sort_indices_ex recursion (which hits the
-         * RAY_STR MSD byte-radix path for strings, or the merge-sort
-         * path with the new RAY_GUID comparator for guids). */
+         * wide fast paths above). */
         bool can_radix = true;
         bool has_wide_key = false;  /* RAY_STR or RAY_GUID — forces rank fallback */
         for (uint8_t k = 0; k < n_cols; k++) {
@@ -2464,10 +2532,8 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                 can_radix = false; break;
             }
         }
-        /* Single-key wide types: RAY_STR has its own MSD fast path above;
-         * single-key RAY_GUID falls through to merge sort with the new
-         * comparator. In both cases the multi-key composite path is not
-         * applicable, so disable the radix branch. */
+        /* A single wide key reaches here only when its fast path above ran
+         * out of memory: the merge sort below takes it. */
         if (has_wide_key && n_cols == 1) can_radix = false;
 
         if (can_radix) {
@@ -3064,7 +3130,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
         }
     }
 
-str_msd_done:;
+wide_key_done:;
     /* If sorted_keys_out was requested but never set, null it out */
     if (sorted_keys_out && !*sorted_keys_out) {
         *sorted_keys_out = NULL;

@@ -427,6 +427,12 @@ static int64_t qe_elem_i64(ray_t* e) {
 }
 
 int q_eval_apply_store_elem(ray_t* vec, int64_t i, ray_t* e) {
+    if (vec->type == RAY_GUID) {     /* a foreign null, or a view ray_cow kept shared, goes to the caller's splice */
+        if (e->type != -RAY_GUID || (vec->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA))) return -1;
+        memcpy((uint8_t*)ray_data(vec) + i * 16, ray_guid_bytes(e), 16);
+        if (RAY_ATOM_IS_NULL(e)) ray_vec_set_null(vec, i, true);
+        return 0;
+    }
     if (vec->type == RAY_CHARV) {
         ((uint8_t*)ray_data(vec))[i] =
             RAY_ATOM_IS_NULL(e) ? 0x20 : (uint8_t)qe_elem_i64(e);

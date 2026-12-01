@@ -2238,6 +2238,17 @@ static int64_t sorted_sym_bound(ray_t* col, int64_t lo, int64_t hi, ray_t* key, 
     return lo;
 }
 
+static int64_t sorted_guid_bound(ray_t* vec, int64_t lo, int64_t hi, ray_t* key, int64_t j, int upper) {
+    const uint8_t* p = (const uint8_t*)ray_data(vec);
+    const uint8_t* k = ray_is_atom(key) ? ray_guid_bytes(key) : (const uint8_t*)ray_data(key) + j * 16;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        int c = memcmp(p + mid * 16, k, 16);
+        if (upper ? c <= 0 : c < 0) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
 int64_t ray_sorted_bound(ray_t* vec, int64_t lo, int64_t hi, ray_t* key, int64_t j, int upper) {
     const void* a = ray_data(vec);
 #define SORTED_BOUND(T, F) do {                                                          \
@@ -2258,6 +2269,7 @@ int64_t ray_sorted_bound(ray_t* vec, int64_t lo, int64_t hi, ray_t* key, int64_t
     case RAY_F64: RAY_TEMPORALF_CASES:  SORTED_BOUND(double,  f64);
     case RAY_F32:                       SORTED_BOUND(float,   f64);
     case RAY_SYM: return sorted_sym_bound(vec, lo, hi, key, j, upper);
+    case RAY_GUID: return sorted_guid_bound(vec, lo, hi, key, j, upper);
     default:                            return -1;
     }
 #undef SORTED_BOUND
@@ -2362,11 +2374,11 @@ int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int
 
 bool ray_sorted_span(ray_t* vec, ray_t* a, ray_t* b, int64_t* lo, int64_t* hi) {
     if (!ray_attr_is_sorted(vec)) return false;
-    /* Integer and temporal integer sentinels already sort below every non-null
+    /* Integer and temporal integer sentinels, and the all-zero guid, already sort below every non-null
      * key. A pessimistic mapped null flag does not invalidate those bounds. */
     if (vec->attrs & RAY_ATTR_HAS_NULLS) {
         switch (vec->type) {
-        case RAY_I16: case RAY_I32: case RAY_I64:
+        case RAY_I16: case RAY_I32: case RAY_I64: case RAY_GUID:
         RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES:
             break;
         default:

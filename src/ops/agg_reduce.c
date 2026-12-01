@@ -17,7 +17,7 @@ void reduce_acc_init(reduce_acc_t* acc) {
 }
 
 /* The winning row of op (OP_MIN/OP_MAX by content, OP_FIRST/OP_LAST by position, null included), or -1 when the scan
- * is empty or every scanned row is null. */
+ * is empty or every scanned row is null.  A null guid is all-zero bytes and competes as the smallest (KDB-X 5.0). */
 int64_t wide_winner_row(ray_t* input, uint16_t op, const int64_t* sel, int64_t scan_n, bool has_nulls) {
     if (op == OP_FIRST) return scan_n > 0 ? (sel ? sel[0] : 0) : -1;
     if (op == OP_LAST)  return scan_n > 0 ? (sel ? sel[scan_n - 1] : scan_n - 1) : -1;
@@ -27,7 +27,6 @@ int64_t wide_winner_row(ray_t* input, uint16_t op, const int64_t* sel, int64_t s
         const uint8_t* d = (const uint8_t*)ray_data(input);
         for (int64_t i = 0; i < scan_n; i++) {
             int64_t row = sel ? sel[i] : i;
-            if (has_nulls && ray_vec_is_null(input, row)) continue;
             if (best < 0) { best = row; continue; }
             int c = memcmp(d + (size_t)row * 16, d + (size_t)best * 16, 16);
             if (want_min ? (c < 0) : (c > 0)) best = row;
@@ -51,6 +50,11 @@ int64_t wide_winner_row(ray_t* input, uint16_t op, const int64_t* sel, int64_t s
 
 ray_t* agg_wide_reduce(ray_t* input, uint16_t op, const int64_t* sel, int64_t scan_n, bool has_nulls) {
     int64_t best = wide_winner_row(input, op, sel, scan_n, has_nulls);
+    if (best < 0 && input->type == RAY_GUID && op == OP_MIN) {
+        uint8_t ff[16];
+        memset(ff, 0xff, sizeof ff);
+        return ray_guid(ff);
+    }
     if (best < 0) return ray_typed_null(-input->type);
     int alloc;
     return collection_elem(input, best, &alloc);

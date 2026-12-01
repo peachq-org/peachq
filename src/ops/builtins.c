@@ -2500,9 +2500,12 @@ ray_t* ray_group_fn(ray_t* x) {
         /* Keys: dense GUID vector built from collected gvals; vals: LIST of idx vecs. */
         ray_t* keys_vec = ray_vec_new(RAY_GUID, ngroups);
         if (RAY_IS_ERR(keys_vec)) goto gfail;
-        for (int64_t g = 0; g < ngroups; g++)
+        static const uint8_t zero_guid[16];
+        for (int64_t g = 0; g < ngroups; g++) {
             keys_vec = ray_vec_append(keys_vec, base + gvals[g] * 16);
-        if (RAY_IS_ERR(keys_vec)) goto gfail;
+            if (RAY_IS_ERR(keys_vec)) goto gfail;
+            if (ray_guid_eq(base + gvals[g] * 16, zero_guid)) ray_vec_set_null(keys_vec, g, true);
+        }
         ray_t* vals_lst = ray_list_new(ngroups);
         if (RAY_IS_ERR(vals_lst)) { ray_release(keys_vec); goto gfail; }
         for (int64_t g = 0; g < ngroups; g++) {

@@ -1161,7 +1161,8 @@ static ray_t* tok_value(int8_t tag, const char* p, size_t len) {
         /* Canonical 36-char UUID, else an IPv4/IPv6 address (tok.md #ip-address);
          * base ray_cast_fn "GUID" ERRORS on bad input, so parse here. */
         uint8_t bytes[16];
-        if (!q_tok_uuid(p, len, bytes) && !tok_ip_guid(p, len, bytes))
+        size_t br = len == 38 && p[0] == '{' && p[37] == '}';   /* kdb+ 3.6 2018.02.07: the Microsoft {} form */
+        if (!q_tok_uuid(p + br, len - 2 * br, bytes) && !tok_ip_guid(p, len, bytes))
             return ray_typed_null(-RAY_GUID);
         return ray_guid(bytes);
     }

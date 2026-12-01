@@ -139,7 +139,7 @@ ray_t* q_attr_stamp_disk(ray_t* v, uint8_t byte) {
 }
 
 /* Remap the engine's set-attribute failure codes to kdb's error text.  The
- * verification failures use "domain"; the engine's numeric-only gate (reached
+ * verification failures use "domain"; the engine's numeric-and-guid gate (reached
  * by `s#`) uses "nyi"; type guards use "type".  kdb signals: `'s-fail` (sorted not ascending), `'u-fail`
  * (unique not distinct OR parted not contiguous — SHARED), `'type` (wrong type
  * / non-numeric).  There is deliberately NO `p-fail` (ref set-attribute.md).
@@ -249,7 +249,7 @@ static ray_t* attr_build(ray_t** vp, char letter, bool trusted) {
         ray_index_payload((*vp)->index)->markers |= mark;
         return NULL;
     }
-    if ((!ray_is_vec(v) && v->type != RAY_ENUM) || ray_attr_numeric_class(v->type) < 0) return q_err(QE_TYPE);
+    if ((!ray_is_vec(v) && v->type != RAY_ENUM) || !ray_attr_keyable(v->type)) return q_err(QE_TYPE);
     if (letter == 'p' && !trusted) {
         ray_t* part = ray_index_try_part_runs(vp);
         if (part) return RAY_IS_ERR(part) ? part : NULL;
@@ -282,10 +282,12 @@ static ray_t* attr_rebuild(ray_t* v, char letter, bool trusted) {
 ray_t* q_attr_rebuild(ray_t* v, char letter) { return attr_rebuild(v, letter, false); }
 
 /* A kx `p#` column file's letter before its index: the PARTED marker on an empty block, in place (a mapped column
- * stays on its map), so `attr` answers from the header byte and nothing is read.  A type no index holds passes
- * through unlettered.  Owned v in and out. */
+ * stays on its map), so `attr` answers from the header byte and nothing is read.  A type no index holds, or whose
+ * trailer q_attr_parted_adopt cannot key (wider than 8 bytes: a guid, Dvjtkh), passes through unlettered.  Owned v
+ * in and out. */
 ray_t* q_attr_parted_pending(ray_t* v) {
-    if (!v || RAY_IS_ERR(v) || (!ray_is_vec(v) && v->type != RAY_ENUM) || ray_attr_numeric_class(v->type) < 0) return v;
+    if (!v || RAY_IS_ERR(v) || (!ray_is_vec(v) && v->type != RAY_ENUM) || !ray_attr_keyable(v->type) ||
+        (v->type != RAY_ENUM && ray_type_sizes[(uint8_t)v->type] > 8)) return v;
     return ray_attr_mark_attach(v, RAY_MARK_PARTED);
 }
 

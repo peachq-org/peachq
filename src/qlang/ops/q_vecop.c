@@ -4,7 +4,7 @@
  * only null is the char blank, and no tolerance), INT (int64, nulls as NULL_I64)
  * and DBL (double, nulls as NaN).  A same-type temporal rides INT on its own
  * PAYLOAD — a common unit would buy nothing and overflow i64 past year 2292.
- * A symbol rides INT for = and <> alone, as its interned id.  A guid pair rides a fourth, GUID, for = and <> alone,
+ * A symbol rides INT for = and <> alone, as its interned id.  A guid pair rides a fourth, GUID, for = <> & | ^,
  * as its sixteen bytes, the scalar kernel's memcmp: a null is all zero bytes, so a null equals a null
  * (basics/comparison.md:187).  Each operand is brought to its lane's width a run at a time — an already-wide
  * vector in place, a narrow one widened into stack scratch, an atom read once —
@@ -96,12 +96,13 @@ static int int_tag(int8_t t) {
 /* Every tag the lanes read; the datetime stays out, its tolerance band being
  * one q_type_is_float_tag does not name. */
 static int lane_tag(int8_t t) { return q_type_is_num_tag(t) || t == RAY_CHARV || RAY_IS_TEMPORAL(t); }
-/* = and <> read a symbol as its interned id, which a vector holds only on the runtime domain: a loaded file's ids
+/* = <> and ^ read a symbol as its interned id, which a vector holds only on the runtime domain: a loaded file's ids
  * are positions in its own. */
+static int runtime_ids(ray_t* v, int vec) { return !vec || ray_sym_vec_domain(v) == ray_sym_runtime_domain(); }
 static int sym_lane(vop_t op, ray_t* v, int8_t t, int vec) {
-    return t == RAY_SYM && (op == VO_EQ || op == VO_NE) && (!vec || ray_sym_vec_domain(v) == ray_sym_runtime_domain());
+    return t == RAY_SYM && (op == VO_EQ || op == VO_NE) && runtime_ids(v, vec);
 }
-static int guid_lane(vop_t op, int8_t t) { return t == RAY_GUID && (op == VO_EQ || op == VO_NE); }
+static int guid_lane(vop_t op, int8_t t) { return t == RAY_GUID && op >= VO_EQ && op <= VO_FILL; }
 static int answers_bool(vop_t op) { return op >= VO_LT && op <= VO_NE; }
 
 /* ===== operand widening ==================================================
@@ -186,7 +187,7 @@ typedef struct {
 } arg_t;
 
 static arg_t arg_make(ray_t* v, int8_t tag, int vec, lane_t ln) {
-    arg_t o = {.p = vec ? ray_data(v) : NULL, .t = tag, .attrs = v->attrs};
+    arg_t o = {.p = !vec ? NULL : tag == RAY_SYM ? ray_vec_get(v, 0) : ray_data(v), .t = tag, .attrs = v->attrs};
     if (vec) return o;
     switch (ln) {
         case LN_BYTE: o.a.b = tag == RAY_BOOL ? (v->b8 ? 1 : 0) : v->u8; break;
@@ -429,13 +430,51 @@ static int sel_dbl_body(const vctx_t* c, int64_t i0, int64_t m) {
 }
 #undef NUL_LEAST
 
+static int guid_zero(const uint8_t* p) {
+    uint64_t a, b;
+    memcpy(&a, p, 8);
+    memcpy(&b, p + 8, 8);
+    return (a | b) == 0;
+}
+
+/* ^ takes x exactly where y is the all-zero guid, and is null only where both are; & and | pick by unsigned byte
+ * order, where the null is the least guid */
 static int guid_body(const vctx_t* c, int64_t i0, int64_t m) {
     size_t sx = c->x.p ? 16 : 0, sy = c->y.p ? 16 : 0;
     const uint8_t* px = c->x.p ? (const uint8_t*)c->x.p + i0 * 16 : c->x.a.g;
     const uint8_t* py = c->y.p ? (const uint8_t*)c->y.p + i0 * 16 : c->y.a.g;
+    if (c->op == VO_MIN || c->op == VO_MAX) {
+        uint8_t* g = (uint8_t*)c->out + i0 * 16;
+        int any = 0, lt = c->op == VO_MIN;
+        for (int64_t i = 0; i < m; i++, px += sx, py += sy, g += 16) {
+            memcpy(g, (memcmp(px, py, 16) < 0) == lt ? px : py, 16);
+            any |= guid_zero(g);
+        }
+        return any;
+    }
+    if (c->op == VO_FILL) {
+        uint8_t* g = (uint8_t*)c->out + i0 * 16;
+        int any = 0;
+        for (int64_t i = 0; i < m; i++, px += sx, py += sy, g += 16) {
+            int yn = guid_zero(py);
+            memcpy(g, yn ? px : py, 16);
+            any |= yn && guid_zero(px);
+        }
+        return any;
+    }
     uint8_t* d = (uint8_t*)c->out + i0;
     uint8_t ne = c->op == VO_NE;
     for (int64_t i = 0; i < m; i++, px += sx, py += sy) d[i] = (uint8_t)ray_guid_eq(px, py) ^ ne;
+    return 0;
+}
+
+/* ^ over runtime-domain symbol ids into a W64 answer: id 0 is the null symbol, which no flag marks */
+static int sym_fill_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int64_t xbuf[LANE_RUN], ybuf[LANE_RUN];
+    const int64_t *px = int_run(xbuf, &c->x, i0, m), *py = int_run(ybuf, &c->y, i0, m);
+    int xv = c->x.p != NULL, yv = c->y.p != NULL;
+    int64_t* d = (int64_t*)c->out + i0;
+    SHAPED(int64_t, px, py, xv, yv, m, d[i] = y ? y : x);
     return 0;
 }
 
@@ -678,6 +717,13 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
     if (n <= 0) return NULL;                           /* so does the empty's carried type */
     if (op == VO_XBAR) return xbar_binary(x, y, xt, yt);
     if (is_arith(op)) return arith_binary(f, op, x, y, xt, yt, xv, yv, n);
+    if (op == VO_FILL && xt == RAY_SYM && yt == RAY_SYM) {
+        if (!runtime_ids(x, xv) || !runtime_ids(y, yv)) return NULL;
+        vctx_t c = {.body = sym_fill_body, .op = op, .rt = RAY_SYM};
+        c.x = arg_make(x, xt, xv, LN_INT);
+        c.y = arg_make(y, yt, yv, LN_INT);
+        return lane_drive(&c, n);
+    }
     if (!(lane_tag(xt) || sym_lane(op, x, xt, xv) || guid_lane(op, xt)) ||
         !(lane_tag(yt) || sym_lane(op, y, yt, yv) || guid_lane(op, yt)))
         return NULL;
@@ -696,6 +742,9 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
         else if (byte_tag(xt) && byte_tag(yt)) ln = LN_BYTE;
         else if (op == VO_EQ || op == VO_NE) ln = (q_type_is_float_tag(xt) || q_type_is_float_tag(yt)) ? LN_DBL : LN_INT;
         else ln = (int_tag(xt) && int_tag(yt)) ? LN_INT : LN_DBL;
+    } else if (xt == RAY_GUID) {
+        rt = RAY_GUID;
+        ln = LN_GUID;
     } else {
         rt = q_type_common(xt, yt);
         if (!lane_tag(rt)) return NULL;
@@ -894,6 +943,11 @@ static int null_body(const vctx_t* c, int64_t i0, int64_t m) {
         case RAY_I64: RAY_TEMPORAL64_CASES: NULL_SCAN(int64_t, p[i] == NULL_I64); break;
         case RAY_F32: NULL_SCAN(float, p[i] != p[i]); break;
         case RAY_F64: RAY_TEMPORALF_CASES: NULL_SCAN(double, p[i] != p[i]); break;
+        case RAY_GUID: {
+            const uint8_t* p = (const uint8_t*)c->x.p + i0 * 16;
+            for (int64_t i = 0; i < m; i++) o[i] = (uint8_t)guid_zero(p + i * 16);
+            break;
+        }
         default: memset(o, 0, (size_t)m); break;       /* bool and byte carry no null */
     }
     return 0;
@@ -912,8 +966,8 @@ ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
     switch (t) {
         case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_CHARV:
         case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
-        RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: break;
-        default: return NULL;             /* sym, guid, str, list: their own null readings */
+        RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: case RAY_GUID: break;
+        default: return NULL;             /* sym, str, list: their own null readings */
     }
     vctx_t c = {.body = null_body, .x = {.p = ray_data(x), .t = t}, .rt = RAY_BOOL};
     return lane_drive(&c, x->len);

@@ -71,10 +71,33 @@ static int numeric_elem_size(int8_t t) {
     }
 }
 
+/* 64-bit avalanche mix (splittable hash from Stafford / xxhash). */
+static inline uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+/* The hash index's key width: a numeric lane's, or a guid's 16 bytes. Readers that decode a key as one integer or
+ * float keep to numeric_elem_size, which a guid never passes. */
+static int hash_elem_size(int8_t t) {
+    return t == RAY_GUID ? 16 : numeric_elem_size(t);
+}
+
 /* Read row i of a numeric vector as a 64-bit hash-input word — THE one representation law, on the build side and
  * the probe side alike, so the index's equality is the scan's: -0.0 / +0.0 collapse, a NaN routes per-row (its own
- * bucket, which is why a NaN needle never probes). */
+ * bucket, which is why a NaN needle never probes).  A guid's word folds all 128 bits, so equal words are only a
+ * candidate there: key_match confirms on the bytes. */
 static uint64_t numeric_key_word(const uint8_t* base, int8_t type, int64_t i) {
+    if (type == RAY_GUID) {
+        uint64_t hi, lo;
+        memcpy(&hi, base + i * 16, 8);
+        memcpy(&lo, base + i * 16 + 8, 8);
+        return hi ^ mix64(lo);
+    }
     int es = numeric_elem_size(type);
     if (float_family(type)) {
         double v;
@@ -98,6 +121,20 @@ static uint64_t numeric_key_word(const uint8_t* base, int8_t type, int64_t i) {
     return (uint64_t)k;
 }
 
+/* A guid key's bytes beside its word (NULL for any other type, whose word is the whole key). */
+static inline const uint8_t* guid_at(const uint8_t* base, int8_t t, int64_t i) {
+    return t == RAY_GUID ? base + i * 16 : NULL;
+}
+
+static inline bool same_guid(const uint8_t* base, int8_t t, int64_t r, const uint8_t* g) {
+    return t != RAY_GUID || memcmp(base + r * 16, g, 16) == 0;
+}
+
+/* Row r holds the key whose word is kw and, for a guid, whose bytes are g. */
+static inline bool key_match(const uint8_t* base, int8_t t, int64_t r, uint64_t kw, const uint8_t* g) {
+    return numeric_key_word(base, t, r) == kw && same_guid(base, t, r, g);
+}
+
 static bool vec_has_null(const ray_t* v) {
     if (!(v->attrs & RAY_ATTR_HAS_NULLS)) return false;   /* clear => none anywhere */
     for (int64_t i = 0; i < v->len; i++)
@@ -105,13 +142,13 @@ static bool vec_has_null(const ray_t* v) {
     return false;
 }
 
-/* Returns true iff numeric vector v is non-descending under the total order in
+/* Returns true iff numeric or guid vector v is non-descending under the total order in
  * basics/comparison.md:186-204 — nulls compare EQUAL to each other and BELOW
  * every value, so a leading run of nulls is sorted.  The integer sentinels are
  * their type's minimum (NULL_I16/I32/I64 = INT*_MIN, and every temporal lane
  * reuses one by width), so those scans need no null arm; the float lanes do,
- * because every comparison against NaN is false.  Callers turn false into a
- * verify error.  Caller has already ensured numeric_elem_size(v->type) > 0. */
+ * because every comparison against NaN is false; the guid null is all zero bytes, first under memcmp.
+ * Callers turn false into a verify error; any other type answers false. */
 static bool vec_is_ascending(const ray_t* v) {
     int64_t n = v->len;
     if (n < 2) return true;
@@ -154,18 +191,11 @@ static bool vec_is_ascending(const ray_t* v) {
         }
         return true;
     }
+    case RAY_GUID:
+        for (int64_t i = 1; i < n; i++) if (memcmp(b + (i - 1) * 16, b + i * 16, 16) > 0) return false;
+        return true;
     default: return false;
     }
-}
-
-/* 64-bit avalanche mix (splittable hash from Stafford / xxhash). */
-static inline uint64_t mix64(uint64_t x) {
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ULL;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebULL;
-    x ^= x >> 31;
-    return x;
 }
 
 /* Smallest power of two >= n, clamped to >= 1. */
@@ -246,8 +276,8 @@ static uint64_t parted_key_word(const uint8_t* base, int8_t type, int64_t i) {
  * a later, separate run (e.g. `3 3 1 2 2 1` — value 1 in two runs).  Detection:
  * hash-set the value at each run boundary; a boundary value already in the set
  * means the value's blocks are not contiguous -> reject (maps to `'u-fail`).
- * A null is a value like any other (ref/set-attribute.md:25).  Numeric vectors
- * only (caller guarantees numeric_elem_size>0).  Returns false on OOM. */
+ * A null is a value like any other (ref/set-attribute.md:25).  Numeric and guid
+ * vectors only (caller guarantees hash_elem_size>0).  Returns false on OOM. */
 static bool vec_is_parted_contiguous(const ray_t* v) {
     int64_t n = v->len;
     if (n < 2) return true;
@@ -261,13 +291,17 @@ static bool vec_is_parted_contiguous(const ray_t* v) {
     bool ok = true;
     for (int64_t i = 0; i < n && ok; i++) {
         uint64_t hi = parted_key_word(base, v->type, i);
-        if (i > 0 && parted_key_word(base, v->type, i - 1) == hi)
+        const uint8_t* g = guid_at(base, v->type, i);
+        if (i > 0 && parted_key_word(base, v->type, i - 1) == hi && same_guid(base, v->type, i - 1, g))
             continue;                       /* same run — not a boundary */
         uint64_t h = mix64(hi) & mask;      /* run boundary: value must be new */
         for (;;) {
             int64_t cur = slot[h];
             if (cur == 0) { slot[h] = i + 1; break; }
-            if (parted_key_word(base, v->type, cur - 1) == hi) { ok = false; break; }
+            if (parted_key_word(base, v->type, cur - 1) == hi && same_guid(base, v->type, cur - 1, g)) {
+                ok = false;
+                break;
+            }
             h = (h + 1) & mask;
         }
     }
@@ -888,7 +922,7 @@ ray_t* ray_index_attach_built(ray_t** vp, ray_t* idx) {
     if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX)
         return ray_error("type", "attach_built: not an index object");
     uint8_t kind = ray_index_payload(idx)->kind;
-    int8_t extra = kind == RAY_IDX_DICT ? RAY_STR : kind == RAY_IDX_CODES ? RAY_SYM : 0;
+    int8_t extra = kind == RAY_IDX_DICT ? RAY_STR : kind == RAY_IDX_CODES ? RAY_SYM : kind == RAY_IDX_HASH ? RAY_GUID : 0;
     ray_t* v = prepare_attach_ex(vp, "index", extra);   /* rc=1 → ray_cow no-op */
     if (!v || RAY_IS_ERR(v)) return v;
     return attach_finalize(v, idx);
@@ -942,7 +976,8 @@ static ray_t* hash_build(ray_t* v, int64_t upto, int64_t sized_for, ray_index_t*
         uint64_t slot = mix64(kw) & mask;
         if (keyset || verify_unique) {
             int64_t r = tbl[slot] - 1;
-            while (r >= 0 && numeric_key_word(base, v->type, r) != kw) r = chn[r] - 1;
+            const uint8_t* g = guid_at(base, v->type, i);
+            while (r >= 0 && !key_match(base, v->type, r, kw, g)) r = chn[r] - 1;
             if (verify_unique && r >= 0) {
                 ray_release(table);
                 ray_release(chain);
@@ -970,7 +1005,7 @@ static ray_t* hash_build(ray_t* v, int64_t upto, int64_t sized_for, ray_index_t*
 
 static ray_t* attach_hash(ray_t** vp, bool keyset, bool verify_unique) {
     ray_t* v = vp ? *vp : NULL;
-    ray_t* invalid = check_attach_type(v, "hash", 0);
+    ray_t* invalid = check_attach_type(v, "hash", RAY_GUID);
     if (invalid) return invalid;
 
     int64_t n = v->len;
@@ -1009,7 +1044,8 @@ static int hash_extend(ray_index_t* ix, ray_t* v, int64_t from) {
         uint64_t kw = numeric_key_word(base, v->type, i);
         uint64_t slot = mix64(kw) & ray_index_hash_mask(ix);
         int64_t r = tbl[slot] - 1;
-        while (r >= 0 && numeric_key_word(base, v->type, r) != kw) r = chn[r] - 1;
+        const uint8_t* g = guid_at(base, v->type, i);
+        while (r >= 0 && !key_match(base, v->type, r, kw, g)) r = chn[r] - 1;
         if (r >= 0 && (ix->markers & RAY_MARK_UNIQUE)) return 0;
         if (r < 0 && ix->u.hash.first && !i64_push(&ix->u.hash.first, i)) return -1;
         chn[i] = tbl[slot];
@@ -1054,7 +1090,7 @@ static bool types_meet(int8_t a, int8_t b) {
 }
 
 static int hash_key_in_range(int8_t t, int64_t k) {
-    if (float_family(t)) return 1;
+    if (float_family(t) || t == RAY_GUID) return 1;
     switch (int_elem_size(t)) {
     case 1:  return k >= 0 && k <= UINT8_MAX;
     case 2:  return k >= INT16_MIN && k <= INT16_MAX;
@@ -1087,8 +1123,14 @@ static uint64_t hash_key_bits(int es, int64_t key) {
     }
 }
 
+/* A guid column's key is the address of the needle's 16 bytes, as ray_index_atom_key hands it out. */
+static const uint8_t* probe_key_guid(int8_t t, int64_t key) {
+    return t == RAY_GUID ? (const uint8_t*)(intptr_t)key : NULL;
+}
+
 /* An in-range key as the word the builder hashed for the column: a float-family key already is one. */
 static uint64_t probe_key_word(int8_t t, int64_t key) {
+    if (t == RAY_GUID) return numeric_key_word(probe_key_guid(t, key), t, 0);
     return float_family(t) ? (uint64_t)key : hash_key_bits(numeric_elem_size(t), key);
 }
 
@@ -1111,7 +1153,7 @@ static ray_index_t* hash_probe_setup(ray_t* col, int64_t key,
     if (ix->kind != RAY_IDX_HASH) return NULL;
     if (ix->built_for_len != col->len) return NULL;
     if (!hash_key_in_range(col->type, key)) return NULL;
-    if (numeric_elem_size(col->type) == 0) return NULL;
+    if (hash_elem_size(col->type) == 0) return NULL;
     if (!ix->u.hash.table || !ix->u.hash.chain) return NULL;
 
     *kw = probe_key_word(col->type, key);
@@ -1480,6 +1522,7 @@ static ray_t* hash_eq_rowsel(ray_t* col, int64_t key) {
     const int64_t* chn  = (const int64_t*)ray_data(ix->u.hash.chain);
     const uint8_t* base = (const uint8_t*)ray_data(col);
     int8_t t = col->type;
+    const uint8_t* g = probe_key_guid(t, key);
 
     int64_t mcap = 16;
     int64_t mcnt = 0;
@@ -1488,7 +1531,7 @@ static ray_t* hash_eq_rowsel(ray_t* col, int64_t key) {
     int64_t* matches = (int64_t*)ray_data(match_hdr);
 
     while (rid >= 0) {
-        if (numeric_key_word(base, t, rid) == kw) {
+        if (key_match(base, t, rid, kw, g)) {
             if (mcnt == mcap) {
                 int64_t new_cap = mcap * 2;
                 if (new_cap > n) new_cap = n + 1;  /* defensive bound */
@@ -1532,10 +1575,16 @@ static int cmp_u64_plain(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+static int cmp_guid16(const void* a, const void* b) { return memcmp(a, b, 16); }
+
 static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec);
 
 /* Element i of a probe set as the column's word; false when it can meet no row. */
 static bool set_elem_word(const uint8_t* sb, int8_t st, int64_t i, int8_t col_t, uint64_t* w) {
+    if (st == RAY_GUID || col_t == RAY_GUID) {
+        *w = numeric_key_word(sb, st, i);
+        return st == col_t;
+    }
     if (float_family(st)) {
         double v;
         if (st == RAY_F32) { float f; memcpy(&f, sb + i*4, 4); v = (double)f; }
@@ -1556,34 +1605,43 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
     if (!idx_fresh_nonull(col, RAY_IDX_HASH)) return NULL;
     if (!set_vec || RAY_IS_ERR(set_vec) || ray_is_atom(set_vec)) return NULL;
     int8_t st = set_vec->type;
-    if (numeric_elem_size(st) == 0) return NULL;
+    if (hash_elem_size(st) == 0) return NULL;
     if (!types_meet(st, col->type)) return NULL;   /* a month set on a date column shares raw ints, never a value */
 
     int64_t set_len = set_vec->len;
     int64_t n       = col->len;
+    bool guid = col->type == RAY_GUID;   /* its keys stay whole: two guids may share a word */
+    size_t kwid = guid ? 16 : sizeof(uint64_t);
 
-    /* Canonicalize set: its elements as the column's words, sorted, unique, the unmeetable dropped. */
+    /* Canonicalize set: its elements as the column's words (a guid's 16 bytes), sorted, unique, the unmeetable
+     * dropped. */
     uint64_t* set_scratch = NULL;
     ray_t*    set_hdr     = NULL;
     if (set_len > 0) {
-        set_hdr = ray_alloc(set_len * (int64_t)sizeof(uint64_t));
+        set_hdr = ray_alloc(set_len * (int64_t)kwid);
         if (!set_hdr) return NULL;
         set_scratch = (uint64_t*)ray_data(set_hdr);
         const uint8_t* sb = (const uint8_t*)ray_data(set_vec);
         int64_t ulen = 0;
-        for (int64_t i = 0; i < set_len; i++)
-            if (set_elem_word(sb, st, i, col->type, &set_scratch[ulen])) ulen++;
+        if (guid) {
+            memcpy(set_scratch, sb, (size_t)set_len * kwid);
+            ulen = set_len;
+        } else {
+            for (int64_t i = 0; i < set_len; i++)
+                if (set_elem_word(sb, st, i, col->type, &set_scratch[ulen])) ulen++;
+        }
         if (ulen == 0) {
             /* All elements out of range — no possible matches. */
             ray_release(set_hdr);
             return rowsel_from_sorted_ids(n, NULL, 0);
         }
         /* Sort and deduplicate. */
-        qsort(set_scratch, (size_t)ulen, sizeof(uint64_t), cmp_u64_plain);
+        qsort(set_scratch, (size_t)ulen, kwid, guid ? cmp_guid16 : cmp_u64_plain);
+        uint8_t* sk = (uint8_t*)set_scratch;
         int64_t wlen = 1;
         for (int64_t i = 1; i < ulen; i++)
-            if (set_scratch[i] != set_scratch[i-1])
-                set_scratch[wlen++] = set_scratch[i];
+            if (memcmp(sk + (size_t)i * kwid, sk + (size_t)(i - 1) * kwid, kwid) != 0)
+                memmove(sk + (size_t)wlen++ * kwid, sk + (size_t)i * kwid, kwid);
         set_len = wlen;
     } else {
         /* Empty set → all-NONE rowsel. */
@@ -1618,11 +1676,12 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
     int64_t guard = (n > 64) ? n / 4 : n;
 
     for (int64_t si = 0; si < set_len; si++) {
-        uint64_t kw = set_scratch[si];
+        const uint8_t* g = guid ? (const uint8_t*)set_scratch + si * 16 : NULL;
+        uint64_t kw = guid ? numeric_key_word(g, t, 0) : set_scratch[si];
         int64_t rid = tbl[mix64(kw) & mask] - 1;
 
         while (rid >= 0) {
-            if (numeric_key_word(base, t, rid) == kw) {
+            if (key_match(base, t, rid, kw, g)) {
                 /* Grow match buffer if needed. */
                 if (mcnt == mcap) {
                     int64_t new_cap = mcap * 2;
@@ -2672,7 +2731,7 @@ ray_t* ray_attr_mark_attach(ray_t* v, uint8_t mark) {
  * compose kdb attribute policy without baking attribute-name or error-text
  * choices into the engine.  They carry NO policy — pure mechanism. */
 bool ray_attr_verify_contiguous(const ray_t* v) { return vec_is_parted_contiguous(v); }
-int ray_attr_numeric_class(int8_t t) { return numeric_elem_size(t) > 0 ? 1 : -1; }
+bool ray_attr_keyable(int8_t t) { return hash_elem_size(t) > 0; }
 
 /* unique: verify distinctness, then set a block-resident marker bit.  If the
  * column already carries an index block, clone it (it is shared post-cow) and
@@ -2740,8 +2799,8 @@ static ray_t* attr_set_sorted(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("type", "attr: null");
     if (!ray_is_vec(v))
         return ray_error("type", "sorted: attribute applies to vectors only");
-    if (numeric_elem_size(v->type) == 0)
-        return ray_error("nyi", "sorted: only numeric vectors supported in v1 (type %d)",
+    if (numeric_elem_size(v->type) == 0 && v->type != RAY_GUID)
+        return ray_error("nyi", "sorted: only numeric and guid vectors supported (type %d)",
                          (int)v->type);
     if (!vec_is_ascending(v))
         return ray_error("domain", "sorted: column is not in non-descending order");
@@ -2816,10 +2875,11 @@ static bool hash_small_keyset(const ray_index_t* ix) {
            ix->u.hash.first->len <= ix->built_for_len / 64;
 }
 
-static int64_t hash_keyset_find(const ray_index_t* ix, const uint8_t* base, int8_t t, uint64_t key) {
+static int64_t hash_keyset_find(const ray_index_t* ix, const uint8_t* base, int8_t t, uint64_t key,
+                                const uint8_t* g) {
     const int64_t* first = (const int64_t*)ray_data(ix->u.hash.first);
     for (int64_t i = 0; i < ix->u.hash.first->len; i++)
-        if (numeric_key_word(base, t, first[i]) == key) return first[i];
+        if (key_match(base, t, first[i], key, g)) return first[i];
     return -1;
 }
 
@@ -2850,12 +2910,13 @@ int64_t ray_index_find_row(ray_t* col, int64_t key) {
 
     const int64_t* chn  = (const int64_t*)ray_data(ix->u.hash.chain);
     const uint8_t* base = (const uint8_t*)ray_data(col);
-    if (start_rid >= 0 && hash_small_keyset(ix)) return hash_keyset_find(ix, base, t, kw);
+    const uint8_t* g = probe_key_guid(t, key);
+    if (start_rid >= 0 && hash_small_keyset(ix)) return hash_keyset_find(ix, base, t, kw, g);
 
     int64_t min_rid = -1;
     int64_t rid = start_rid;
     while (rid >= 0) {
-        if (numeric_key_word(base, t, rid) == kw) {
+        if (key_match(base, t, rid, kw, g)) {
             if (min_rid < 0 || rid < min_rid)
                 min_rid = rid;
         }
@@ -2870,6 +2931,7 @@ bool ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key) {
     if (!col || !atom || !ray_is_atom(atom) || !ray_is_vec((ray_t*)col)) return false;
     if (!types_meet(-atom->type, col->type)) return false;
     if (atom->type == -RAY_SYM) { *key = ray_index_sym_key((ray_t*)col, atom->i64); return true; }
+    if (atom->type == -RAY_GUID) { *key = (int64_t)(intptr_t)ray_guid_bytes((ray_t*)atom); return true; }
     if (float_family(-atom->type)) {                 /* real atoms carry f64 too; the key is the word's bits */
         uint64_t w;
         if (!float_key_word(atom->f64, &w)) return false;
@@ -2885,9 +2947,9 @@ bool ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key) {
     }
 }
 
-/* The rayfall DAG's door hands an integer VALUE, which is no float-family column's word: it declines there. */
+/* The rayfall DAG's door hands an integer VALUE, which is no float-family or guid column's key: it declines there. */
 ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key) {
-    if (!col || RAY_IS_ERR(col) || float_family(col->type)) return NULL;
+    if (!col || RAY_IS_ERR(col) || float_family(col->type) || col->type == RAY_GUID) return NULL;
     return hash_eq_rowsel(col, key);
 }
 
@@ -2916,8 +2978,9 @@ int ray_index_has_key(ray_t* col, int64_t key) {
     if (!ix) return -2;
     const int64_t* chn  = (const int64_t*)ray_data(ix->u.hash.chain);
     const uint8_t* base = (const uint8_t*)ray_data(col);
+    const uint8_t* g = probe_key_guid(col->type, key);
     for (; rid >= 0; rid = chn[rid] - 1)
-        if (numeric_key_word(base, col->type, rid) == kw) return 1;
+        if (key_match(base, col->type, rid, kw, g)) return 1;
     return 0;
 }
 
@@ -2965,15 +3028,16 @@ bool ray_index_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
             const int64_t* table = (const int64_t*)ray_data(ix->u.hash.table);
             const int64_t* chain = (const int64_t*)ray_data(ix->u.hash.chain);
             const uint8_t* data = (const uint8_t*)ray_data(col);
+            const uint8_t* g = guid_at(kb, t, i);
             int64_t row = table[mix64(word) & ray_index_hash_mask(ix)] - 1;
             if (row >= 0 && small_keyset) {
                 budget -= ix->u.hash.first->len;
                 if (budget < 0) return false;
-                first = hash_keyset_find(ix, data, t, word);
+                first = hash_keyset_find(ix, data, t, word, g);
             } else {
                 for (; row >= 0; row = chain[row] - 1) {
                     if (--budget < 0) return false;
-                    if (numeric_key_word(data, t, row) != word) continue;
+                    if (!key_match(data, t, row, word, g)) continue;
                     first = row;
                     if (members) break;
                 }
@@ -3058,9 +3122,9 @@ ray_t* ray_index_keys_rows(ray_t* col) {
 }
 
 /* Row r of an integer-lane column equals the word iff its raw bytes do (the word is those bytes extended), so the
- * chain walk compares in place and only the float family goes through numeric_key_word's canonical form. */
-static bool hash_row_eq(const uint8_t* base, int8_t t, int es, int64_t r, uint64_t kw) {
-    if (float_family(t)) return numeric_key_word(base, t, r) == kw;
+ * chain walk compares in place; the float family (canonical word) and guid (word, then bytes) go through key_match. */
+static bool hash_row_eq(const uint8_t* base, int8_t t, int es, int64_t r, uint64_t kw, const uint8_t* g) {
+    if (float_family(t) || t == RAY_GUID) return key_match(base, t, r, kw, g);
     return hash_key_bits(es, hash_col_read_i64(base, t, r)) == kw;
 }
 
@@ -3074,9 +3138,10 @@ static ray_t* hash_group_rows(ray_t* col, const ray_index_t* ix, int64_t first_r
     int8_t t = col->type;
     int es = numeric_elem_size(t);
     uint64_t kw = numeric_key_word(base, t, first_row);
+    const uint8_t* g = guid_at(base, t, first_row);
     int64_t m = 0, cap = HASH_GROUP_STACK, sbuf[HASH_GROUP_STACK], *buf = sbuf;
     for (int64_t r = tbl[mix64(kw) & ray_index_hash_mask(ix)] - 1; r >= first_row; r = chn[r] - 1) {
-        if (!hash_row_eq(base, t, es, r, kw)) continue;
+        if (!hash_row_eq(base, t, es, r, kw, g)) continue;
         if (m == cap) {
             int64_t* nb = (int64_t*)ray_alloc_raw((size_t)cap * 2 * sizeof(int64_t));
             if (!nb) { if (buf != sbuf) ray_free_raw(buf); return NULL; }

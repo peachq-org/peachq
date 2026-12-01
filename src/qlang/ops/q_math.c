@@ -557,6 +557,7 @@ static ray_t* minmax2(ray_t* a, ray_t* b, int want_min) {
         return q_err(QE_TYPE);
     int8_t ta = (int8_t)-a->type, tb = (int8_t)-b->type;
     int8_t t = q_type_common(ta, tb);
+    if (!t && ta == RAY_GUID && tb == RAY_GUID) t = RAY_GUID;   /* KDB-X 5.0 orders guids for & and |, not arithmetic */
     if (!t) return q_err(QE_TYPE);
     ray_t* r = want_min ? ray_min2_fn(a, b) : ray_max2_fn(a, b);
     /* the matrix diagonal is the identity, so a same-tag pair needs no retag */
