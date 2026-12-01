@@ -1,7 +1,7 @@
 / The filesystem: .fs.exists, .fs.isfile, .fs.isdir, .fs.size answer for a path, a symbol or a list of them;
 / .fs.remove deletes the files named and .fs.rmdir the empty directories named - never anything below them;
-/ .fs.rmtree deletes a directory tree.  .fs.walk lists a tree's files, .fs.gettempdir names the temporary directory
-/ and .fs.mkdtemp makes a new one in it.
+/ .fs.rmtree deletes a directory tree and .fs.makedirs makes one.  .fs.walk lists a tree's files, .fs.gettempdir
+/ names the temporary directory and .fs.mkdtemp makes a new one in it.
 / @implNote Every path argument converts through .path.path, so .fs takes a string, a symbol or a path and inherits
 / .path's refusal of `:pq: provider handles and scheme:// URLs.  The names are Python's os/shutil/tempfile spellings.
 / .fs.remove and .fs.rmdir are one hdel per element, and hdel's refusal of a populated directory is their whole guard;
@@ -88,6 +88,19 @@
     p};
 
 .fs.i.rmtree:.fs.i.rmtreeQ;
+
+/ make a directory and any missing parents, answering its path: Python's os.makedirs with exist_ok=True, so an existing
+/ directory is no error.  A file is 'domain.
+/ @param p (any) a path, a string or a symbol - or a list of them
+.fs.makedirs:{[p] .fs.i.map[.fs.i.makedirs;p]};
+
+.fs.i.makedirs:{[p]
+    k:.fs.i.kind p;
+    if[11h=k; :p];
+    if[0h<>k; '`domain];
+    a:.fs.i.sh 1_string p;
+    system $[.fs.i.win[]; "mkdir ",a; "mkdir -p -- ",a];
+    p};
 
 / the files at any depth under a directory whose names match a `like` pattern, as strings relative to it, in `key`
 / order.  A file answers its own name when it matches; an empty directory or a missing path answers ().

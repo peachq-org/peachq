@@ -13,10 +13,10 @@ _Atomic(uint64_t) ray_pardbg_parked;
 
 int64_t ray_pardbg_env(const char* name, int64_t max, int64_t unset) {
     const char* s = getenv(name);
-    if (!s) return unset;
+    if (!s || !*s) return unset;   /* q's setenv cannot unset on POSIX: "" is how a q test restores an unset knob */
     size_t  n = strlen(s);
     int64_t v;
-    if (n && ray_parse_i64(s, n, &v) == n && v >= 1 && v <= max) return v;
+    if (ray_parse_i64(s, n, &v) == n && v >= 1 && v <= max) return v;
     fprintf(stderr, "q: ignoring %s='%s' (want an integer in 1..%lld)\n", name, s, (long long)max);
     return unset;
 }
