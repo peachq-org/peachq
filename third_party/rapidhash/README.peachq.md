@@ -12,7 +12,7 @@
 
 ## Why it is here
 
-peachq's `.hash.rapidhash` (`qlib/hash.q`, glue in `src/qlang/ops/q_hash.c`) answers DuckDB `hashfuncs`'s
+peachq's `.hash.rapidhash` (`qlib/q/hash.q`, glue in `src/qlang/ops/q_hash.c`) answers DuckDB `hashfuncs`'s
 `rapidhash` value bit for bit, so the two sides can bucket or key the same data identically. The header is
 included by the glue TU alone; it compiles clean under peachq's `-Wall -Wextra -Werror -std=c17` on gcc, clang and
 mingw-w64, and carries its own portable fallback where `__int128` is absent.
@@ -20,5 +20,5 @@ mingw-w64, and carries its own portable fallback where `__int128` is absent.
 ## Updating
 
 Only when `hashfuncs` moves its pin: re-fetch `rapidhash.h` and `LICENSE` at the new commit, record it and the
-sha256 above, and re-run `make q-qunit` (`qlib/test/hashTest.q` pins values observed from the extension). No local
+sha256 above, and re-run qunit (the command `make help` prints) (`qlib/test/hashTest.q` pins values observed from the extension). No local
 modifications are made.

@@ -77,7 +77,7 @@ grep -rn 'include "duckdb/' third_party/fmt/include   # any NEW duckdb header ne
 tools/fmt-pin.sh --print                              # the new tree digest
 # then edit src/qlang/io/q_strfmt_pin.h: PQFMT_DUCKDB_PIN + PQFMT_SRC_SHA256,
 # and the commit + digest above; finally
-make && make q-qunit
+make q-rel, then the qunit run `make help` prints
 ```
 
 `qlib/test/strFormatTest.q` is the ledger a bump is checked against — its scanner-neutrality block is

@@ -51,7 +51,7 @@
  * Every row carries both flags, the common case `1, 0`; this block is the roster of the NON-default rows, each
  * doc-checked against qdocs/ (pages are ref/<name>.md unless named), exposed verbatim by `.Q.ops[]`.  An alias row
  * declares its OWN flags (owner 2026-11-17): it shares its target's value and dispatch, not its purity.  A q.q-hosted
- * verb with non-default flags gets a QR_QSRC (or alias) row; one with no row is audited 1,0 (qlib/test/qopsTest.q).
+ * verb with non-default flags gets a QR_QSRC (or alias) row; one with no row is audited 1,0 (.qopsTest).
  * One flag covers every valence and arm of a verb (`?` is 0 although monadic distinct is pure).
  *
  * deterministic = 1 iff the result, error included, depends ONLY on the arguments (owner 2026-11-17).  Reading RNG,

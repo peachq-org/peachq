@@ -11,7 +11,7 @@
 
 ## Why it is here
 
-peachq's `.hash` namespace (`qlib/hash.q`, glue in `src/qlang/ops/q_hash.c`) answers the same values as DuckDB's
+peachq's `.hash` namespace (`qlib/q/hash.q`, glue in `src/qlang/ops/q_hash.c`) answers the same values as DuckDB's
 `hashfuncs` extension (`xxh32`, `xxh64`, `xxh3_64`, `xxh3_128` / `xxh3_128_hex`). That agreement is only real
 when both sides run the same code, so the library is vendored rather than re-implemented. It is built as its own
 TU through the Makefile's generic `third_party/%.o` rule (no `-Wextra`/`-Werror`), not as `XXH_INLINE_ALL`: the
@@ -20,4 +20,4 @@ glue includes `xxhash.h` for declarations only, which keeps peachq's own `-Werro
 ## Updating
 
 Re-fetch `xxhash.h`, `xxhash.c` and `LICENSE` from the upstream tag, record the sha256s above, and re-run
-`make q-qunit` (`qlib/test/hashTest.q` pins the published vectors). No local modifications are made.
+qunit (the command `make help` prints; `qlib/test/hashTest.q` pins the published vectors). No local modifications are made.

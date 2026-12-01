@@ -1,6 +1,6 @@
 /* ops/q_hash.c — the `.hash.i.hash[algo;seed;x]` native: the vendored xxHash, rapidhash and MurmurHash3 over the
  * bytes of a string, byte vector or symbol, answering what DuckDB's hashfuncs extension answers for the same
- * bytes and seed (the result law is in qlib/hash.q).  One native; an algorithm is a table row. */
+ * bytes and seed (the result law is in .hash).  One native; an algorithm is a table row. */
 #include "qlang/q_count.h"
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"   /* q_type_strict_i64 — the seed gate */

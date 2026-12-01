@@ -12,7 +12,7 @@
 
 ## Why it is here
 
-peachq's `.hash.murmur3_32` / `.hash.murmur3_128` / `.hash.murmur3_x64_128` (`qlib/hash.q`, glue in
+peachq's `.hash.murmur3_32` / `.hash.murmur3_128` / `.hash.murmur3_x64_128` (`qlib/q/hash.q`, glue in
 `src/qlang/ops/q_hash.c`) answer the same values as DuckDB `hashfuncs`'s `murmurhash3_32` /
 `murmurhash3_128` / `murmurhash3_x64_128`, which are these three functions over the same bytes.
 
@@ -31,5 +31,5 @@ hashes that needs this.
 
 ## Updating
 
-Re-fetch the two upstream files at the desired commit, record it and the sha256s above, and re-run `make q-qunit`
+Re-fetch the two upstream files at the desired commit, record it and the sha256s above, and re-run qunit (the command `make help` prints)
 (`qlib/test/hashTest.q` pins the reference's vectors and the values observed from the extension).

@@ -2,7 +2,7 @@
  * listing under a prefix, over our HTTP client and signed with SigV4 when credentials are configured (anonymous
  * otherwise).  `s3://bucket/key`; each config is a dict keyed by the AWS/KX environment variable names, scoped by path
  * prefix, held here once applied and never in a q value; the first access with the default ("s3://") unresolved applies
- * .s3.config[::;::] (qlib/s3.q).  A 403 is 'access and a missing object 'io, each naming the object; under -u every
+ * .s3.config[::;::].  A 403 is 'access and a missing object 'io, each naming the object; under -u every
  * operation is 'access. */
 #ifndef QLANG_IO_Q_S3_H
 #define QLANG_IO_Q_S3_H
