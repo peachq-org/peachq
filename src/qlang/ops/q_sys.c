@@ -72,10 +72,12 @@
 #include "qlang/q_registry.h" /* q_str_text_bytes / q_str_charv_out — charv text accessors */
 #include "qlang/q_registry_internal.h" /* q_exit_wrap + the q_type_* atom helpers */
 #ifndef RAY_OS_WINDOWS
-#include <sys/wait.h>        /* waitpid / WIFEXITED / WEXITSTATUS — shell-capture status */
+#include <sys/wait.h>        /* waitpid / waitid / WIFEXITED / WEXITSTATUS — shell-capture status */
 #ifndef __EMSCRIPTEN__
 #include <spawn.h>           /* posix_spawn — the shell-capture child */
 #include <errno.h>
+#include <signal.h>          /* kill — a stopped shell's process group */
+#include <time.h>            /* nanosleep — the shell wait's slices */
 #ifdef __linux__
 #include <sys/mman.h>        /* memfd_create */
 #endif
@@ -213,6 +215,7 @@ void q_sys_exit(int code) {
  * them without touching them.  `.z.ts` keeps its value. */
 void q_sys_forked(void) {
     g_forked = 1;
+    q_eval_deadline_forked();
     ray_pool_t* pool = ray_pool_get();
     if (pool) { pool->n_active = 0; pool->n_workers = 0; }
     g_timer_ms = 0;
@@ -975,7 +978,9 @@ bool q_sys_utc_offset_secs(int64_t* secs) {
     return true;
 }
 
-/* `\T` — client execution timeout in seconds (syscmds.md#t-timeout): stored and reported, not yet enforced. */
+/* `\T` — client execution timeout in seconds (syscmds.md#t-timeout), a deadline on each client callback (q_ctx.c). */
+int32_t q_sys_client_timeout_s(void) { return g_timeout_s; }
+
 static ray_t* h_T(const char* arg, size_t alen) {
     if (alen == 0) return ray_i32(g_timeout_s);
     int64_t v;
@@ -1147,6 +1152,28 @@ static int sh_capture_fd(void) {
     return h;
 }
 
+static int sh_exited(pid_t pid) {
+    siginfo_t si;
+    si.si_pid = 0;
+    return waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == pid;
+}
+
+/* Reap the shell, checking the interrupt at least every 50 ms; a stop signals `group` (-pid, or pid when the shell
+ * shares q's group), SIGTERM and then SIGKILL, and answers 0 once the shell is reaped.  Otherwise waitpid's answer. */
+static pid_t sh_wait(pid_t pid, pid_t group, int* status) {
+    for (long ns = 100000;; ns = ns < 50000000 ? ns * 2 : 50000000) {
+        pid_t r = waitpid(pid, status, WNOHANG);
+        if (r != 0 && !(r < 0 && errno == EINTR)) return r;
+        if (q_eval_stop_pending) break;
+        nanosleep(&(struct timespec){ 0, ns }, NULL);
+    }
+    kill(group, SIGTERM);
+    for (int k = 0; k < 20 && !sh_exited(pid); k++) nanosleep(&(struct timespec){ 0, 10000000 }, NULL);
+    kill(group, SIGKILL);   /* the unreaped shell still holds its pid, so neither signal can reach a stranger */
+    while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
+    return 0;
+}
+
 /* kdb appends its capture redirect (`cmd > tmpout`, ref/system.md), so it is the LAST redirect and wins over one
  * inside cmd.  Ours is `>&9`, fd 9 the capture file as fd 1 is, read up to its size once the shell has exited:
  * nothing waits for the file's other holders, such as a background job. */
@@ -1160,22 +1187,30 @@ static ray_t* sh_run(const char* cmd, sh_buf_t* b) {
     pid_t  pid = -1;
     int    rc  = ENOMEM;
     posix_spawn_file_actions_t fa;
+    posix_spawnattr_t          at;
+    /* its own group, so a stop reaches what the shell started; a terminal's reader keeps q's, or it would stop on SIGTTIN */
+    int own = !isatty(STDIN_FILENO);
     if (w && (rc = posix_spawn_file_actions_init(&fa)) == 0) {
         memcpy(w, cmd, cl);
         memcpy(w + cl, tail, sizeof tail);
         char  sh[] = "sh", c[] = "-c";
         char* argv[] = {sh, c, w, NULL};
-        if ((rc = posix_spawn_file_actions_adddup2(&fa, fd, 1)) == 0
-            && (rc = posix_spawn_file_actions_adddup2(&fa, fd, 9)) == 0)
-            rc = posix_spawn(&pid, "/bin/sh", &fa, NULL, argv, environ);
+        if ((rc = posix_spawnattr_init(&at)) == 0) {
+            if ((rc = posix_spawn_file_actions_adddup2(&fa, fd, 1)) == 0
+                && (rc = posix_spawn_file_actions_adddup2(&fa, fd, 9)) == 0
+                && (rc = posix_spawnattr_setflags(&at, own ? POSIX_SPAWN_SETPGROUP : 0)) == 0
+                && (rc = posix_spawnattr_setpgroup(&at, 0)) == 0)
+                rc = posix_spawn(&pid, "/bin/sh", &fa, &at, argv, environ);
+            posix_spawnattr_destroy(&at);
+        }
         posix_spawn_file_actions_destroy(&fa);
     }
     free(w);
     if (rc != 0) { close(fd); return q_err(rc == ENOMEM ? QE_OOM : QE_OS); }
 
     int   status = 0;
-    pid_t r;
-    while ((r = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+    pid_t r = sh_wait(pid, own ? -pid : pid, &status);
+    if (r == 0) { close(fd); return q_err(QE_STOP); }
     /* No status (another reaper took the child, e.g. SIGCHLD ignored): an unproven success is 'os. */
     if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) { close(fd); return q_err(QE_OS); }
 

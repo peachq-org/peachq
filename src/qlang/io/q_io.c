@@ -49,6 +49,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>         /* fdopendir — the tree delete's walk */
+#include <poll.h>           /* poll — the evaluator's fifo read waits in slices */
 #endif
 #ifndef O_BINARY
 #define O_BINARY 0          /* only Windows has a text mode to opt out of */
@@ -319,6 +320,22 @@ int q_io_write_fd(int fd, const void* bytes, size_t n) {
 
 ssize_t q_io_read_fd(int fd, void* buf, size_t n) {
     ssize_t r;
+#ifndef RAY_OS_WINDOWS
+    /* a deadline sends no signal, so the evaluator's wait is sliced; a pump thread's read keeps blocking.  The read
+     * itself, not poll, tells data from EOF: poll never wakes on a fifo no writer has opened yet. */
+    int fl = q_eval_active() ? fcntl(fd, F_GETFL) : -1;
+    if (fl >= 0 && !(fl & O_NONBLOCK) && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        while ((r = read(fd, buf, n)) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (q_eval_stop_pending) { errno = EINTR; break; }
+            poll(&p, 1, 100);
+        }
+        int e = errno;
+        fcntl(fd, F_SETFL, fl);
+        errno = e;
+        return r;
+    }
+#endif
     do r = read(fd, buf, n);
     while (r < 0 && errno == EINTR && !q_eval_stop_pending);
     return r;

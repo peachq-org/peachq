@@ -46,7 +46,8 @@ int q_ctx_run_file(const char* path, FILE* out, FILE* err, ray_t** esig);
  * load in progress (else stdout/stderr).  An error suspends into the debugger as at the console, `nested` (the
  * transcript's following `q))` lines, their prompts stripped) being what it reads; they are spent, or the
  * suspension ends, before the call returns.  x `::` is a transcript opening at `q))`: nothing to run, the lines are
- * echoed.  `.pq.i.qcmd` applies it per `q)` line.  Bound by `.pq.load_natives`pq`. */
+ * echoed.  `.pq.i.qcmd` applies it per `q)` line.  Also `.pq.i.timeoutRun[dur;f;args]`, the deadline under
+ * `.pq.timeoutRun`.  Bound by `.pq.load_natives`pq`. */
 void q_ctx_pq_register(void);
 
 /* The error a load ANSWERS with, from a run's return and esig: the eval abort's

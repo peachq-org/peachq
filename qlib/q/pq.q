@@ -156,6 +156,18 @@
 / @eg .pq.profile[+;2 3]
 .pq.profile:{[f;args] .pq.i.profile[f;args]}
 
+/ Apply f . args under a deadline: once dur passes, signal 'stop, as Ctrl-C would, until the call has unwound.
+/ @param dur (timespan|second|minute|time|int|long) The time allowed; an integer is milliseconds, as \t; 0 is no deadline.
+/ @param f (any) The callable or value to apply.
+/ @param args (any) List, vector or table. Enlist a single argument.
+/ @return (any) The result of Apply; f's own error passes through unchanged.
+/ @throws stop When dur passes first, even if f traps the 'stop.
+/ @throws domain When dur is negative or null.
+/ @throws type When dur is not one of the types above.
+/ @eg .pq.timeoutRun[1000;+;2 3]
+/ @eg @[.pq.timeoutRun[100;{while[1b]}];enlist (::);{x}]
+.pq.timeoutRun:{[dur;f;args] .pq.i.timeoutRun[dur;f;args]}
+
 / Open (or re-point) `:pq:q:alias on another q process, the same call as hopen (`:pq:q:alias;arg); answers that symbol.
 / @param arg (any) what hopen takes (port, `::5000, `:host:port:user:pass, (conn;timeout) ...), or a `conn`timeout dict
 .pq.hopen_q:{[alias;arg] hopen (`$":pq:q:",string alias;arg)};
