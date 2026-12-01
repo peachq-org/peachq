@@ -82,7 +82,12 @@ qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
     .qunit.expectedPath:.pkg.getPath `:test/expected;
     system "c 2000 2000";
     r:.qunit.runTests `include`exclude#o;
-    r uj ([] status:(count bad)#`error; name:bad; msg:"load: ",/:e where 0<count each e)};
+    if[0=count bad; :r];
+    r:r uj ([] status:(count bad)#`error; name:bad; msg:"load: ",/:e where 0<count each e);
+    / runTests printed its verdict before the load failures were rows, so the last word counts them
+    -1 "failed to load: "," " sv 1_'string bad;
+    -1 .qunit.verdict r;
+    r};
 
 / What a run is worth to its caller, the place a run's results are handled once it ends.
 / @param r (table) as returned by .pkg.qunit

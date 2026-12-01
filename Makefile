@@ -297,6 +297,8 @@ FMT_DEPS = $(FMT_OBJ:.o=.d) $(WIN_FMT_OBJ:.o=.d)
 
 $(Q_TARGET): $(LIB_OBJ) $(Q_MAIN_OBJ) $(RE2_LIB) $(FMT_LIB) tools/kapi.syms
 	$(CC) $(CFLAGS) -o $@ $(LIB_OBJ) $(Q_MAIN_OBJ) $(LIBS) $(LDFLAGS) $(KAPI_EXPORTS)
+	@# libduckdb beside the binary, where q looks for it (as a release ships it), so no environment is needed
+	@[ -z "$(PEACHQ_DUCKDB_LIB)" ] || [ -e $(dir $@)libduckdb.so ] || ln -s "$(PEACHQ_DUCKDB_LIB)" $(dir $@)libduckdb.so
 
 # --- Windows cross-build (mingw-w64): make win --------------------------------
 # RAY_OS_WINDOWS on the command line because some files test it before the
