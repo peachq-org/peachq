@@ -1,6 +1,6 @@
 / A linter for q source.  It reads the text with .pq.syntax and runs none of it but the literal-only parts of
 / built-in operators that LITERAL_ERROR evaluates, and type checks on literals, under reval.  Rules carry KX QLint's
-/ IDs, but PARAM_TYPE_MISMATCH, qStudio's, and the hazard rules (valid q you probably did not mean), SYNTAX,
+/ IDs, but PARAM_TYPE_MISMATCH, qStudio's, the hazard rules (valid q you probably did not mean), the style rules, SYNTAX,
 / LITERAL_ERROR and TYPED_PARAM_ERROR, which are peachq's.  A comment "@qlintsuppress
 / RULE(n)" silences RULE on its own line and the n below it, a bare RULE silences it in the whole file and the rule all
 / matches every rule.  A statement that does not parse reports only that: SYNTAX, or ASSIGN_RESERVED_WORD for an
@@ -14,10 +14,13 @@
     ([] rule:`SYNTAX`ASSIGN_RESERVED_WORD`LITERAL_ERROR`COND_EVENARGS`TOO_MANY_ARGUMENTS`UNUSED_VAR`DEPRECATED_DATETIME,
             `UNUSED_PARAM`NOT_FILE_SYMBOL`TIME_OF_DAY_COMPARE`COND_TWO_ARG_IF`NESTED_LAMBDA_OUTER_READ`WHERE_SELF_COMPARE,
             `UNDECLARED_VAR`DUPLICATE_COLUMN`TRAP_EAGER_CALL`COND_SAME_BRANCHES`EMPTY_IF`ENGINE_UNSUPPORTED,
-            `MALFORMED_SUPPRESSION`PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE;
+            `MALFORMED_SUPPRESSION`PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE`FOREIGN_DEFINE`PATTERN_ASSIGN,
+            `BACKSLASH_COMMAND`DEFINITION_SEMICOLON`BLANK_LINE`SHORT_NAME`LAMBDA_LAYOUT`LINE_LENGTH`INTERNAL`UNUSED_INTERNAL,
+            `SINGLE_CALLER_INTERNAL`LONG_FUNCTION;
         severity:`error`error`error`error`error`warning`warning`info`warning`warning`warning`warning`warning`warning,
-            `warning`warning`warning`warning`info`warning`error`error`error;
-        on:11111110111110111111110b;
+            `warning`warning`warning`warning`info`warning`error`error`error`info`info`info`info`info`info`info`warning`warning`warning,
+            `info`info;
+        on:11111110111110111111110000000000000b;
         summary:("code q cannot parse";
             "an assignment to a reserved word, such as cos:12";
             "literal-only code that signals an error whenever it runs";
@@ -40,7 +43,19 @@
             "an @qlintsuppress comment that suppresses nothing, or less than it says";
             "a literal argument, or a pattern assignment's literal, that fails a type-checked parameter or pattern";
             "code over a function's typed parameters that signals 'type whatever their values";
-            "a reference to a member of a known namespace that nothing defines"))};
+            "a reference to a member of a known namespace that nothing defines";
+            "style: a top-level definition outside the namespace its file is named for";
+            "style: a pattern assignment, (a;b):x";
+            "style: a \\ command, \\d .a, where system \"d .a\" is meant";
+            "style: a top-level statement that does not end in ;";
+            "style: a multi-line statement with no blank line between it and the next";
+            "style: a parameter or local of one letter but d and t, or a named x, y or z";
+            "style: a one-line function past column 119, or a multi-line one with a statement beside another or its {[";
+            "a line longer than the limit (120 characters a warning, 180 an error, set in lint.config)";
+            "a reference to a name in another namespace's i or c sub-namespace";
+            "an .i. function defined and never referenced";
+            "an .i. function referenced once: a helper with one caller is a local of that caller";
+            "a function whose body is over 20 lines"))};
 
 / What one rule finds and why it matters.  A rule .lint.rules[] does not list signals, saying whether it is a KX
 / QLint rule peachq lacks.
@@ -56,7 +71,9 @@
 .lint.i.WHY:(`SYNTAX`ASSIGN_RESERVED_WORD`LITERAL_ERROR`COND_EVENARGS`UNUSED_PARAM`UNUSED_VAR`DEPRECATED_DATETIME,
     `TOO_MANY_ARGUMENTS`NOT_FILE_SYMBOL`TIME_OF_DAY_COMPARE`COND_TWO_ARG_IF`NESTED_LAMBDA_OUTER_READ`WHERE_SELF_COMPARE,
     `UNDECLARED_VAR`DUPLICATE_COLUMN`TRAP_EAGER_CALL`COND_SAME_BRANCHES`EMPTY_IF`ENGINE_UNSUPPORTED`MALFORMED_SUPPRESSION,
-    `PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE)!(
+    `PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE`FOREIGN_DEFINE`PATTERN_ASSIGN`BACKSLASH_COMMAND,
+    `DEFINITION_SEMICOLON`BLANK_LINE`SHORT_NAME`LAMBDA_LAYOUT`LINE_LENGTH`INTERNAL`UNUSED_INTERNAL`SINGLE_CALLER_INTERNAL,
+    `LONG_FUNCTION)!(
     "The statement is not valid q: an unclosed bracket or string, a closing bracket with nothing to close, or a ",
         "form q does not accept, such as a k-style unary (a:+1).  The finding is where reading stopped, or for an ",
         "unclosed bracket the one left open: a closer alone on its line (a ; or a comment may follow), lined up with ",
@@ -152,7 +169,43 @@
         ".z callback a user may define (.z.pg, .z.ts).  Never judged: a namespace the project only writes into from a ",
         "function, one it also assigns whole (its members may come from the value), a name in the globals option, and a ",
         "name in a string.  A name under \\d .a is .a.name, as q reads it, never the root's; an undotted name is ",
-        "UNDECLARED_VAR's.  Lint a file with the others that define its namespaces, or their members are missing.");
+        "UNDECLARED_VAR's.  Lint a file with the others that define its namespaces, or their members are missing.";
+    "Style, off by default.  A file's namespace is its file name: a.q defines .a and the names under it (.a.b, .a.b.c), ",
+        "and fooTest.q, under system \"d .fooTest\", defines .fooTest.testX.  A name assigned outside any function and ",
+        "outside that namespace, in the root or another namespace (.ab.f in a.q too), is reported, so a reader finds a ",
+        "definition by its name.  A function's :: or set at run time is not a definition.  Text with no file is not judged.";
+    "Style, off by default.  A pattern assignment, (a;b):x, ([k:d]):x or (flip [a;b]):t (basics/pattern.md), assigns ",
+        "several names, or checks a value, in one statement.  Assign each name in a statement of its own.  A typed ",
+        "parameter, {[a:`j] a}, is a signature, not an assignment, and is not reported.";
+    "Style, off by default.  A line starting \\d .a or \\l f.q is a system command that a script runs but q does not ",
+        "when the file's text arrives over IPC or through value, so the file means something else there.  Write ",
+        "system \"d .a\".  A lone \\, which ends the script or a block comment, is not a command.";
+    "Style, off by default.  A top-level statement, .a.f:{[n] 2*n} or .a.LIMIT:10, ends in ; so the file loads when ",
+        "its text is sent over IPC, where a statement without one runs into the next.  The ; inside a function, ",
+        "{a;b;}, is the function's own (it returns nothing) and is never reported.";
+    "Style, off by default.  A statement written over several lines, a long function, has a blank line between it ",
+        "and the statement before and after it, so each definition reads as a block; a comment line is not blank.  ",
+        "Statements of one line need none.";
+    "Style, off by default.  A parameter or local of one letter says nothing of what it holds: name it.  d for a ",
+        "dictionary and t for a table are kept.  x, y and z are the implicit arguments of a small anonymous function, ",
+        "{x+1} each l, so one named in a signature, {[x] ...}, is reported too.  A qSQL column is not a local.";
+    "Style, off by default.  A function stays on one line only while that line is short: one ending at column 120 or ",
+        "later is reported.  A function over several lines puts each statement on a line of its own, and none on the ",
+        "line of its {[...]: both are reported.  Every function is judged, a nested one too.";
+    "A line longer than the limit, in characters: over 120 a warning (or the severity lint.config sets), over 180 an ",
+        "error.  Teams disagree on line length, so both are parameters: LINE_LENGTH : true {\"soft\": 140, \"hard\": 200} ",
+        "in a lint.config sets them for its folder, and opts`params sets them for one call.";
+    "A reference to an internal name of another module: one in its i sub-namespace, a function only it uses, or ",
+        "its c sub-namespace, one C binds for it.  Call its public API, or make the name public if others are meant to ",
+        "call it.  A file's namespace is its file name, as for FOREIGN_DEFINE, and names under it are its own.  Off by ",
+        "default; text with no file is not judged.";
+    "A function in an i sub-namespace that no file linted with it names but its definition: dead ",
+        "code.  A name read only as a symbol or in a string, or called from C, is reported too: suppress it with the ",
+        "reason.  Off by default.";
+    "Info, off by default.  A function under an .i. sub-namespace named once besides its definition: a helper with ",
+        "exactly one caller belongs inside that caller, as a local.";
+    "Info, off by default.  A function whose body runs over 20 lines, the lines after the one its { is on: break it ",
+        "into functions.");
 
 / The findings for q source text, one row each, by position, judged by kdb's grammar whatever the session's \classic
 / (a trailing qSQL comma is SYNTAX).  line and col are 1-based, col counts bytes, and endline/endcol name the last byte
@@ -185,21 +238,25 @@
 / @eg .lint.run["f:{[a;b] a}";(enlist `UNUSED_PARAM)!enlist 1b]
 / @eg .lint.run["a:$[1b;2;0b;3]";(enlist `COND_EVENARGS)!enlist `warning]
 / @eg .lint.run["f:{g x}";`UNDECLARED_VAR`globals`positions!(1b;enlist `g;`utf16)]
-.lint.run:{[target;opts] .lint.i.run[target;opts;::]};
+.lint.run:{[target;opts] .lint.i.run[target;opts;::;`]};
 
-/ .lint.run with the project's index, its globals and uses tables (.lint.i.index), or (::) for those of the texts it lints.
-.lint.i.run:{[target;opts;index]
+/ .lint.run with the project's index, its globals and uses tables (.lint.i.index), or (::) for those of the texts it
+/ lints, and file, the path source text stands for (` for none).
+.lint.i.run:{[target;opts;index;file]
     defaults:exec rule!severity from .lint.rules[];
     apply:.lint.i.apply defaults;
     opts:$[opts~(::); ()!(); opts];
     ctx:.lint.i.options[key defaults;opts];
     opts:(key[opts] inter key defaults)#opts;
     sev:.lint.i.enabled opts;
-    if[type[target] in -10 10h; :first .lint.i.texts[enlist (),target;enlist sev;ctx;index]];
+    if[type[target] in -10 10h; :first .lint.i.texts[enlist (),target;enlist `file`params!(file;ctx`params);enlist sev;ctx;index]];
     files:.lint.i.files .lint.i.existing target;
-    settings:{[apply;sev;opts;c] apply[apply[sev;c];opts]}[apply;sev;opts] each .lint.i.configs files;
-    found:{[f;t] update file:f from t}'[files;.lint.i.texts[{"c"$read1 x} each files;settings;ctx;index]];
-    `file xcols raze (enlist update file:`symbol$() from first .lint.i.texts[enlist "";enlist sev;ctx;index]),found};
+    configs:.lint.i.configs files;
+    settings:{[apply;sev;opts;c] apply[apply[sev;`params _ c];opts]}[apply;sev;opts] each configs;
+    each_file:{[ctx;f;c] `file`params!(f;.lint.i.params_of .lint.i.join[c;(enlist `params)!enlist ctx`params])}[ctx]'[files;configs];
+    found:{[f;t] update file:f from t}'[files;.lint.i.texts[{"c"$read1 x} each files;each_file;settings;ctx;index]];
+    none:enlist `file`params!(`;ctx`params);
+    `file xcols raze (enlist update file:`symbol$() from first .lint.i.texts[enlist "";none;enlist sev;ctx;index]),found};
 
 / rule!severity of the rules opts runs: those on by default, with opts' settings (rule!setting) over them.
 .lint.i.enabled:{[opts]
@@ -215,16 +272,19 @@
     if[not all {$[-1h=type x; 1b; -11h=type x; x in `error`warning`info; 0b]} each v; '`domain];
     (key[o] where v~\:0b) _ sev,((key[o] where v~\:1b)#defaults),(key[o] where -11h=type each v)#o};
 
-/ The options opts sets beside its rules, checked, as positions!encoding and globals!names; a key that is neither gets
-/ one notice naming it.
+/ The options opts sets beside its rules, checked, as positions!encoding, globals!names and params!rule!params (each
+/ as .lint.i.bad_params allows); a key that is none of them gets one notice naming it.
 .lint.i.options:{[rules;opts]
-    unknown:key[opts] except rules,`positions`globals;
+    unknown:key[opts] except rules,`positions`globals`params;
     if[count unknown; -2 "lint: ignoring ",(", " sv string unknown),": not a rule .lint.rules[] lists"];
-    o:(`positions`globals!(`utf8;`symbol$())),(key[opts] inter `positions`globals)#opts;
+    o:(`positions`globals`params!(`utf8;`symbol$();()!())),(key[opts] inter `positions`globals`params)#opts;
     if[not $[-11h=type o`positions; o[`positions] in `utf8`utf16; 0b]; '`domain];
     names:(),o`globals;
     if[not (11h=type names) or names~(); '`domain];
-    @[o;`globals;:;`symbol$names]};
+    params:o`params;
+    if[not 99h=type params; '`domain];
+    if[count[params] and any 0<count each .lint.i.bad_params'[key params;value params]; '`domain];
+    @[o;`globals`params;:;(`symbol$names;{"j"$x} each params)]};
 
 / The q -lint command line, answering its exit code: args are the words after q, paths and -format text|json|sarif,
 / or -help (--help, -h) for the usage.  Findings and the asked-for usage print to stdout; a notice, or a usage error
@@ -300,12 +360,14 @@
     r};
 
 / Per source, its findings.  The sources one call lints are one project, or index is one (.lint.i.index): a global any
-/ file defines is defined for all (.lint.i.project).
-.lint.i.texts:{[srcs;sevs;ctx;index]
-    .lint.i.classic[{[srcs;sevs;ctx;index]
+/ file defines is defined for all (.lint.i.project).  Per source, its own adds the rules' ctx`file (` for text) and
+/ ctx`params, its lint.config chain's under opts'.
+.lint.i.texts:{[srcs;owns;sevs;ctx;index]
+    .lint.i.classic[{[srcs;owns;sevs;ctx;index]
         if[index~(::); index:.lint.i.facts srcs];
         ctx,:.lint.i.project[index;ctx`globals];
-        .lint.i.judge[;;ctx]'[srcs;sevs]};(srcs;sevs;ctx;index)]};
+        {[ctx;src;own;sev] .lint.i.judge[src;sev;ctx,own]}[ctx]'[srcs;owns;sevs]};
+        (srcs;owns;sevs;ctx;index)]};
 
 / The globals and uses tables of the index of srcs (.lint.i.index), file the place of each source, without the
 / outline the editor's queries need, and uses only its dotted names, all .lint.i.project reads: a dotted name is
@@ -316,8 +378,14 @@
         n:(.lint.i.parsed src)`nodes;
         dotted:where n[`kind]=`name;
         dotted@:where ("." in/: n[`text] dotted) and not n[`phrase][dotted] or n[`column] dotted;
-        (update file:at from .lint.i.globals n;([] name:.lint.i.full_names[n;dotted]; file:at))}'[til count srcs;srcs];
-    `globals`uses!(raze rows[;0];raze rows[;1])};
+        (update file:at from .lint.i.globals n;([] name:.lint.i.full_names[n;dotted]; file:at);
+            update file:at from .lint.i.named n)}'[til count srcs;srcs];
+    `globals`uses`named!(raze rows[;0];raze rows[;1];raze rows[;2])};
+
+/ Every dotted name a file writes, in full by \d, a qSQL phrase's too: a dotted name is never a column.
+.lint.i.named:{[nodes]
+    dotted:where (nodes[`kind]=`name) and "." in/: nodes`text;
+    ([] name:.lint.i.full_names[nodes;dotted])};
 
 / What the project defines, for every rule that resolves a name: defined, each name of globals (a .lint.i.globals row
 / per name a file defines) and of names, the globals option; known, those and every namespace above one
@@ -349,8 +417,11 @@
     files_in:{[space;t] g:group space each t`name; (`symbol$key g)!`long${count distinct x} each t[`file] value g}[space];
     spaces@:where (0^files_in[lacking] spaces)<=files_in[fn] spaces;
     roots:distinct {`$"." sv 2#"." vs string x} each defined where "."=first each string defined;
-    `defined`known`members`spaces`provided!(defined;known;exec distinct name from globals where how=`member;
-        spaces;.lint.i.namespaces[] except roots except .lint.i.KDB_SPACES)};
+    fns:count each group exec name from globals where how=`fn;
+    fns:(key[fns] where {("."=first x) and `i in `$2_-1_"." vs x} each string key fns)#fns;
+    reads:(`symbol$key fns)!"j"$((count each group index[`named]`name) key fns)-value fns;
+    `defined`known`members`spaces`provided`reads!(defined;known;exec distinct name from globals where how=`member;
+        spaces;.lint.i.namespaces[] except roots except .lint.i.KDB_SPACES;0|0^reads)};
 
 / Per name, the global it resolves to, as q binds it: full, its name in full by the \d context it is written in
 / (.lint.i.full_names), word as written, known the project's names and the namespaces above them (.lint.i.project).  A
@@ -369,7 +440,8 @@
 / a dictionary of tables, each led by a file column.  texts ([] file; text; open; broken), open set while an editor
 / holds the file (.lint.ws.set), broken while its text has a syntax error; globals ([] file; name; how), a row per
 / global it defines (.lint.i.globals, the one definition law); defs, its .pq.outline definitions, at and to the byte span of
-/ each name; uses ([] file; name; word; start; end), every name it reads or writes as a global (.lint.i.uses).
+/ each name; uses ([] file; name; word; start; end), every name it reads or writes as a global (.lint.i.uses); named
+/ ([] file; name), every dotted name it writes (.lint.i.named).
 / .lint.i.index_put replaces each path's rows; .lint.i.index_drop deletes them.
 .lint.i.index:{[paths;texts] .lint.i.index_put[0#/:.lint.i.index_rows[enlist `;enlist ""];paths;texts]};
 .lint.i.index_put:{[index;paths;texts] $[count paths; .lint.i.index_drop[index;paths],'.lint.i.index_rows[paths;texts]; index]};
@@ -384,8 +456,9 @@
         uses:.lint.i.uses nodes;
         defs:(.pq.i.outline_of[src;syn`nodes])`defs;
         at:(0,1+where src="\n")[defs[`nameline]-1]+defs[`namecol]-1;
-        `texts`globals`defs`uses!(([] text:enlist src; open:0b; broken:0<count syn`errors); .lint.i.globals nodes;
-            update at, to:at^(exec start!end from nodes where kind=`name) at from defs; uses)} each x};enlist texts];
+        `texts`globals`defs`uses`named!(([] text:enlist src; open:0b; broken:0<count syn`errors); .lint.i.globals nodes;
+            update at, to:at^(exec start!end from nodes where kind=`name) at from defs; uses; .lint.i.named nodes)} each x};
+        enlist texts];
     keyed:{[path;r] {[path;t] `file xcols update file:path from t}[path] each r}'[paths;rows];
     key[first keyed]!raze each flip value each keyed};
 
@@ -430,31 +503,33 @@
 
 .lint.i.judge:{[src;sev;ctx]
     on:key sev;
+    ctx[`src]:src;
     parsed:.lint.i.parsed src;
     syn:parsed`syntax;
     ls:0,1+where src="\n";
     nodes:parsed`nodes;
     reserved:$[`ASSIGN_RESERVED_WORD in on; `ASSIGN_RESERVED_WORD; `SYNTAX];
-    errs:select start, end, rule:`SYNTAX, msg from syn`errors;
+    errs:select start, end, rule:`SYNTAX, msg, severity:` from syn`errors;
     errs:update rule:reserved from errs where msg~\:"'assign";
     errs:update msg:.lint.i.syntax_msg[src]'[start;end;msg] from errs;
     errs:update rule:`ENGINE_UNSUPPORTED, msg:.lint.i.nyi_msg[src]'[start;end;msg] from errs where msg~\:"'nyi";
     errs:update start:.lint.i.left_open[src;ls;nodes;errs] from errs;
-    found:raze (enlist 0#errs),{[nodes;ctx;check] check[nodes;ctx]}[nodes;ctx] each .lint.i.checks on inter key .lint.i.checks;
+    leveled:{$[`severity in cols x; x; update severity:` from x]};
+    found:raze (enlist 0#errs),{[leveled;nodes;ctx;check] leveled check[nodes;ctx]}[leveled;nodes;ctx] each .lint.i.checks on inter key .lint.i.checks;
     top:asc exec start from nodes where parent=-1;
     found:errs,found where not (top bin found`start) in top bin errs`start;
     span:{x[`start]+4294967296*x`end};
     found:found where not (found[`rule]=`LITERAL_ERROR) and span[found] in span select from found where rule=`TOO_MANY_ARGUMENTS;
     found:found where not (found[`rule]=`UNDECLARED_VAR) and span[found] in span select from found where rule=`UNDEFINED_REFERENCE;
     tags:.lint.i.tags[src;nodes];
-    found,:.lint.i.malformed tags;
+    found,:leveled .lint.i.malformed tags;
     found:found where (found[`rule] in on) and not .lint.i.suppressed[ls;tags;found];
     last_byte:found[`start]|found[`end]-1;
     units:"j"$$[`utf16=ctx`positions; .lint.i.utf16 src; til 1+count src];
     from:ls ls bin found`start;
     to:ls ls bin last_byte;
     `line`col xasc ([] line:1+ls bin found`start; col:1+units[found`start]-units from; endline:1+ls bin last_byte;
-        endcol:units[1+last_byte]-units to; rule:found`rule; severity:sev found`rule; msg:found`msg)};
+        endcol:units[1+last_byte]-units to; rule:found`rule; severity:(sev found`rule)^found`severity; msg:found`msg)};
 
 / ENGINE_UNSUPPORTED's message: 'nyi is peachq's own refusal, of a statement kdb's grammar may well accept.
 .lint.i.nyi_msg:{[src;start;end;msg]
@@ -507,7 +582,9 @@
 / never match, and only the whole name is a use: b.c is a global path.
 .lint.i.checks:(`LITERAL_ERROR`COND_EVENARGS`UNUSED_PARAM`UNUSED_VAR`DEPRECATED_DATETIME`TOO_MANY_ARGUMENTS,
     `NOT_FILE_SYMBOL`TIME_OF_DAY_COMPARE`COND_TWO_ARG_IF`NESTED_LAMBDA_OUTER_READ`WHERE_SELF_COMPARE`UNDECLARED_VAR,
-    `DUPLICATE_COLUMN`TRAP_EAGER_CALL`COND_SAME_BRANCHES`EMPTY_IF`PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE)!(
+    `DUPLICATE_COLUMN`TRAP_EAGER_CALL`COND_SAME_BRANCHES`EMPTY_IF`PARAM_TYPE_MISMATCH`TYPED_PARAM_ERROR`UNDEFINED_REFERENCE,
+    `FOREIGN_DEFINE`PATTERN_ASSIGN`BACKSLASH_COMMAND`DEFINITION_SEMICOLON`BLANK_LINE`SHORT_NAME`LAMBDA_LAYOUT,
+    `LINE_LENGTH`INTERNAL`UNUSED_INTERNAL`SINGLE_CALLER_INTERNAL`LONG_FUNCTION)!(
     {[nodes;ctx]
         pieces:.lint.i.pieces nodes;
         text:.lint.i.span_text[nodes;pieces];
@@ -556,7 +633,19 @@
     {[nodes;ctx] .lint.i.empty_if nodes};
     {[nodes;ctx] .lint.i.param_type[nodes;ctx]};
     {[nodes;ctx] .lint.i.typed_param_error nodes};
-    {[nodes;ctx] .lint.i.undefined[nodes;ctx]});
+    {[nodes;ctx] .lint.i.undefined[nodes;ctx]};
+    {[nodes;ctx] .lint.i.foreign_define[nodes;ctx`file]};
+    {[nodes;ctx] .lint.i.pattern_assign nodes};
+    {[nodes;ctx] .lint.i.backslash nodes};
+    {[nodes;ctx] .lint.i.definition_semicolon nodes};
+    {[nodes;ctx] .lint.i.blank_line[nodes;ctx`src]};
+    {[nodes;ctx] .lint.i.short_name nodes};
+    {[nodes;ctx] .lint.i.lambda_layout[nodes;ctx`src]};
+    {[nodes;ctx] .lint.i.line_length[ctx`src;.lint.i.PARAMS[`LINE_LENGTH],$[`LINE_LENGTH in key ctx`params; ctx[`params]`LINE_LENGTH; ()!()]]};
+    {[nodes;ctx] .lint.i.internal[nodes;ctx`file]};
+    {[nodes;ctx] .lint.i.internal_reads[nodes;ctx`reads;0;`UNUSED_INTERNAL]};
+    {[nodes;ctx] .lint.i.internal_reads[nodes;ctx`reads;1;`SINGLE_CALLER_INTERNAL]};
+    {[nodes;ctx] .lint.i.long_function[nodes;ctx`src]});
 
 / Per piece of pieces, the error folding its text signals, "" for none, innermost first: a piece holding one that
 / failed or answered past a million items or in magnitude never runs, so a finding is the innermost one and til floor
@@ -874,14 +963,170 @@
 / Per node of ids, the name it gives in full, by the \d context of its top-level statement: f under \d .a is .a.f.
 .lint.i.full_names:{[nodes;ids]
     p:nodes`parent;
-    cmds:where nodes[`kind]=`cmd;
-    if[count cmds; cmds@:where nodes[`text][cmds] like "\\d *"];
-    if[not count cmds; :`$nodes[`text] ids];
+    switches:.lint.i.switches nodes;
+    if[not count switches; :`$nodes[`text] ids];
     top:{[p;r] ?[-1=p r; r; p r]}[p]/[ids];
-    ctx:{$[x~enlist "."; ""; x]} each {first " " vs trim 2_x} each nodes[`text] cmds;
-    at:nodes[`start][cmds] bin nodes[`start] top;
-    ctx:(ctx,enlist "") ?[at<0; count cmds; at];
+    at:switches[`at] bin nodes[`start] top;
+    ctx:(switches[`context],enlist "") ?[at<0; count switches; at];
     `${$[("."=first y) or 0=count x; y; x,".",y]}'[ctx;nodes[`text] ids]};
+
+/ The context switches of a file, ([] at; context) by position: \\d .a, and system "d .a" as a top-level statement of
+/ its own, at the byte where each starts; context the namespace, "" for the root.
+.lint.i.switches:{[nodes]
+    k:nodes`kind;
+    t:nodes`text;
+    right:nodes`right;
+    cmds:where (k=`cmd) and t like "\\d *";
+    sys:where (k=`name) and (t~\:"system") and null nodes`left;
+    sys@:where (`str=k right sys) and (t[right sys] like "\"d *\"") and null right right sys;
+    sys@:where -1=nodes[`parent] nodes[`parent] nodes[`parent] sys;
+    words:(2_/:t cmds),{2_-1_1_x} each t right sys;
+    context:{$[x~enlist "."; ""; x]} each {first " " vs trim x} each words;
+    `at xasc ([] at:nodes[`start] cmds,sys; context:context)};
+
+/ A file's namespace, .a for a.q.
+.lint.i.file_space:{[file] ".",first "." vs string .path.name file};
+
+/ Whether name, a string in full, is namespace space or under it.
+.lint.i.owns:{[space;name] (space~count[space]#name) and (count[space]=count name) or "."=name count space};
+
+/ The names assigned outside any function (.lint.i.targets), a column aside.
+.lint.i.top_defs:{[nodes] where nodes[`target] and (nodes[`scope]<0) and not nodes`column};
+
+/ FOREIGN_DEFINE: a name assigned outside any function, in full by its context, that is not its file's namespace nor
+/ under it.  Text with no file is not judged.
+.lint.i.foreign_define:{[nodes;file]
+    if[null file; :.lint.i.finding[nodes;`FOREIGN_DEFINE;`long$();`long$();()]];
+    space:.lint.i.file_space file;
+    defs:.lint.i.top_defs nodes;
+    full:string .lint.i.full_names[nodes;defs];
+    own:.lint.i.owns[space] each full;
+    at:defs where not own;
+    .lint.i.finding[nodes;`FOREIGN_DEFINE;at;at;(full where not own),\:" is defined outside ",space,", its file's namespace"]};
+
+/ PATTERN_ASSIGN: a paren assigned with :, the target of a pattern (basics/pattern.md).
+.lint.i.pattern_assign:{[nodes]
+    at:where (nodes[`kind]=`paren) and nodes[`text][nodes`right]~\:enlist ":";
+    .lint.i.finding[nodes;`PATTERN_ASSIGN;at;nodes[`right] at;count[at]#enlist "a pattern assignment: assign each name on its own"]};
+
+/ BACKSLASH_COMMAND: every \\ command; a lone \\ is a comment node.
+.lint.i.backslash:{[nodes]
+    at:where nodes[`kind]=`cmd;
+    .lint.i.finding[nodes;`BACKSLASH_COMMAND;at;at;{x," is a \\ command: write system \"",(1_x),"\""} each nodes[`text] at]};
+
+/ DEFINITION_SEMICOLON: a top-level statement whose last expression holds code, so no ; ends it.
+.lint.i.definition_semicolon:{[nodes]
+    exprs:where (nodes[`kind]=`expr) and -1=nodes[`parent] nodes`parent;
+    last_expr:exprs last each group nodes[`parent] exprs;
+    code:distinct nodes[`parent] where nodes[`kind]<>`comment;
+    at:last_expr where last_expr in code;
+    .lint.i.finding[nodes;`DEFINITION_SEMICOLON;at;at;count[at]#enlist "a top-level statement ends in ;, so the file loads over IPC"]};
+
+/ BLANK_LINE: of two top-level statements or commands in a row, one over several lines, with no blank line between
+/ them in src; the finding is the first line of the second.
+.lint.i.blank_line:{[nodes;src]
+    top:where (nodes[`parent]=-1) and nodes[`kind] in `stmt`cmd;
+    multi:"\n" in/: nodes[`text] top;
+    gaps:{[src;from;to] 1_-1_"\n" vs (to-from)#from _ src}[src]'[-1_nodes[`end] top;1_nodes[`start] top];
+    blank:{any {0=count trim x} each x} each gaps;
+    at:(1_top) where ((-1_multi) or 1_multi) and not blank;
+    starts:nodes[`start] at;
+    ([] start:starts; end:starts+{x?"\n"} each nodes[`text] at; rule:`BLANK_LINE;
+        msg:count[at]#enlist "a blank line goes between a multi-line statement and the next")};
+
+/ SHORT_NAME: the first naming of each parameter and local of one letter in its lambda, but d and t.
+.lint.i.short_name:{[nodes]
+    k:nodes`kind;
+    t:nodes`text;
+    scope:nodes`scope;
+    names:where (k=`name) and (1=count each t) and not (first each t) in "dt";
+    names@:where (`params=k scope names) or nodes[`target][names] and (`lambda=k scope names) and not nodes[`column] names;
+    lambda:?[`params=k scope names; nodes[`parent] scope names; scope names];
+    names:names first each value group .lint.i.scoped[lambda;t names];
+    msg:{$[x in "xyz"; x," is named: x, y and z are the implicit arguments of a small anonymous function";
+        x," is one letter: name it for what it holds (d and t are kept)"]} each first each t names;
+    .lint.i.finding[nodes;`SHORT_NAME;names;names;msg]};
+
+/ LAMBDA_LAYOUT: a one-line lambda, not inside another, ending at character column 120 or later; and in a multi-line
+/ lambda, a statement whose first token is on the line of the lambda's { or of the statement before it.
+.lint.i.lambda_layout:{[nodes;src]
+    k:nodes`kind;
+    lambdas:where k=`lambda;
+    multi:"\n" in/: nodes[`text] lambdas;
+    outer:nodes[`scope] lambdas;
+    alone:(outer<0) or "\n" in/: nodes[`text] 0|outer;
+    one:lambdas where alone and not multi;
+    ls:0,1+where src="\n";
+    ends:nodes[`end] one;
+    long:one where 120<="j"${[src;from;to] .lint.i.chars from _ to#src}[src]'[ls ls bin ends-1;ends];
+    code:where k<>`comment;
+    kids:{x y}[code] each group nodes[`parent] code;
+    stmts:where (k=`expr) and nodes[`parent] in lambdas where multi;
+    stmts@:where stmts in key kids;
+    first_at:{[nodes;kids;s] min nodes[`start] kids s}[nodes;kids] each stmts;
+    stmts@:iasc first_at;
+    line:ls bin first_at iasc first_at;
+    lambda:nodes[`parent] stmts;
+    opening:line=ls bin nodes[`start] lambda;
+    beside:(lambda=prev lambda) and line=prev line;
+    msgs:("a function this long goes over several lines, one statement each";
+        "a statement on the line of the function's {[...]: start it on the next line";
+        "a second statement on this line: one statement per line in a function over several lines");
+    at:long,(stmts where opening),stmts where beside and not opening;
+    ([] start:nodes[`start] at; end:nodes[`end] at; rule:`LAMBDA_LAYOUT;
+        msg:msgs (count[long]#0),(sum[opening]#1),sum[beside and not opening]#2)};
+
+/ The characters of UTF-8 text s: every byte but a continuation byte.
+.lint.i.chars:{[s] sum not s within "\200\277"};
+
+/ LINE_LENGTH: each line of src longer than limits`soft or limits`hard characters, from its first character past
+/ either; one longer than limits`hard is an error whatever the rule's severity.
+.lint.i.line_length:{[src;limits]
+    ls:0,1+where src="\n";
+    lines:{$["\r"=last x; -1_x; x]} each "\n" vs src;
+    n:.lint.i.chars each lines;
+    wide:where n>min limits`soft`hard;
+    hard:n[wide]>limits`hard;
+    soft:n[wide]>limits`soft;
+    first_over:?[hard and soft; min limits`soft`hard; ?[hard; limits`hard; limits`soft]];
+    from:ls[wide]+{[l;c] (where not l within "\200\277") c}'[lines wide;first_over];
+    ([] start:from; end:ls[wide]+count each lines wide; rule:`LINE_LENGTH;
+        msg:{[n;limit] "this line is ",string[n]," characters, over ",string limit}'[n wide;?[hard;limits`hard;limits`soft]];
+        severity:?[hard;`error;`])};
+
+/ INTERNAL: a name, in full by its context, internal to a namespace that is not its file's nor under it, .ns for
+/ .ns.i.f or .ns.c.f; a top-level definition is FOREIGN_DEFINE's.  Text with no file is not judged.
+.lint.i.internal:{[nodes;file]
+    if[null file; :.lint.i.finding[nodes;`INTERNAL;`long$();`long$();()]];
+    space:.lint.i.file_space file;
+    names:(where nodes[`kind]=`name) except .lint.i.top_defs nodes;
+    full:string .lint.i.full_names[nodes;names];
+    owner:{[name]
+        parts:"." vs name;
+        at:first where (`$2_-1_parts) in `i`c;
+        $[("."=first name) and not null at; "." sv (2+at)#parts; ""]} each full;
+    hit:where (0<count each owner) and not .lint.i.owns[space] each owner;
+    .lint.i.finding[nodes;`INTERNAL;names hit;names hit;{x," is internal to ",y,": call its public API"}'[full hit;owner hit]]};
+
+/ UNUSED_INTERNAL (times 0) and SINGLE_CALLER_INTERNAL (times 1): a lambda this file assigns at top level to an .i.
+/ name the project names that many times besides its definitions (reads, .lint.i.project).
+.lint.i.internal_reads:{[nodes;reads;times;rule]
+    defs:.lint.i.top_defs nodes;
+    defs@:where `lambda=nodes[`kind] nodes[`right] nodes[`right] defs;
+    full:.lint.i.full_names[nodes;defs];
+    hit:where (full in key reads) and times=reads full;
+    msg:$[times=0; " is never referenced"; " is referenced once: make it a local of its caller"];
+    .lint.i.finding[nodes;rule;defs hit;defs hit;(string full hit),\:msg]};
+
+/ LONG_FUNCTION: a lambda whose body runs over 20 lines after the line of its {; the finding is that line.
+.lint.i.long_function:{[nodes;src]
+    ls:0,1+where src="\n";
+    lambdas:where nodes[`kind]=`lambda;
+    body:(ls bin nodes[`end][lambdas]-1)-ls bin nodes[`start] lambdas;
+    hit:where body>20;
+    starts:nodes[`start] lambdas hit;
+    ([] start:starts; end:starts+{x?"\n"} each nodes[`text] lambdas hit; rule:`LONG_FUNCTION;
+        msg:{"this function's body is ",string[x]," lines; 20 is the ceiling"} each body hit)};
 
 / Per head, whether it names a local of its lambda: a parameter, x y z, or a name the lambda assigns (.lint.i.targets).
 .lint.i.local_calls:{[nodes;head]
@@ -1161,8 +1406,7 @@
     args:nodes[`parent] nodes[`parent] alone;
     amend_syms:alone where (`args=k args) and t[nodes[`left] args] in (enlist "@";enlist ".";enlist "!";"set";"upsert";"insert");
     syms:distinct raze {`$1_"`" vs x} each t set_syms,amend_syms;
-    contexts:{first " " vs trim 2_x} each t where (k=`cmd) and t like "\\d *";
-    contexts:contexts except enlist enlist ".";
+    contexts:(.lint.i.switches nodes)[`context] except enlist "";
     syms,`$raze {[s;c] (c,"."),/:string s}[syms] each contexts};
 
 / The names a file may define where lint cannot see the assignment: names, every symbol naming a member (`.a.b, which
@@ -1297,8 +1541,8 @@
 .lint.i.own_names:{[nodes;names;full;defs]
     t:nodes`text;
     space:{[s] `$"." sv 2#"." vs string s};
-    contexts:`${first " " vs trim 2_x} each t where (nodes[`kind]=`cmd) and t like "\\d *";
-    spaces:distinct space each (defs where (string defs) like ".*"),contexts except `.;
+    contexts:`$(.lint.i.switches nodes)[`context] except enlist "";
+    spaces:distinct space each (defs where (string defs) like ".*"),contexts;
     unique:distinct full;
     of:(unique!space each unique) full;
     ?[(string full) like ".*"; (of in spaces) and 2<count each string of; not "." in/: t names]};
@@ -1731,7 +1975,15 @@
     ([] start:tags[`at] bad; end:?["b"$r[bad;1]; tags[`then_end] bad; tags[`word_end] bad]; rule:`MALFORMED_SUPPRESSION;
         msg:r[bad;0])};
 
-.lint.i.files:{[paths] raze {$[.fs.isdir x; {.path.join (x;y)}[x] each .fs.walk[x;"*.q"]; enlist x]} each (),.path.path paths};
+.lint.i.files:{[paths] raze {$[.fs.isdir x; .lint.i.walk x; enlist x]} each (),.path.path paths};
+
+/ The .q files under folder dir, at any depth.  An entry that is neither a file nor a folder lint can read (a dangling
+/ link, a folder it may not open) is skipped with a notice on stderr.
+.lint.i.walk:{[dir]
+    raze {[p]
+        kind:@[{$[.fs.isdir x; `dir; .fs.isfile x; `file; `none]};p;`none];
+        if[kind=`none; -2 "lint: skipping ",.path.string[p],": not a file or a folder lint can read"; :`symbol$()];
+        $[kind=`dir; .lint.i.walk p; p like "*.q"; enlist p; `symbol$()]} each ` sv/: dir,/:key dir};
 
 / Per file, the lint.config paths that apply to it, outermost first: its folder and each folder above, up to the nearest
 / holding .git (a repository or worktree root), else the filesystem root.
@@ -1752,17 +2004,19 @@
     present:{x where .fs.isfile x} distinct raze chain;
     .lint.i.merge[present!.lint.i.config each present;chain]};
 
-/ Per chain of lint.config paths, outermost first, rule!setting from the settings (path!rule!setting) of each path in
-/ it, a nearer file's line winning for a rule both set.  A path settings lacks is skipped; a rule .lint.rules[] does not
+/ Per chain of lint.config paths, outermost first, rule!setting and params from the settings (path!rule!setting) of
+/ each path in it, a nearer file's line winning for a rule, or a parameter, both set.  A path settings lacks is skipped; a rule .lint.rules[] does not
 / list is dropped.
 .lint.i.merge:{[settings;chains]
     known:exec rule from .lint.rules[];
     {[known;settings;c]
-        merged:(()!()),/settings c where c in key settings;
-        (key[merged] inter known)#merged}[known;settings] each chains};
+        merged:.lint.i.join/[()!();settings c where c in key settings];
+        $[`params in key merged; @[;`params;{[known;p] (key[p] inter known)#p}[known]]; ::]
+            (key[merged] inter known,`params)#merged}[known;settings] each chains};
 
-/ One lint.config as rule!setting, each line KX's "RULE : true|false[, severity][ {params}]".  A line it cannot read,
-/ and a {params} object, which it does not apply, get a notice on stderr naming the file and line.
+/ One lint.config as rule!setting, each line KX's "RULE : true|false[, severity][ {params}]", and params, rule!params,
+/ for a rule .lint.i.PARAMS lists, from a JSON object of its parameters.  A line it cannot read, and parameters it
+/ cannot apply, get a notice on stderr naming the file and line.
 .lint.i.config:{[f]
     setting:{[f;n;l]
         l:trim @[l;where l in "\t\r";:;" "];
@@ -1775,10 +2029,38 @@
         if[(colon=count head) or (not (`$first v) in `true`false) or (1<count level) or not all level in `error`warning`info;
             -2 f,":",string[n],": not a lint.config setting; ignored";
             :()!()];
-        if[brace<count l; -2 f,":",string[n],": rule parameters are not supported; ignored"];
-        (enlist `$trim colon#head)!enlist $["false"~first v; 0b; count level; first level; 1b]}[f];
+        rule:`$trim colon#head;
+        found:(enlist rule)!enlist $["false"~first v; 0b; count level; first level; 1b];
+        if[brace=count l; :found];
+        given:@[.j.k;brace _ l;::];
+        bad:.lint.i.bad_params[rule;given];
+        if[count bad; -2 f,":",string[n],": ",bad,"; ignored"; :found];
+        found,(enlist `params)!enlist (enlist rule)!enlist "j"$given}[f];
     lines:read0 hsym `$f;
-    (()!()),/setting'[1+til count lines;lines]};
+    .lint.i.join/[()!();setting'[1+til count lines;lines]]};
+
+/ Each rule's parameters and their defaults.
+.lint.i.PARAMS:(enlist `LINE_LENGTH)!enlist `soft`hard!120 180;
+
+/ Why params cannot be rule's parameters, or "" when they can: a dictionary of numbers 0 or more, each a parameter
+/ .lint.i.PARAMS lists for rule.
+.lint.i.bad_params:{[rule;params]
+    if[not rule in key .lint.i.PARAMS; :string[rule]," takes no parameters"];
+    if[not 99h=type params; :"parameters are a JSON object, such as {\"soft\": 140}"];
+    unknown:key[params] except key .lint.i.PARAMS rule;
+    if[count unknown; :string[rule]," has no parameter ",", " sv string unknown];
+    $[all ((type each value params) in -5 -6 -7 -9h) and 0<=value params; ""; "a parameter is a number, 0 or more"]};
+
+/ Settings a with settings b over them, rule!setting and params: b's parameters over a's, one by one.
+.lint.i.join:{[a;b]
+    params:.lint.i.params_of;
+    both:{[pa;pb] r:distinct key[pa],key pb; r!{[pa;pb;r] $[r in key pa; pa r; ()!()],$[r in key pb; pb r; ()!()]}[pa;pb] each r};
+    joined:both[params a;params b];
+    $[count joined; ((`params _ a),`params _ b),(enlist `params)!enlist joined; (`params _ a),`params _ b]};
+
+/ The params of settings, rule!params, none when it has none.
+.lint.i.params_of:{[settings] $[`params in key settings; settings`params; ()!()]};
+
 
 / The text report: file:line:col: severity RULE msg per finding, then the count by severity.
 .lint.i.report:{[found;file_count]
@@ -1866,7 +2148,7 @@
 / @eg .lint.ws.lint[`:a.q;::]
 .lint.ws.lint:{[path;opts]
     index:.lint.ws.i.index[];
-    .lint.i.run[.lint.ws.i.text[index;hsym path];opts;index]};
+    .lint.i.run[.lint.ws.i.text[index;hsym path];opts;index;hsym path]};
 
 / path's definitions: the rows of .pq.outline's defs, with the byte span of each definition (start, end) and of its
 / name (at, to), and its signature, f[x:`j; y] for a function, else name / kind.  While its text has a syntax error
@@ -2030,7 +2312,8 @@
     facts:{[paths;index]
         g:select file, name, how from index[`globals] where file in paths;
         read:distinct select file, name from index[`uses] where file in paths;
-        g,update how:`read from read where "."=first each string name}[paths];
+        counts:0!select how:`$string count i by file, name from index[`named] where file in paths, name like "*.i.*";
+        g,(update how:`read from read where "."=first each string name),counts}[paths];
     before:facts index;
     `.lint.ws.i.Index set index:f index;
     after:facts index;
