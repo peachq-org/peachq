@@ -13,7 +13,7 @@
 #include "qlang/base/q_type.h"
 #include "qlang/q_env.h"
 #include "core/ipc.h"
-#include "lang/env.h"       /* ray_fn_unary — the .pq.i.conns native */
+#include "lang/env.h"       /* ray_fn_unary — the .pq.c.conns native */
 #include "lang/eval.h"      /* RAY_FN_NONE */
 #include "table/sym.h"      /* ray_sym_intern / _runtime, RAY_SYM_W64 */
 #include <rayforce.h>
@@ -358,7 +358,7 @@ ray_t* q_conn_bang38(ray_t* y) {
 static ray_t* pq_conns_fn(ray_t* x) { (void)x; return q_conn_table(); }
 
 void q_conn_pq_register(void) {
-    static const char nm[] = ".pq.i.conns";
+    static const char nm[] = ".pq.c.conns";
     ray_t* obj = ray_fn_unary(nm, RAY_FN_NONE, pq_conns_fn);
     q_env_bind_native(nm, obj, 1);
     ray_release(obj);

@@ -1,4 +1,4 @@
-/* io/q_crypto.c — the `.crypto.i.*` natives: digests, HMAC and random bytes from the platform's OpenSSL (libcrypto
+/* io/q_crypto.c — the `.crypto.c.*` natives: digests, HMAC and random bytes from the platform's OpenSSL (libcrypto
  * through q_openssl, never linked), answering what DuckDB's crypto extension answers for the same name and bytes;
  * ALGOS below is its name map, the output law is in .crypto. */
 #include "qlang/q_count.h"
@@ -114,7 +114,7 @@ static ray_t* crypto_hmac_one(ray_t* x, void* vctx) {
     return ray_vec_from_raw(RAY_BYTE_ONLY, out, olen);
 }
 
-/* [algo; key; x] — the key is ONE subject; x maps as .crypto.i.hash's does */
+/* [algo; key; x] — the key is ONE subject; x maps as .crypto.c.hash's does */
 static ray_t* crypto_hmac_fn(ray_t** args, int64_t n) {
     if (n != 3) return q_err(QE_RANK);
     if (crypto_load() != 1) return crypto_unavailable();
@@ -190,8 +190,8 @@ static void crypto_bind(const char* name, int rank, ray_vary_fn fn) {
 }
 
 void q_crypto_register(void) {
-    crypto_bind(".crypto.i.hash",      2, crypto_hash_fn);
-    crypto_bind(".crypto.i.hmac",      3, crypto_hmac_fn);
-    crypto_bind(".crypto.i.randbytes", 1, crypto_randbytes_fn);
-    crypto_bind(".crypto.i.algos",     1, crypto_algos_fn);
+    crypto_bind(".crypto.c.hash",      2, crypto_hash_fn);
+    crypto_bind(".crypto.c.hmac",      3, crypto_hmac_fn);
+    crypto_bind(".crypto.c.randbytes", 1, crypto_randbytes_fn);
+    crypto_bind(".crypto.c.algos",     1, crypto_algos_fn);
 }

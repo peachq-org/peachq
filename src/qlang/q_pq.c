@@ -16,34 +16,34 @@
 #include "qlang/ops/q_sys.h"   /* q_sys_load / _load_find — the `\l` loader and its search */
 #include "qlang/q_ctx.h"       /* q_ctx_run_src / _named_src / _run_abort — THE script seam */
 #include "qlang/q_prim.h"      /* q_str_subject_bytes — the set name, a symbol or a string */
-#include "qlang/io/q_duckdb.h" /* q_duckdb_register — the .duckdb.i.* natives */
-#include "qlang/io/q_conn.h"   /* q_conn_pq_register — the .pq.i.conns native */
-#include "qlang/io/q_provider.h" /* q_provider_pq_register — the .pq.i.load native */
-#include "qlang/q_console.h"   /* q_console_pq_register — the .pq.i.termsize native */
-#include "qlang/q_fmt.h"       /* q_fmt_pq_register — the .pq.i.facts native */
-#include "qlang/net/q_tls.h"   /* q_tls_pq_register — the .pq.i.tlsinfo native */
-#include "qlang/parse/q_syntax.h" /* q_syntax_pq_register — the .pq.i.syntax native */
-#include "qlang/parse/q_outline.h" /* q_outline_pq_register — the .pq.i.outline native */
-#include "qlang/io/q_csv.h"    /* q_csv_register — the .csv.i.* natives */
-#include "qlang/io/q_io.h"     /* q_io_fs_register — the .fs.i.rmtree native */
-#include "qlang/io/q_json.h"  /* q_json_register — the .j.i.* natives */
-#include "qlang/io/q_md.h"    /* q_md_register — the .md.i.* natives */
-#include "qlang/io/q_zip.h"    /* q_zip_register — the .zip.i.info native */
-#include "qlang/io/q_s3.h"     /* q_s3_register — the .s3.i.* natives */
-#include "qlang/io/q_ffi.h"    /* q_ffi_register — the .ffi.i.* natives */
-#include "qlang/io/q_termbox.h" /* q_termbox_register — the .termbox.i.* natives */
-#include "qlang/io/q_beep.h"    /* q_beep_register — the .termbox.i.beep native */
-#include "qlang/io/q_crypto.h" /* q_crypto_register — the .crypto.i.* natives */
-#include "qlang/io/q_kafka.h"  /* q_kafka_register — the .kafka.i.* natives */
-#include "qlang/ops/q_hash.h"  /* q_hash_register — the .hash.i.hash native */
-#include "qlang/ops/q_regex.h" /* q_regex_register — the .regexp.i.* natives */
-#include "qlang/ops/q_strfmt.h" /* q_strfmt_register — the .str.i.printf/.format natives */
-#include "qlang/ops/q_strns.h" /* q_strns_register — the .str.i.* strip natives */
+#include "qlang/io/q_duckdb.h" /* q_duckdb_register — the .duckdb.c.* natives */
+#include "qlang/io/q_conn.h"   /* q_conn_pq_register — the .pq.c.conns native */
+#include "qlang/io/q_provider.h" /* q_provider_pq_register — the .pq.c.load native */
+#include "qlang/q_console.h"   /* q_console_pq_register — the .pq.c.termsize native */
+#include "qlang/q_fmt.h"       /* q_fmt_pq_register — the .pq.c.facts native */
+#include "qlang/net/q_tls.h"   /* q_tls_pq_register — the .pq.c.tlsinfo native */
+#include "qlang/parse/q_syntax.h" /* q_syntax_pq_register — the .pq.c.syntax native */
+#include "qlang/parse/q_outline.h" /* q_outline_pq_register — the .pq.c.outline native */
+#include "qlang/io/q_csv.h"    /* q_csv_register — the .csv.c.* natives */
+#include "qlang/io/q_io.h"     /* q_io_fs_register — the .fs.c.rmtree native */
+#include "qlang/io/q_json.h"  /* q_json_register — the .j.c.* natives */
+#include "qlang/io/q_md.h"    /* q_md_register — the .md.c.* natives */
+#include "qlang/io/q_zip.h"    /* q_zip_register — the .zip.c.info native */
+#include "qlang/io/q_s3.h"     /* q_s3_register — the .s3.c.* natives */
+#include "qlang/io/q_ffi.h"    /* q_ffi_register — the .ffi.c.* natives */
+#include "qlang/io/q_termbox.h" /* q_termbox_register — the .termbox.c.* natives */
+#include "qlang/io/q_beep.h"    /* q_beep_register — the .termbox.c.beep native */
+#include "qlang/io/q_crypto.h" /* q_crypto_register — the .crypto.c.* natives */
+#include "qlang/io/q_kafka.h"  /* q_kafka_register — the .kafka.c.* natives */
+#include "qlang/ops/q_hash.h"  /* q_hash_register — the .hash.c.hash native */
+#include "qlang/ops/q_regex.h" /* q_regex_register — the .regexp.c.* natives */
+#include "qlang/ops/q_strfmt.h" /* q_strfmt_register — the .str.c.printf/.format natives */
+#include "qlang/ops/q_strns.h" /* q_strns_register — the .str.c.* strip natives */
 #include "qlang/lib_gen.h"     /* PEACHQ_LIB_FILES — the codegen'd bundle, one entry per file */
 #include "qlang/helpdb_gen.h"  /* PEACHQ_HELPDB_BOOTSTRAP — the codegen'd builtin help data */
 #include "qlang/q_env.h"       /* q_env_bind_native / q_env_ident_ok — the native bindings, a namespace name */
 #include "qlang/eval/q_profile.h"
-#include "qlang/eval/q_eval.h" /* q_eval_apply_ranks — the .pq.i.valence native */
+#include "qlang/eval/q_eval.h" /* q_eval_apply_ranks — the .pq.c.valence native */
 #include "lang/env.h"          /* ray_fn_unary — the native values */
 #include "core/pardbg.h"
 #include "lang/eval.h"         /* RAY_FN_NONE — no dispatch attrs on those values; the restricted and blocked modes */
@@ -65,7 +65,7 @@ static void pq_bind(const char* nm, ray_unary_fn fn) {
 
 /* The builtin help DATA, split from the always-on machinery (src/qlang/help.q).
  * FIRST HELP ACCESS is the only thing that brings it in (owner 2026-09-03): not
- * bare boot, and NOT `\l pq` — every reader door calls `.help.i.loaddb`, and the
+ * bare boot, and NOT `\l pq` — every reader door calls `.help.c.loaddb`, and the
  * once-per-runtime flag makes every call after the first free.  A FAILED load is
  * not a load — it stays retryable, because caching an abort would starve help for
  * the life of the runtime; RUNNING is its own state so a re-entrant call (which
@@ -85,7 +85,7 @@ static ray_t* pq_helpdb_fn(ray_t* x) {
     return RAY_NULL_OBJ;
 }
 
-void q_pq_helpdb_register(void) { pq_bind(".help.i.loaddb", pq_helpdb_fn); }
+void q_pq_helpdb_register(void) { pq_bind(".help.c.loaddb", pq_helpdb_fn); }
 
 /* The per-file load record: a file is LOADED once `\l pq/<file>.q` has run it (a failed run too: no retry); a MISS is a
  * namespace with no library file, remembered so a probed-for name costs its stats once until the search path moves; an
@@ -118,7 +118,7 @@ void q_pq_reset(void) {
 
 void q_pq_claim_ns(int64_t ns) { if (!pq_has(g_loaded, ns)) pq_note(&g_owned, ns); }
 
-/* `.pq.i.loaded[]` — the files the record holds as loaded, in load order */
+/* `.pq.c.loaded[]` — the files the record holds as loaded, in load order */
 static ray_t* pq_loaded_fn(ray_t* x) {
     (void)x;
     if (!g_loaded) return ray_sym_vec_new(RAY_SYM_W64, 1);
@@ -126,7 +126,7 @@ static ray_t* pq_loaded_fn(ray_t* x) {
     return g_loaded;
 }
 
-/* `.pq.dbg.par[]` — the morsel programme's knobs and counters, and the Each sites one direct call answered */
+/* `.pq.c.par[]` — the morsel programme's knobs and counters, and the Each sites one direct call answered */
 static ray_t* pq_dbg_par_fn(ray_t* x) {
     (void)x;
     static const char* const names[] = { "dispatches", "tasks", "parMin", "taskMorsels", "parked", "taskRows",
@@ -153,8 +153,8 @@ static ray_t* pq_dbg_par_fn(ray_t* x) {
 static void pq_set_pq(void)      { q_conn_pq_register(); q_provider_pq_register(); q_console_pq_register(); q_fmt_pq_register();
                                    q_ctx_pq_register(); q_tls_pq_register(); q_syntax_pq_register();
                                    q_outline_pq_register(); q_profile_pq_register();
-                                   pq_bind(".pq.i.loaded", pq_loaded_fn); pq_bind(".pq.i.valence", q_eval_apply_ranks);
-                                   pq_bind(".pq.dbg.par", pq_dbg_par_fn); }
+                                   pq_bind(".pq.c.loaded", pq_loaded_fn); pq_bind(".pq.c.valence", q_eval_apply_ranks);
+                                   pq_bind(".pq.c.par", pq_dbg_par_fn); }
 static void pq_set_str(void)     { q_strfmt_register(); q_strns_register(); }
 static void pq_set_termbox(void) { q_termbox_register(); q_beep_register(); }
 static const struct { const char* name; void (*bind)(void); } PQ_SETS[] = {

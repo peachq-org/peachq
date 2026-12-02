@@ -416,11 +416,11 @@
     update column:@[count[nodes]#0b;.lint.i.columns nodes;:;1b] from nodes};
 
 / `syntax`nodes!(.pq.syntax src; .lint.i.nodes) as kdb's grammar reads src, kept for the last src asked about under
-/ the parse state it was read in (.pq.i.parse_state), so the index, the rules and the requests about one version of a
+/ the parse state it was read in (.pq.c.parse_state), so the index, the rules and the requests about one version of a
 / document parse it once.
 .lint.i.parsed:{[src]
     .lint.i.classic[{[src]
-        state:.pq.i.parse_state[];
+        state:.pq.c.parse_state[];
         held:@[get;`.lint.i.Parsed;{[e] (::;::;::)}];
         if[(src~first held) and state~held 1; :last held];
         syn:.pq.syntax src;

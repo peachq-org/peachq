@@ -1,4 +1,4 @@
-/* io/q_kafka.c — the `.kafka.i.*` natives: the librdkafka clients behind a `:pq:kafka:` alias, a consumer and a
+/* io/q_kafka.c — the `.kafka.c.*` natives: the librdkafka clients behind a `:pq:kafka:` alias, a consumer and a
  * producer, each made on its first use.  The library is dlopen'd on first use (q_kafka_api.h is the whole surface):
  * PEACHQ_KAFKA_LIB, else $QHOME, beside `q`, then the system soname.  A client's queue writes one byte to a
  * socketpair when it goes non-empty; that fd is a poll selector, and its wake drains the queue into ONE table per
@@ -1231,22 +1231,22 @@ static void kfk_bind(const char* name, int rank, ray_vary_fn fn) {
 }
 
 void q_kafka_register(void) {
-    kfk_bind(".kafka.i.new",       3, kfk_new_fn);
-    kfk_bind(".kafka.i.destroy",   1, kfk_destroy_fn);
-    kfk_bind(".kafka.i.handle",    1, kfk_handle_fn);
-    kfk_bind(".kafka.i.version",   1, kfk_version_fn);
-    kfk_bind(".kafka.i.subscribe", 2, kfk_subscribe_fn);
-    kfk_bind(".kafka.i.produce",   4, kfk_produce_fn);
-    kfk_bind(".kafka.i.flush",     2, kfk_flush_fn);
-    kfk_bind(".kafka.i.drain",     2, kfk_drain_fn);
-    kfk_bind(".kafka.i.commit",    3, kfk_commit_fn);
-    kfk_bind(".kafka.i.assign",    2, kfk_assign_fn);
-    kfk_bind(".kafka.i.hold",      2, kfk_hold_fn);
-    kfk_bind(".kafka.i.resume",    2, kfk_resume_fn);
-    kfk_bind(".kafka.i.offsets",   1, kfk_offsets_fn);
-    kfk_bind(".kafka.i.metadata",  1, kfk_metadata_fn);
-    kfk_bind(".kafka.i.max_wake",  2, kfk_maxwake_fn);
-    kfk_bind(".kafka.i.watermarks", 2, kfk_watermarks_fn);
-    kfk_bind(".kafka.i.read",      6, kfk_read_fn);
-    kfk_bind(".kafka.i.rank",      1, kfk_rank_fn);
+    kfk_bind(".kafka.c.new",       3, kfk_new_fn);
+    kfk_bind(".kafka.c.destroy",   1, kfk_destroy_fn);
+    kfk_bind(".kafka.c.handle",    1, kfk_handle_fn);
+    kfk_bind(".kafka.c.version",   1, kfk_version_fn);
+    kfk_bind(".kafka.c.subscribe", 2, kfk_subscribe_fn);
+    kfk_bind(".kafka.c.produce",   4, kfk_produce_fn);
+    kfk_bind(".kafka.c.flush",     2, kfk_flush_fn);
+    kfk_bind(".kafka.c.drain",     2, kfk_drain_fn);
+    kfk_bind(".kafka.c.commit",    3, kfk_commit_fn);
+    kfk_bind(".kafka.c.assign",    2, kfk_assign_fn);
+    kfk_bind(".kafka.c.hold",      2, kfk_hold_fn);
+    kfk_bind(".kafka.c.resume",    2, kfk_resume_fn);
+    kfk_bind(".kafka.c.offsets",   1, kfk_offsets_fn);
+    kfk_bind(".kafka.c.metadata",  1, kfk_metadata_fn);
+    kfk_bind(".kafka.c.max_wake",  2, kfk_maxwake_fn);
+    kfk_bind(".kafka.c.watermarks", 2, kfk_watermarks_fn);
+    kfk_bind(".kafka.c.read",      6, kfk_read_fn);
+    kfk_bind(".kafka.c.rank",      1, kfk_rank_fn);
 }

@@ -7,7 +7,7 @@
 #include "qlang/net/q_gz.h"         /* q_gz_raw_* — method 8; q_gz_crc32 */
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_calendar.h"  /* the DOS stamp as a timestamp */
-#include "qlang/ops/q_table.h"      /* q_table_cols_from_accs — the .zip.i.info table */
+#include "qlang/ops/q_table.h"      /* q_table_cols_from_accs — the .zip.c.info table */
 #include "qlang/q_prim.h"           /* q_list_collapse, q_str_in */
 #include "qlang/q_env.h"            /* q_env_bind_native */
 #include "lang/env.h"               /* ray_fn_unary */
@@ -351,7 +351,7 @@ ray_t* q_zip_names(ray_t* arch, int64_t asize) {
     return bad;
 }
 
-/* ---- .zip.i.info: the central directory as a table ---- */
+/* ---- .zip.c.info: the central directory as a table ---- */
 
 static int64_t dos_stamp(uint16_t date, uint16_t time) {
     int64_t y = 1980 + (date >> 9), m = (date >> 5) & 15, d = date & 31;
@@ -411,7 +411,7 @@ static ray_t* zip_info_fn(ray_t* x) {
 }
 
 void q_zip_register(void) {
-    ray_t* f = ray_fn_unary(".zip.i.info", RAY_FN_NONE, zip_info_fn);
-    q_env_bind_native(".zip.i.info", f, 1);
+    ray_t* f = ray_fn_unary(".zip.c.info", RAY_FN_NONE, zip_info_fn);
+    q_env_bind_native(".zip.c.info", f, 1);
     ray_release(f);
 }

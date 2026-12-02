@@ -1,4 +1,4 @@
-/* ops/q_hash.c — the `.hash.i.hash[algo;seed;x]` native: the vendored xxHash, rapidhash and MurmurHash3 over the
+/* ops/q_hash.c — the `.hash.c.hash[algo;seed;x]` native: the vendored xxHash, rapidhash and MurmurHash3 over the
  * bytes of a string, byte vector or symbol, answering what DuckDB's hashfuncs extension answers for the same
  * bytes and seed (the result law is in .hash).  One native; an algorithm is a table row. */
 #include "qlang/q_count.h"
@@ -85,7 +85,7 @@ static ray_t* hash_fn(ray_t** args, int64_t n) {
 }
 
 void q_hash_register(void) {
-    ray_t* obj = ray_fn_vary(".hash.i.hash", RAY_FN_NONE, hash_fn);
-    q_env_bind_native(".hash.i.hash", obj, 3);
+    ray_t* obj = ray_fn_vary(".hash.c.hash", RAY_FN_NONE, hash_fn);
+    q_env_bind_native(".hash.c.hash", obj, 3);
     ray_release(obj);
 }

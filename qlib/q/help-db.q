@@ -4,7 +4,7 @@
 / own public names by hand.  Split out of src/qlang/help.q so the always-on
 / bootstrap carries the machinery and this file carries only data: FIRST HELP
 / ACCESS is the one thing that loads it (owner 2026-09-03): every reader door
-/ calls .help.i.loaddb and nothing else does.
+/ calls .help.c.loaddb and nothing else does.
 / >>> GENERATED from help-builtins.tsv by `python3 tools/gen-help-builtins.py`
 / >>> edit the TSV, rerun (it splices this block in place), commit both.
 .help.i.r[`abs;"abs -5 3 -2                         / 5 3 2                   take the magnitude, dropping the sign"]

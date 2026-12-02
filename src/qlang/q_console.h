@@ -44,7 +44,7 @@ bool q_console_color(bool tty);
 /* Is fd a terminal — what the OS calls a console, never merely a character device (Windows NUL is one). */
 bool q_console_isatty(int fd);
 
-/* `.pq`'s natives `.pq.i.termsize` and `.pq.i.cancolor`; and termsize again as `.help.i.termsize`, bound at boot. */
+/* `.pq`'s natives `.pq.c.termsize` and `.pq.c.cancolor`; and termsize again as `.help.c.termsize`, bound at boot. */
 void q_console_pq_register(void);
 void q_console_help_register(void);
 

@@ -28,7 +28,7 @@
 #include "qlang/net/q_http_client.h" /* the http half of the resource-read seam */
 #include "qlang/ops/q_sys.h"     /* q_sys_started_restricted / _blocked — the -u 1 and -b a process started with */
 #include "lang/eval.h"      /* ray_eval_get_restricted */
-#include "lang/env.h"       /* ray_fn_unary — the .fs.i.rmtree native */
+#include "lang/env.h"       /* ray_fn_unary — the .fs.c.rmtree native */
 #include "lang/internal.h"  /* ray_fs_list_fn — the quarry's sorted directory listing */
 #include "store/fileio.h"   /* ray_mkdir_p — the parent directories a write promises */
 #include "table/sym.h"      /* ray_sym_intern_runtime, ray_sym_vec_cell */
@@ -2150,7 +2150,7 @@ static ray_t* rmtree_path(const char* p) {
 }
 #endif
 
-/* `.fs.i.rmtree x` — delete the directory tree at the file symbol x and answer x; a link is removed, never followed */
+/* `.fs.c.rmtree x` — delete the directory tree at the file symbol x and answer x; a link is removed, never followed */
 static ray_t* rmtree_fn(ray_t* x) {
     if (q_io_locked()) return q_err(QE_ACCESS);
     ray_t* path = q_io_path_operand(x);
@@ -2173,7 +2173,7 @@ static ray_t* rmtree_fn(ray_t* x) {
 }
 
 void q_io_fs_register(void) {
-    ray_t* obj = ray_fn_unary(".fs.i.rmtree", RAY_FN_NONE, rmtree_fn);
-    q_env_bind_native(".fs.i.rmtree", obj, 1);
+    ray_t* obj = ray_fn_unary(".fs.c.rmtree", RAY_FN_NONE, rmtree_fn);
+    q_env_bind_native(".fs.c.rmtree", obj, 1);
     ray_release(obj);
 }

@@ -18,8 +18,8 @@
 #include "qlang/io/q_provider.h" /* a provider carrier displays as provider truth */
 #include "lang/format.h"   /* ray_fmt */
 #include "lang/eval.h"     /* ray_at_fn — dict/table element access */
-#include "lang/env.h"      /* ray_fn_unary — the .pq.i.facts native */
-#include "qlang/q_env.h"   /* q_env_bind_native — the .pq.i.facts native */
+#include "lang/env.h"      /* ray_fn_unary — the .pq.c.facts native */
+#include "qlang/q_env.h"   /* q_env_bind_native — the .pq.c.facts native */
 #include "lang/internal.h" /* is_collection — THE boxed-list-or-typed-vector predicate */
 #include "ops/hash.h"    /* ray_hash_bytes — pipe digest distinct keys */
 #include "core/types.h"  /* ray_elem_size — pipe digest */
@@ -1436,7 +1436,7 @@ static int qp_digest(qp_col* cs, int64_t nc, int64_t nr, int32_t cols,
     return lines[1][0] ? 2 : 1;
 }
 
-/* `.pq.i.facts[t]` — the digest's facts as q strings, one per column, uncapped
+/* `.pq.c.facts[t]` — the digest's facts as q strings, one per column, uncapped
  * and unwrapped: `.pq.summary` joins them, so a summary can never drift from
  * what the console digest says. */
 static ray_t* qp_facts_fn(ray_t* t) {
@@ -1467,8 +1467,8 @@ static void fmt_bind(const char* nm, ray_unary_fn fn) {
 }
 
 void q_fmt_pq_register(void) {
-    fmt_bind(".pq.i.facts", qp_facts_fn);
-    fmt_bind(".pq.i.render_modern", render_modern_fn);
+    fmt_bind(".pq.c.facts", qp_facts_fn);
+    fmt_bind(".pq.c.render_modern", render_modern_fn);
 }
 
 /* ---- render -------------------------------------------------------------- */

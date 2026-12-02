@@ -1,4 +1,4 @@
-/* q_strns — the `.str.i.*` strip natives behind `.str`'s Python-shaped
+/* q_strns — the `.str.c.*` strip natives behind `.str`'s Python-shaped
  * `.str` namespace.  In C because character scanning in q is slow and these
  * three are the hot ones; everything else in `.str` stays q.
  * The stripped set is Python's `str.strip()` default WHITESPACE, spelled
@@ -10,7 +10,7 @@
 #include "qlang/q_count.h"
 #include "qlang/ops/q_strns.h"
 #include "qlang/base/q_err.h"
-#include "qlang/q_env.h" /* q_env_bind_native — the .str.i.* bindings */
+#include "qlang/q_env.h" /* q_env_bind_native — the .str.c.* bindings */
 #include "qlang/q_prim.h" /* q_str_text_bytes — THE text-bytes accessor */
 #include "lang/env.h"    /* ray_fn_unary */
 #include "lang/eval.h"   /* RAY_FN_NONE */
@@ -46,7 +46,7 @@ static void strns_bind_fn(const char* name, ray_unary_fn fn) {
 }
 
 void q_strns_register(void) {
-    strns_bind_fn(".str.i.strip",  strns_strip_fn);
-    strns_bind_fn(".str.i.lstrip", strns_lstrip_fn);
-    strns_bind_fn(".str.i.rstrip", strns_rstrip_fn);
+    strns_bind_fn(".str.c.strip",  strns_strip_fn);
+    strns_bind_fn(".str.c.lstrip", strns_lstrip_fn);
+    strns_bind_fn(".str.c.rstrip", strns_rstrip_fn);
 }

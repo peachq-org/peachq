@@ -200,7 +200,7 @@ static ray_t *outline_fn(ray_t *x) {
 }
 
 void q_outline_pq_register(void) {
-    ray_t *f = ray_fn_unary(".pq.i.outline", RAY_FN_NONE, outline_fn);
-    q_env_bind_native(".pq.i.outline", f, 1);
+    ray_t *f = ray_fn_unary(".pq.c.outline", RAY_FN_NONE, outline_fn);
+    q_env_bind_native(".pq.c.outline", f, 1);
     ray_release(f);
 }

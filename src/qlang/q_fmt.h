@@ -52,7 +52,7 @@ ray_t* q_fmt_lines(ray_t* val, int64_t rows, int64_t cols);
 /* `.Q.s2` of a vector: one string per element, as its table cell shows it. */
 ray_t* q_fmt_cells(ray_t* vec);
 
-/* Bind `.pq.i.facts` (the pipe digest's per-column facts as strings) and `.pq.i.render_modern` for `\l pq`. */
+/* Bind `.pq.c.facts` (the pipe digest's per-column facts as strings) and `.pq.c.render_modern` for `\l pq`. */
 void q_fmt_pq_register(void);
 
 /* THE q float->text leaf (`\P`-honouring; NaN -> 0n/0Ne; wholes within the \P

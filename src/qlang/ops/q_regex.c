@@ -1,4 +1,4 @@
-/* q_regex — the RE2 verb surface: the `rlike` keyword and the `.regexp.i.*`
+/* q_regex — the RE2 verb surface: the `rlike` keyword and the `.regexp.c.*`
  * natives `.regexp` is written over.
  *
  * Regex verbs join the STRING-BOUNDARY exception catalogue beside like/ss/ssr
@@ -306,18 +306,18 @@ static void regex_bind_fn(const char* name, int rank, ray_vary_fn fn) {
 }
 
 void q_regex_register(void) {
-    regex_bind_fn(".regexp.i.test",        3, regex_test_fn);
-    regex_bind_fn(".regexp.i.extract",     2, regex_extract_fn);
-    regex_bind_fn(".regexp.i.groups",      2, regex_groups_fn);
-    regex_bind_fn(".regexp.i.groups_all",  2, regex_groups_all_fn);
-    regex_bind_fn(".regexp.i.extract_all", 2, regex_extract_all_fn);
-    regex_bind_fn(".regexp.i.split",       2, regex_split_fn);
-    regex_bind_fn(".regexp.i.replace",     4, regex_replace_fn);
-    regex_bind_fn(".regexp.i.escape",      1, regex_escape_fn);
+    regex_bind_fn(".regexp.c.test",        3, regex_test_fn);
+    regex_bind_fn(".regexp.c.extract",     2, regex_extract_fn);
+    regex_bind_fn(".regexp.c.groups",      2, regex_groups_fn);
+    regex_bind_fn(".regexp.c.groups_all",  2, regex_groups_all_fn);
+    regex_bind_fn(".regexp.c.extract_all", 2, regex_extract_all_fn);
+    regex_bind_fn(".regexp.c.split",       2, regex_split_fn);
+    regex_bind_fn(".regexp.c.replace",     4, regex_replace_fn);
+    regex_bind_fn(".regexp.c.escape",      1, regex_escape_fn);
     /* the pin as DATA, not a call: RE2 has no version string, so what we can
      * report is the DuckDB release the vendored tree came from */
     const char* pin = q_re2_pin();
     ray_t* v = ray_charv(pin, (int64_t)strlen(pin));
-    q_env_bind(ray_sym_intern(".regexp.version", 15), v);
+    q_env_bind(ray_sym_intern(".regexp.c.version", 17), v);
     ray_release(v);
 }

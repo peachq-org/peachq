@@ -1,4 +1,4 @@
-/* io/q_csv.c — the incremental CSV core: `.csv.i.read` / `.csv.i.info`, the C floor under `.csv`.
+/* io/q_csv.c — the incremental CSV core: `.csv.c.read` / `.csv.c.info`, the C floor under `.csv`.
  *
  * The core is bytes-in -> complete typed rows out + remainder carry: a feed appends to the carry, rows end
  * at an unquoted '\n' (RFC-4180 — a quoted field keeps its newlines, and may straddle any number of feeds),
@@ -26,7 +26,7 @@
 #include "qlang/io/q_loader.h"  /* the shared target seam: oracle + sink + the xcol rename */
 #include "qlang/io/q_io.h"      /* the resource-read seam: paths + the slice read */
 #include "qlang/parse/q_tok.h"  /* the Tok scanners — THE spelling owners the sniffer delegates to */
-#include "qlang/q_env.h"        /* q_env_bind_native — the .csv.i.* bindings */
+#include "qlang/q_env.h"        /* q_env_bind_native — the .csv.c.* bindings */
 #include "qlang/q_prim.h"       /* ct_t + the q_csv_* cell-parser seam defined here */
 #include "core/numparse.h"      /* ray_parse_i64/f64 */
 #include "lang/env.h"           /* ray_fn_vary */
@@ -1810,7 +1810,7 @@ static ray_t* csv_arg_val(ray_t* x) {
     return (x && x->type != RAY_NULL) ? x : NULL;  /* :: and elided read as default */
 }
 
-/* .csv.i.read[file;target;types;opts] */
+/* .csv.c.read[file;target;types;opts] */
 static ray_t* csv_read_fn(ray_t** args, int64_t n) {
     if (n != 4) return q_err(QE_RANK);
     csv_st st;
@@ -1853,7 +1853,7 @@ static ray_t* csv_read_fn(ray_t** args, int64_t n) {
     return bad ? bad : result;
 }
 
-/* .csv.i.info[file;opts] */
+/* .csv.c.info[file;opts] */
 static ray_t* csv_info_fn(ray_t** args, int64_t n) {
     if (n != 2) return q_err(QE_RANK);
     csv_st st;
@@ -1883,6 +1883,6 @@ static void csv_bind_fn(const char* name, int rank, ray_vary_fn fn) {
 }
 
 void q_csv_register(void) {
-    csv_bind_fn(".csv.i.read", 4, csv_read_fn);
-    csv_bind_fn(".csv.i.info", 2, csv_info_fn);
+    csv_bind_fn(".csv.c.read", 4, csv_read_fn);
+    csv_bind_fn(".csv.c.info", 2, csv_info_fn);
 }

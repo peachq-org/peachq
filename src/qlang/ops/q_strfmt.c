@@ -413,6 +413,6 @@ static void strfmt_bind_fn(const char* name, ray_unary_fn fn) {
 }
 
 void q_strfmt_register(void) {
-    strfmt_bind_fn(".str.i.printf", strfmt_printf_fn);
-    strfmt_bind_fn(".str.i.format", strfmt_format_fn);
+    strfmt_bind_fn(".str.c.printf", strfmt_printf_fn);
+    strfmt_bind_fn(".str.c.format", strfmt_format_fn);
 }

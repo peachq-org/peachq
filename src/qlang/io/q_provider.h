@@ -25,7 +25,7 @@ int64_t q_provider_register_internal(q_pq_kind kind, const char* alias, ray_t* t
 ray_err_t q_provider_link(int64_t qname, ray_t* car);
 ray_err_t q_provider_unlink(int64_t qname, ray_t* car);
 
-/* `\l` on a coordinate / .pq.i.load[h;tables]: .X.i.load names the tables, the host binds them at the root */
+/* `\l` on a coordinate / .pq.c.load[h;tables]: .X.i.load names the tables, the host binds them at the root */
 ray_t* q_provider_load(const char* s, size_t n, ray_t* tables);
 void   q_provider_pq_register(void);
 

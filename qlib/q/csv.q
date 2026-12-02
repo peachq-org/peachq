@@ -38,7 +38,7 @@
 / @eg .csv.read["sym,px\na,1.5\nb,2.5\n";::;(enlist `sym)!enlist "s";()!()]
 / @eg .csv.read["h\nx\n1\n2\n";::;::;(enlist `skip)!enlist 1]
 / @eg .csv.read["a\n1\n2\n";{[tblData;errData;misc] show count tblData};::;()!()]
-.csv.read:{[file;target;types;opts] .csv.i.read[file;target;types;opts]};
+.csv.read:{[file;target;types;opts] .csv.c.read[file;target;types;opts]};
 
 / The schema .csv.read would infer, as the dict its types argument takes, without loading the file.
 / Advisory "s" marks a low-cardinality text column .csv.read alone would keep as strings.  Only the sniff sample is read.
@@ -46,4 +46,4 @@
 / @return a dict of column name to type char
 / @eg .csv.info["a,b\n1,x\n";()!()]
 / @eg .csv.read["a,b\n1,x\n";::;.csv.info["a,b\n1,x\n";()!()];()!()]
-.csv.info:{[file;opts] .csv.i.info[file;opts]};
+.csv.info:{[file;opts] .csv.c.info[file;opts]};

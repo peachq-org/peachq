@@ -52,10 +52,10 @@ static void conn_bind(const char* name, const char* s, size_t n) {
 
 /* One text as one .pq.i.conn_call: two statements, the display and then the notice.  A quiet text displays nothing. */
 static int conn_call(const char* src, size_t n, const char* save, int last, int quiet) {
-    conn_bind(".pq.i.conn_src", src, n);
-    conn_bind(".pq.i.conn_file", save ? save : "", save ? strlen(save) : 0);
+    conn_bind(".pq.c.conn_src", src, n);
+    conn_bind(".pq.c.conn_file", save ? save : "", save ? strlen(save) : 0);
     char call[160];
-    snprintf(call, sizeof call, ".pq.i.conn_p:.pq.i.conn_call[.pq.i.conn_h;.pq.i.conn_src;.pq.i.conn_file;%db;%db]\n"
+    snprintf(call, sizeof call, ".pq.i.conn_p:.pq.i.conn_call[.pq.i.conn_h;.pq.c.conn_src;.pq.c.conn_file;%db;%db]\n"
                                 ".pq.i.conn_notice .pq.i.conn_p", last, quiet);
     return q_ctx_run_src(call, stdout, stderr, NULL) ? 1 : 0;
 }
@@ -167,8 +167,8 @@ static int conn_main(int argc, char** argv) {
     const char* qh = getenv("PEACHQ_QHIST");  /* set-but-empty is the off switch q cannot see through getenv */
     if (q_ctx_run_src("\\l pq", stdout, stderr, NULL) ||
         (qh && !*qh && q_ctx_run_src(".pq.i.QHIST:\"\"", stdout, stderr, NULL))) { rc = 1; goto done; }
-    conn_bind(".pq.i.conn_target", target, strlen(target));
-    if (q_ctx_run_src(".pq.i.conn_h:.pq.i.conn_open .pq.i.conn_target", stdout, stderr, NULL)) { rc = 2; goto done; }
+    conn_bind(".pq.c.conn_target", target, strlen(target));
+    if (q_ctx_run_src(".pq.i.conn_h:.pq.i.conn_open .pq.c.conn_target", stdout, stderr, NULL)) { rc = 2; goto done; }
 
     for (size_t i = 0; i < t.n && !rc; i++)
         rc = script && i == 0 ? conn_file(t.p[i], t.len[i], save, t.n == 1)

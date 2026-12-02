@@ -6,7 +6,7 @@
 #include "qlang/io/q_openssl.h" /* the libssl / libcrypto handles */
 #include "core/timer.h"      /* ray_time_now_ms — send/handshake deadlines */
 #include "table/sym.h"
-#include "qlang/q_env.h"     /* q_env_bind_native — the .pq.i.tlsinfo native */
+#include "qlang/q_env.h"     /* q_env_bind_native — the .pq.c.tlsinfo native */
 #include "lang/env.h"        /* ray_fn_unary */
 #include "lang/eval.h"       /* RAY_FN_NONE */
 #include <string.h>
@@ -670,7 +670,7 @@ ray_t* q_tls_conn_info(ray_sock_t fd) {
 
 static ray_t* charv_of(const char* s) { return ray_charv(s ? s : "", s ? (int64_t)strlen(s) : 0); }
 
-/* `.pq.i.tlsinfo[]` — what the NEXT client handshake will trust, and why the last one failed. */
+/* `.pq.c.tlsinfo[]` — what the NEXT client handshake will trust, and why the last one failed. */
 static ray_t* tlsinfo_fn(ray_t* x) {
     (void)x;
     static const int OVERRIDES[] = { CFG_CA_CERT_FILE, CFG_CA_CERT_PATH, CFG_VERIFY_SERVER };
@@ -711,7 +711,7 @@ static ray_t* tlsinfo_fn(ray_t* x) {
 }
 
 void q_tls_pq_register(void) {
-    ray_t* obj = ray_fn_unary(".pq.i.tlsinfo", RAY_FN_NONE, tlsinfo_fn);
-    q_env_bind_native(".pq.i.tlsinfo", obj, 1);
+    ray_t* obj = ray_fn_unary(".pq.c.tlsinfo", RAY_FN_NONE, tlsinfo_fn);
+    q_env_bind_native(".pq.c.tlsinfo", obj, 1);
     ray_release(obj);
 }

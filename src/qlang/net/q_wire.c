@@ -156,7 +156,7 @@ static size_t dl_name_len(const char* p, size_t n, int lib) {
     return i;
 }
 
-/* A library native is bound under a namespace path (`.ffi.i.bind`); a root name (`aj`, `show`, `parse`) is a q
+/* A library native is bound under a namespace path (`.ffi.c.bind`); a root name (`aj`, `show`, `parse`) is a q
  * keyword, which is the language rather than our library, so it never travels as a `pq` function (owner 2026-09-26). */
 static int dl_library_native(const char* p, size_t n) { return n > 1 && p[0] == '.'; }
 
