@@ -62,7 +62,9 @@
 
 .sql.i.INFIX:(`$("=";"<>";"<";">";"<=";">=";"+";"-";"*";"/";"%";"//";"||";"like";"not like";"ilike";"not ilike";"glob";
   "is distinct from";"is not distinct from"))!5 5 5 5 5 5 8 8 9 9 9 0N 0N 6 6 6 6 6 4 4;
+
 .sql.i.LEFT:`$'"+-*/%";
+
 / duckdb_keywords(): the reserved and type_function words, which an unquoted column name cannot be.
 .sql.i.RESERVED:`all`analyse`analyze`and`any`array`as`asc`asymmetric`both`case`cast`check`collate`column`constraint,
   `create`default`deferrable`desc`describe`distinct`do`else`end`except`false`fetch`for`foreign`from`group`having`in,
@@ -71,13 +73,16 @@
   `trailing`true`union`unique`unpivot`using`variadic`when`where`window`with`anti`asof`at`authorization`binary`by,
   `collation`columns`concurrently`cross`freeze`full`generated`glob`ilike`inner`is`isnull`join`left`like`map,
   `natural`notnull`outer`overlaps`positional`right`semi`similar`struct`tablesample`try_cast`tuple`unpack`verbose;
+
 .sql.i.TYPES:(`COMPARE_EQUAL`COMPARE_NOTEQUAL`COMPARE_LESSTHAN`COMPARE_GREATERTHAN`COMPARE_LESSTHANOREQUALTO,
   `COMPARE_GREATERTHANOREQUALTO`COMPARE_DISTINCT_FROM`COMPARE_NOT_DISTINCT_FROM`CONJUNCTION_AND`CONJUNCTION_OR,
   `OPERATOR_NOT`OPERATOR_IS_NULL`OPERATOR_IS_NOT_NULL`COMPARE_IN`OPERATOR_COALESCE`COMPARE_BETWEEN)!
   `$("=";"<>";"<";">";"<=";">=";"is distinct from";"is not distinct from";"and";"or";"not";"is null";"is not null";"in";
   "coalesce";"between");
+
 .sql.i.OPERATORS:(`$("+";"-";"*";"/";"%";"//";"||";"~~";"!~~";"~~*";"!~~*";"~~~"))!
   `$("+";"-";"*";"/";"%";"//";"||";"like";"not like";"ilike";"not ilike";"glob");
+
 .sql.i.HEADS:(key .sql.i.INFIX),`and`or`not`in`between`cast,`$("is null";"is not null");
 .sql.i.BASE:`class`type`query_location`query_location_length;
 
@@ -86,9 +91,12 @@
 .sql.i.only:{[d;ks] if[count b:(key d) except ks; .sql.i.no string first b]};
 .sql.i.sym:{[s] $[s~string v:`$s; v; .sql.i.no "blanks around ",s]};
 .sql.i.app:{[e] $[0h=.Q.c.lty e; 1b; 11h=type e; 1<count e; 0b]};
+
 .sql.i.quote:{[s]
   $[(not (`$lower s) in .sql.i.RESERVED) and (all s in .Q.an) and (first s) in .Q.a,.Q.A,"_"; s; "\"",ssr[s;"\"";"\"\""],"\""]};
+
 .sql.i.name:{[n] "." sv .sql.i.quote each "." vs string n};
+
 / The shortest text that reads back as the same float, with a point or an exponent so DuckDB keeps it a NUMERIC.
 .sql.i.float:{[f]
   if[(null f) or f in -0w 0w; '`domain];
@@ -105,7 +113,9 @@
   h:first e;
   $[h in `and`or; 1+h=`and; h=`not; 3; h in `$("is null";"is not null"); 4; h in `between`in; 6;
     (h in `$'"+-") and 2=count e; 10; h in key .sql.i.INFIX; .sql.i.INFIX h; 11]};
+
 .sql.i.sub:{[p;e] s:.sql.i.expr e; $[p<.sql.i.prec e; s; "(",s,")"]};
+
 .sql.i.expr:{[e]
   t:type e;
   if[e~(::); :"NULL"];
@@ -116,6 +126,7 @@
   if[11h=t; if[1=count e; :"'",ssr[string first e;"'";"''"],"'"]];
   if[not .sql.i.app[e] and -11h=type first e; '`type];
   .sql.i.apply e};
+
 .sql.i.apply:{[e]
   h:first e; a:1_e; n:count a; p:.sql.i.prec e;
   if[$[h in `and`or; n<2; h in `not,`$("is null";"is not null"); n<>1; h=`between; n<>3; h=`cast; n<>2; h=`in; n<2;
@@ -152,6 +163,7 @@
   b:$[`group_expressions in key n; by n; m 0];
   if[m[0] and 99h=type b; .sql.i.no "DISTINCT with GROUP BY"];
   (`sql;source n`from_table;w;b;.sql.i.columns n`select_list;m 1;m 2)};
+
 .sql.i.columns:{[sl]
   if[any "STAR"~/:{x`class} each sl; if[1<count sl; .sql.i.no "* beside other columns"]; .sql.i.only[first sl;.sql.i.BASE]; :()!()];
   e:{.sql.i.node (enlist `alias) _ x} each sl;
@@ -159,6 +171,7 @@
   r:.sql.i.expr each e;
   if[any b:a~'r; .sql.i.no "alias equal to its expression: ",first r where b];
   (.sql.i.sym each {$[x~(::); y; x]}'[a;r])!e};
+
 .sql.i.modifiers:{[ms]
   if[0=count ms; :(0b;::;())];
   t:{x`type} each ms;
@@ -192,6 +205,7 @@
   ks:$[c~"COMPARISON"; `left`right; c~"BETWEEN"; `input`lower`upper; `children];
   .sql.i.only[e;.sql.i.BASE,ks];
   (enlist h),.sql.i.node each $[`children~ks; e`children; e ks]};
+
 .sql.i.literal:{[l]
   k:l`kind; t:l`text;
   if[k~"NULL_LITERAL"; :(::)];
@@ -200,6 +214,7 @@
   if[k~"INTEGER"; :$[t~string v:"J"$t; v; .sql.i.no "integer ",t]];
   if[k~"NUMERIC"; :$[t~@[.sql.i.float;v:"F"$t;""]; v; .sql.i.no "numeric ",t]];
   .sql.i.no "literal ",k};
+
 .sql.i.function:{[e]
   .sql.i.only[e;.sql.i.BASE,`function_name`order_bys`arguments`qualified_name`is_operator];
   f:e`function_name;
@@ -247,10 +262,12 @@
   if[99h<>type a; :`barrier`renames!(`i in .sql.i.names[0b] a;none)];
   b:`i~/:value a; v:(value a) where not b;
   `barrier`renames!(`i in raze .sql.i.names[0b] each v where not ((count);`i)~/:v; (key[a] where b)!(sum b)#`i)};
+
 / the columns of a schema a where term reads otherwise than a table q wrote, as column!(raw;sentinel;the stored type)
 .sql.i.origin:{[schema]
   n:count schema; raw:$[`raw in cols schema; schema`raw; schema`col]; sn:$[`sentinel in cols schema; schema`sentinel; n#enlist ""];
   j:where (raw<>schema`col) or 0<count each sn; (schema[`col] j)!flip (raw j;sn j;schema[`dtype] j)};
+
 / The where stage, a dict: cls (column to logical class), ix (the table stores i), stop (no term may move), terms (the
 / moved terms as SQL) and rest (the terms left for q, in order).  q runs term k+1 on the rows passing terms 1..k, so a
 / term that reads only its own row commutes with the others: every such term before the first that does not
@@ -273,6 +290,7 @@
   stop:stop or `i in raze .sql.i.names[0b] each rest;
   lo:.sql.i.loose[cls;fr] each wh (til count x) except m;
   `cls`ix`stop`terms`rest!(cls;ix;stop;$[stop; (); x[m],lo where not (::)~/:lo];$[stop; wh; rest])};
+
 / A where term of the region that the map cannot spell exactly, as SQL true on every row the term keeps and maybe on more,
 / :: for none.  It moves beside the exact terms and the term itself stays with q, which then runs it on the fewer rows
 / DuckDB returns: the answer is q's own, and the scan still skips what the looser test rules out.
@@ -295,6 +313,7 @@
   p:$[-10h=type v; enlist v; v]; if[10h<>type p; :(::)]; n:(p in "?*[\000")?1b; if[0=n; :(::)];
   if[@[{[p] "" like p; 0b};p;{[e] 1b}]; :(::)];
   if[c in key fr; c:fr[c] 0]; $[null c; (::); (`starts_with;c;.sql.i.lit n#p)]};
+
 / The whole-push stage, a dict: ok (the select phrase and by move whole, so q is left nothing), byrow (the select by g
 / form: the last row of each group, so the SQL keeps every column that is not a key, as q does), by (the GROUP BY
 / expressions, 0b for none), cols (the SQL columns, keys first), rows (their schema rows: q's result type of each
@@ -316,6 +335,7 @@
     update iskey:0b from select from schema where col in vals;
   `ok`byrow`by`cols`rows`order!(1b;byrow;$[grouped; names[til nk]!e til nk; 0b];(names!e),vals!vals;rows;
     {[e;lg] (`;e),$[.sql.i.class[lg]`nullable; enlist `$"nulls first"; ()]}'[e til nk;x[til nk;2]])};
+
 / select distinct as the whole-push fields it changes, :: for one the SQL cannot answer as q does.  q keeps each distinct
 / row where it first occurs, so the SQL groups by every column and orders the groups by their lowest i.  The phrase is bare
 / columns (every column when empty) of a class a GROUP BY tells apart exactly as q's distinct does: not a float, where the
@@ -328,10 +348,12 @@
   if[any (::)~/:k; :(::)]; if[any `float=k[;`class]; :(::)];
   tx:(value c) where k[;`class] in `symbol`string;
   `ok`by`cols`rows`order!(1b;c,(`$"bytes ",/:string tx)!{(`encode;x)} each tx;c;update col:key c, iskey:0b from rows;enlist (`;(`min;`i)))};
+
 / the .sql.i.CLASS row of a logical name whose values q and DuckDB order alike, :: otherwise: an unknown class, char,
 / whose null q orders below every byte, or string, which q sorts as lists (byte by byte, the shorter of two first, as
 / DuckDB orders a VARCHAR: groups is 1b for a by key, which may then be a string; a select's order may not)
 .sql.i.sortable:{[groups;lg] $[(null k`class) or (k:.sql.i.class lg)[`class] in `char,$[groups; `$(); `string]; (::); k]};
+
 / one by key named n as (expr;dtype;logical), or :: for one the SQL cannot group and sort as q does: a bare column of a
 / sortable class, a text column cast to symbol (.sql.i.cast) as the symbol q answers, or m xbar of an int column with m a
 / positive int, as the long q answers, floored as q floors (DuckDB's // truncates): c - (c % m + m) % m, m one
@@ -346,6 +368,7 @@
   m:e 1; if[not ((type m) in -5 -6 -7h) and (not null m) and (m>0) and (row`logical) in `int16`int32`int64; :(::)];
   p:.sql.i.lit[m],n;
   ((`cast;`BIGINT;(`$"-";c;(`$"%";(`$"+";(`$"%";c;p);p);p)));"BIGINT";`int64)};
+
 / The q aggregates the select phrase may push, one row each: sql, its SQL over the columns x and y (X and Y cast to
 / DOUBLE when real, as q converts both sides to floats; T the result's type; i the row index, needing a table with
 / it); arity; the column classes it is exact for, none meaning any column or i; result, a logical or the law naming
@@ -366,17 +389,21 @@
   result:`int64`int32up`float64`float64`float64`float64`float64`column`column`column`column`column`float64`float64`wsum`float64;
   identity:0N 0 0N 0N 0N 0N 0N -0W 0W 0N 0N 1 0N 0N 0 0N;
   nulls:`null`NaN`NaN`NaN`NaN`NaN`NaN`null`null`null`null`NaN`NaN`NaN`NaN`NaN);
+
 / q averages an int column as a sum of floats, DuckDB as an exact integer sum: the two agree while every partial sum is a
 / whole number a float holds exactly, which a sum of the magnitudes below 2 xexp 52 proves.  Past it the statement is
 / DuckDB's error, so q answers (opposite infinities, 0W and -0W, cancel in q's sum and not in DuckDB's).
 .sql.i.EXACT:4503599627370496f;
+
 / the aggregate identity v (0, 1, -0W, 0W) in the type of the logical lg, as a parameter binds it: the null symbol is
 / the empty string, and a float type takes the float infinities (cast carries a long infinity to the ints and
 / temporals only); the type map is .duckdb.types[], the one owner of logical names
 .sql.i.identity:{[lg;v]
   $[`symbol=lg; ""; (exec logical!ktype from .duckdb.types[])[lg]$$[lg in `float32`float64; (0 1 -0W 0W!0 1 -0w 0w) v; v]]};
+
 / the DuckDB type a logical name stores as, as the schema spells it
 .sql.i.dtype:{[lg] string (exec logical!dtype from .duckdb.types[] where canon) lg};
+
 / one aggregate of the phrase as (expr;dtype;logical) under its .sql.i.AGGS row, or :: for none
 .sql.i.agg:{[ix;schema;e]
   if[0h<>.Q.c.lty e; :(::)]; if[null i:first where .sql.i.AGGS[`verb]~\:e 0; :(::)]; r:.sql.i.AGGS i; a:1_e; f:r`result;
@@ -394,6 +421,7 @@
   if[((avg)~e 0) and `int=(.sql.i.class L 0)`class;
     x:(`if;(`$">=";(`sum;(`abs;(`cast;`DOUBLE;v 0)));.sql.i.EXACT);(`error;enlist `$"avg: q sums these as floats");x)];
   ($[(`NaN=r`nulls) and t in `float32`float64; (`nullif;x;(`cast;`$dt;enlist `NaN)); x];dt;t)};
+
 / The limit and order stage, a dict: limit and order (SQL's; :: and at most the i order where they stay with q), inner,
 / moved (anything moved) and clear (the limit and order moved).  select[n] / [m n] / [-n] / [order] move only over a
 / table with i, the whole where moved and no by (the limit counts the rows the where kept, before the select phrase,
@@ -420,10 +448,12 @@
   rev:(`;`$"<:";`$">:";`$"nulls first";`$"nulls last")!(`$">:";`$">:";`$"<:";`$"nulls last";`$"nulls first");
   inner:$[$[(type lim 0) in -5 -6 -7h; (lim 0)<0; 0b]; {[f;o] @[o;$[3=count o; 0 2; 0];f]}[rev] each o; ()];
   `limit`order`inner`moved`clear!(lim 0;o;inner;moved;clear)};
+
 / select[n] over a source that stores no i, so promises no order: (limit;order) as the limit stage picks them.  The first
 / n rows are then whichever n the source hands over first, to a pull as to this LIMIT; an order, or the last n, would
 / need the row order q sorts within, and stays with q.
 .sql.i.anyrows:{[tree] n:tree 5; $[6<count tree; (::;()); not (type n) in -5 -6 -7h; (::;()); (null n) or (n<0) or n=0W; (::;()); (n;())]};
+
 / The assembly.  A whole push groups under the where (the select by g form keeps the rows holding each group's last i,
 / WHERE i IN a grouped subquery) and leaves q nothing.  Otherwise q's tree keeps the terms left, a bare i under the
 / name the phrase gives it, and the limit and order where they stay (:: when nothing is left); the SQL selects the
@@ -445,6 +475,7 @@
   s:(`sql;tree 1;w`terms;0b;c;l`limit;l`order);
   if[count l`inner; s:(`sql;(`sql;tree 1;w`terms;0b;u!u:distinct need,l[`order][;1];neg l`limit;l`inner);();0b;c;::;l`order)];
   (.sql.i.number s),(select from schema where col in need;q)};
+
 / the sql tree with each placeholder (::;v) numbered $pq1 $pq2 ... in the order .sql.render writes it, and the params they
 / bind; a placeholder with a third item is one parameter wherever it is written
 .sql.i.number:{[tree]
@@ -454,6 +485,7 @@
     if[(1<count e) and (::)~first e; k:$[3=count e; (acc~\:e)?1b; count acc]; :($[k=count acc; acc,enlist e; acc];`$"$pq",string k+1)];
     {[f;x;i] y:f[x 0;x[1] i]; (y 0;@[x 1;i;:;y 1])}[.z.s]/[(acc;e);o where (type each e o:$[.sql.i.derived e; 4 1 2 3 6; til count e]) in 0 99h]};
   r:place[();tree]; (r 1;(`$"pq",/:string 1+til count r 0)!$[count r 0; r[0][;1]; ()])};
+
 .sql.i.lit:{[v] (::;v)};
 
 / The q verbs a where term may push: the head .sql.render spells it with (in is list_contains over ONE list
@@ -470,6 +502,7 @@
   keepsnull:011010000000000b;
   classes:(2#enlist `int`bool`symbol`temporal`char),(5#enlist `int`bool`symbol`temporal),
     (enlist `int`float`bool`symbol`temporal`char`string),(enlist `int`float`bool`symbol`temporal),(enlist `symbol`string),5#enlist `$());
+
 / The column classes a term or an aggregate may push: the .duckdb.types[] ktype letters of the logicals in each, the
 / q types of a literal vector that compares with it exactly (an atom is the negative; none is the column's own type;
 / an int class takes no float, which q compares with tolerance), and whether it holds a SQL NULL for a q null (a null
@@ -480,8 +513,10 @@
 / is lossy and has no class.
 .sql.i.CLASS:([] class:`int`float`bool`symbol`temporal`char`string; ktype:("hij";"ef";"b";"s";"dmpn";"c";"C");
   literal:(5 6 7h;5 6 7 8 9h;0#0h;0#0h;0#0h;0#0h;1#0h); nullable:1100101b);
+
 / the class row of each q logical, derived from .duckdb.types[] on the first lookup after a load
 .sql.i.CLASSES:(::);
+
 / the row (logical class literal nullable) of a q logical in .sql.i.CLASS, a null row for any other
 .sql.i.class:{[lg]
   if[(::)~.sql.i.CLASSES;
@@ -496,6 +531,7 @@
 .sql.i.names:{[inapp;node]
   $[99h=type node; raze .z.s[0b] each value node; 0h=.Q.c.lty node; raze .z.s[1b] each node where 101h<>type each node;
     -11h=type node; enlist node; (11h=type node) and not inapp; node; `$()]};
+
 / the literal a term compares with, as q evaluates the node: a one-item list is its constant, a symbol rides
 / enlisted, a bare symbol is a name; list asks for a vector of the class, else an atom
 .sql.i.operand:{[k;list;v]
@@ -505,16 +541,19 @@
   if[list; :$[(type v) in k`literal; v; (::)]];
   if[(11h=type v) and 1=count v; v:first v];
   $[(neg type v) in k`literal; v; (::)]};
+
 / the strings a node holds as a literal list, :: for anything else: enlist of string constants, as parse writes
 / ("ab";"cd"), or a constant list of strings
 .sql.i.strings:{[v]
   w:$[0h<>.Q.c.lty v; (::); (1<count v) and (enlist)~first v; 1_v; 1=count v; first v; (::)];
   $[(0h=type w) and 0<count w; $[all 10h=type each w; w; (::)]; (::)]};
+
 / the pattern of a like that GLOB answers exactly as q, :: for any other: literal bytes under at most one leading and one
 / trailing star.  GLOB alone escapes with a backslash and spells a negated set [!x]; q refuses a pattern with further stars.
 .sql.i.glob:{[v]
   p:$[-10h=type v; enlist v; v];
   $[10h<>type p; (::); (any p in "?[]\\\000") or "*" in 1_-1_p; (::); p]};
+
 / a text column under a cast between symbol and string, as (column;class row;SQL), :: for anything else.  `$c or `symbol$c
 / of a string column is a symbol: the string without the spaces around it (ref/tok.md:119), cut at its first NUL byte, and
 / the empty string for a NULL.
@@ -527,6 +566,7 @@
   s:.sql.i.class `symbol;
   x:(`coalesce;(`split_part;(`trim;c;(`chr;32));(`chr;0);1);enlist `);
   $[`string=k; (c;s;x); (`symbol=k) and e[1]~enlist `symbol; (c;s;c); (::)]};
+
 / whether a where term reads only its own row: every head is a .sql.i.VERBS verb, int arithmetic, $ by a type
 / name or enlist of a literal list (any other head - an aggregate, fby, prev, a lambda - may read other rows), and no
 / vector but a constant (one item, or anywhere in the last argument of in, within or like, lit), since q pairs any
@@ -539,7 +579,9 @@
   if[(string)~e 0; if[(::)~.sql.i.cast[cls;e]; :0b]];
   if[($)~e 0; if[not $[(11h=type e 1) and 1=count e 1; (not (first e 1) in `,`symbol) or not (::)~.sql.i.cast[cls;e]; 0b]; :0b]];
   a:1_e; all .z.s[cls]'[$[lit; (count a)#1b; (-1_(count a)#0b),any (e 0)~/:((in);(within);(like))]; a]};
+
 .sql.i.bind:{[v] $[-11h=type v; $[null v; ""; v]; -10h=type v; enlist v; 10h=type v; enlist each v; v]};
+
 / the SQL that is true exactly where the column holds a q null; :: for a class without one.  A column with a sentinel
 / (.sql.translate) holds the q null twice, and the test stays on the column itself (no function around an integer one),
 / so a scan still prunes by it; isnan because a file's min and max leave NaN out
@@ -548,10 +590,12 @@
   $[count s; (`or;(`$"is null";c);$[s~"NaN"; (`isnan;c); (`$"=";c;enlist `$s)]);
     1b~k`either; (`or;(`$"is null";c);(`$"=";c;.sql.i.lit .sql.i.TEXTNULL k`logical));
     k`nullable; (`$"is null";c); `symbol=k`logical; (`$"=";c;.sql.i.lit ""); (::)]};
+
 / A symbol or char column q wrote holds its null as a value; the same column in a file another tool rewrote may hold NULL
 / beside it (raw, in .sql.translate's schema, marks such a column: .sql.i.compare flags its class row either), and both
 / are then the q null.
 .sql.i.TEXTNULL:`symbol`char!("";enlist " ");
+
 / e over a nullable column reads NULL on its null row: keeps adds the rows q keeps there, strict makes the expression
 / false there instead (under NOT, where NULL would not flip)
 .sql.i.arm:{[k;strict;keeps;c;e]
@@ -565,6 +609,7 @@
   if[r[`shape]=`logic; if[2<>count a; :(::)]; l:.z.s[cls;fr;strict] each a; :$[any (::)~/:l; (::); (r`sql),l]];
   if[r[`shape]=`not; :$[(::)~t:.z.s[cls;fr;1b;a 0]; (::); (r`sql;t)]];
   .sql.i.compare[cls;fr;strict;r;a]};
+
 / the compared side, a column, a text column under a cast (.sql.i.cast) or an .sql.i.arith expression, is c; an
 / expression compares only by scalar verbs with a non-null literal inside its type's range.  A string column pushes in
 / over strings (one string as =, which a scan prunes by) and like; it compares with no symbol, as in q.  A bare column
@@ -598,6 +643,7 @@
     :$[null r`nulllit; (::); (0=count sn) and not 1b~k`either; (r`nulllit;c);
       (`$"is null")=r`nulllit; .sql.i.nullpred[k;c]; (`not;.sql.i.nullpred[k;c])]];
   .sql.i.arm[k;strict;k[`nullable] and r`keepsnull;c;(s;c;L[0b] .sql.i.bind w)]};
+
 / The grain of the DuckDB timestamp types coarser than q's, in nanoseconds.  A term compares such a column as stored
 / (.sql.translate's raw), so a literal bound as q's own nanoseconds would have DuckDB widen every stored value to meet it:
 / no row group is pruned, and one value outside q's range fails the whole statement.
@@ -607,12 +653,14 @@
 / with any other literal stays with q.
 .sql.i.STAMPS:`TIMESTAMP_S`TIMESTAMP_MS`TIMESTAMP`TIMESTAMP_NS;
 .sql.i.WINDOW:1707.09.22D00:12:43.145224194 2262.04.11D23:47:16.854775806;
+
 / A literal w between two grains g of the stored column, moved onto one where the answer stays the same: every stored value
 / is a whole number of grains, so c>w is c>w rounded down, c<w is c<w rounded up (and alike for <= and >=), and c within w
 / is c within w rounded inward.  = and in are left as they are, and compare at nanoseconds.
 .sql.i.ongrain:{[g;s;h;w]
   dn:{[g;x] "p"$g*("j"$x) div g}[g]; up:{[g;x] "p"$neg g*(neg "j"$x) div g}[g];
-  $[h=`range; $[2=count w; (up w 0;dn w 1); w]; s in `$(">";"<="); dn w; s in `$(">=";"<"); up w; w]}
+  $[h=`range; $[2=count w; (up w 0;dn w 1); w]; s in `$(">";"<="); dn w; s in `$(">=";"<"); up w; w]};
+
 / how a term's literals w ride against a column stored as dt: a function of (list;value), which casts the placeholder to
 / dt (dt[] for a list) when every one of w is a whole number of dt's grains, the same instant in both types, and leaves it
 / as it is otherwise, so a literal between two grains that .sql.i.ongrain leaves compares at nanoseconds.  The cast goes by way of
@@ -622,8 +670,10 @@
   {[exact;dt;list;v]
     if[not exact; :.sql.i.lit v]; of:{[list;x] $[list; `$string[x],"[]"; x]}[list];
     x:(`cast;of `TIMESTAMP;.sql.i.lit v); $[dt=`TIMESTAMP; x; (`cast;of dt;x)]}[exact;dt]};
+
 / the q heads of int arithmetic, spelt by .sql.i.arith as + - * and unary -
 .sql.i.ARITH:((+);(-);(*);(neg));
+
 / an int expression as (sql;class row): ONE +, - or * over int columns and non-null int literals, or neg of one,
 / naming a column; :: otherwise.  The class is the row of its widest operand, the type DuckDB computes it in.  q nulls
 / a result landing on the null bit pattern that DuckDB keeps as the type's lowest value: alike under a compare with a

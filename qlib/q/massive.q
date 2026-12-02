@@ -59,6 +59,7 @@
 
 / The response statuses accepted as success; any other is signalled as "STATUS: message" (the API's error or message).
 .massive.ok:`OK`DELAYED;
+
 / @ignore
 .massive.check:{[r]
   if[99h<>type r; :r];
@@ -151,6 +152,7 @@
   if[not 99h=type o; :d];
   k:key[o] except `;
   $[0=count k;d;d,k#o]};
+
 / @ignore
 .massive.i.params:{[o] (key[o] except .massive.i.ctl)#o};
 / @ignore
@@ -190,6 +192,7 @@
 / The bar options: `mult and `span set the bar size; `adjusted and `limit (the base aggregates one page is built
 / from, max 50000) pass to the API.
 .massive.bardefaults:`mult`span`adjusted`limit!(1;`day;1b;5000);
+
 / Bars for a ticker between two dates, both inclusive.
 / @param opts `span (`minute`hour`day`week`month`quarter`year) and `mult set the bar size: `mult`span!(5;`minute)
 / is 5-minute bars

@@ -91,7 +91,7 @@ checkTable:{ [actual; expectedTbl]
 // @param msg Description of this test or related message
 // @return actual object
 assertEquals:{ [actual; expected; msg]
-    a:actual; e:expected; aTh:assertThat; / shortcuts
+    a:actual; e:expected; / shortcuts
     ar::`actual`expected`msg!(actual;expected;msg);
     if[a~e; :a];
     if[.Q.qt e;
@@ -166,6 +166,7 @@ render:{ [actual]
     if[not isSummary actual; :enlist .Q.s actual];
     sec:{-1 _ .Q.s x};
     ("count ",string actual`count; sec actual`cols; "head"; sec actual`head; "tail"; sec actual`tail)};
+
 / by shape, so a value handed to assertKnown is only ever taken for a summary when it is one
 isSummary:{$[99h=type x; (key[x]~`count`cols`head`tail) and @[{`c`t`f`a`hash~cols x`cols}; x; 0b]; 0b]};
 
@@ -174,6 +175,7 @@ knownPrecision:1e-6; / the one number assertAlmostKnown works to: the hash round
 roundTo:{h:x+y%2; x^h-h mod y};
 / a general list, or a mapped one (77h anymap, 78-96h nested of type t-77, 97h nested sym enum), told by type alone
 i.isGeneralList:{t:type x; (0h=t) or t within 77 97h};
+
 / the hash must forgive a float wherever assertAlmostEquals does: inside lists, dicts and nested tables too.  A general
 / list with no item that can hold a float rounds its float atoms in one amend, dropping its attribute as each does
 roundDeep:{
