@@ -111,7 +111,7 @@ i.boot:("{[dir;script] f:{hsym `$x,\"/\",y}[dir];";
     " .z.exit:{[m;c] m 0: enlist string c}[f\"exited.txt\"];";
     " if[0=system \"p\"; system \"p 0W\"];";
     " f[\"port.txt\"] 0: (string system \"p\"; string .z.i; \"ready\");";
-    " @[system; \"l \",script; {-2 \"'\",x; exit 1}];";
+    " if[count script; @[system; \"l \",script; {-2 \"'\",x; exit 1}]];";
     " g:{@[value; x; {[e] {[h]}}]};";
     " .z.exit:{[e;m;c] e c; m 0: enlist string c}[g`.z.exit; f\"exited.txt\"];";
     " .z.po:{[po;pc;p] .z.po:po; .z.pc:{[pc;p;h] if[h=p; exit 0]; pc h}[pc;p]; po p}[g`.z.po; g`.z.pc];}");
@@ -152,7 +152,9 @@ i.withEnv:{[env;f;x] k:key env; old:getenv each k;
 / stderr go to the out and err files of its temp dir, and it exits when the handle answered here closes.
 /   h:.pkg.start[`:server.q; ("-s";"2")]; h "1+1"; .pkg.stop h
 /   h:.pkg.start[`:server.q; `args`env!(("-s";"2"); enlist[`TZ]!enlist "UTC")]
-/ @param script (string, symbol or file symbol) the script, relative to the working directory or absolute
+/   h:.pkg.start[::; ()]; h (.fooTest.serve; ::)
+/ @param script (string, symbol or file symbol) the script, relative to the working directory or absolute; :: for a
+/   bare server, set up by what its handle is sent
 / @param args (string list) the child's .z.x and flags, one string each and none holding a space; or a dict of
 /   args and env, env a dict of environment variable to string, set for the child only
 / @return the handle, a key of .pkg.i.handles: port, pid, the temp dir and the out and err files
@@ -162,7 +164,7 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
     / `\1` and `\2` take one token, and sh and cmd read the rest even inside quotes
     if[any (1_string dir) in " \"$`\\%"; .pkg.i.rm dir; '"start: the temp dir cannot be named on a command line: ",1_string dir];
     .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
-        .pkg.i.lit[.pkg.i.abs .pkg.i.text script],"];";
+        .pkg.i.lit[$[(::)~script; ""; .pkg.i.abs .pkg.i.text script]],"];";
     @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),o`args;
         {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
@@ -175,15 +177,16 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
     `.pkg.i.handles upsert (h; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
     h};
 
-/ Stop a child: close its handle, wait until it has exited and remove its temp dir.  A child whose handle was closed
-/ by hand has exited, and its handle number may name another connection by now, so it is not closed again.
+/ Stop a child: send it exit, close its handle, wait until it has exited and remove its temp dir.  A child whose
+/ handle was closed by hand has exited, and its handle number may name another connection by now, so it is left alone.
 / @param h (int or ::) a handle .pkg.start answered, or :: for every child still running
 / @return the handles stopped
 stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     if[not h in exec handle from .pkg.i.handles; '"stop: not a child: ",string h];
     c:.pkg.i.handles h;
     delete from `.pkg.i.handles where handle=h;
-    if[not .pkg.i.exited c`dir; @[hclose; h; ::]];
+    / exit goes first, for a child whose .z.pc was replaced; only to its own pid, as the handle number may be reused
+    if[not .pkg.i.exited c`dir; @[{[h;p] neg[h]({if[.z.i=x; exit 0]}; p); neg[h][]}[;c`pid]; h; ::]; @[hclose; h; ::]];
     .pkg.i.ended[c`dir; c`port];
     .pkg.i.rm c`dir;
     h};
