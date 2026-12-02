@@ -16,33 +16,33 @@
 / @throws os funcname did not resolve
 / @eg .ffi.bind[`libm.so.6`sqrt;"f";"f"] (16f;::)
 .ffi.bind:{[funcname;argtypes;returntype]
-    {[binding;arglist] .ffi.c.call[binding;arglist]} .ffi.c.bind[funcname;argtypes;returntype]}
+    {[binding;arglist] .ffi.c.call[binding;arglist]} .ffi.c.bind[funcname;argtypes;returntype]};
 
 / Call a C function, resolving it every time, with argument types inferred from the values.
 / @param returnfunc `fn, `lib`fn, or (returnletter;fn) - the letter defaults to "i"
 / @param arglist the arguments, ending in (::)
 / @eg .ffi.callFunction[("f";`libm.so.6`sqrt)] (16f;::)
-.ffi.callFunction:{[returnfunc;arglist] .ffi.c.callfn[returnfunc;arglist]}
+.ffi.callFunction:{[returnfunc;arglist] .ffi.c.callfn[returnfunc;arglist]};
 
 / Read a C global variable.
 / @param returnvar `var, `lib`var, or (typeletter;var)
-.ffi.cvar:{[returnvar] .ffi.c.cvar returnvar}
+.ffi.cvar:{[returnvar] .ffi.c.cvar returnvar};
 
 / Set errno and answer its previous value; anything but an int atom reads without setting.
 / @return the previous errno
 / @eg .ffi.setErrno[]
-.ffi.setErrno:{[errnum] .ffi.c.errno errnum}
+.ffi.setErrno:{[errnum] .ffi.c.errno errnum};
 
 / This platform's shared-library extension.
 / @return `so, `dll or `dylib
 / @eg ` sv `libmylib,.ffi.extension[]
-.ffi.extension:{[] ("wlm"!`dll`so`dylib) first string .z.o}
+.ffi.extension:{[] ("wlm"!`dll`so`dylib) first string .z.o};
 
 / The width of a pointer on this platform, in bytes.
 / @return 8i, or 4i on a 32-bit host
-.ffi.ptrsize:{[] $[.z.o like "?32"; 4i; 8i]}
+.ffi.ptrsize:{[] $[.z.o like "?32"; 4i; 8i]};
 
 / This platform's OS letter, as ffikdb examples branch on it.
 / @return "l", "w" or "m"
 / @eg "l"=.ffi.os[]
-.ffi.os:{[] first string .z.o}
+.ffi.os:{[] first string .z.o};

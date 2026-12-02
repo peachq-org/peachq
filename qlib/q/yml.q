@@ -68,6 +68,7 @@
     :@[.yml.i.parseSimple; s; {'"failed to parse yml - ",x}]
     
  };
+
 .yml.i.parsers:(!) . flip (
     ("!"    ; `.yml.i.parseTag);
     ("|"    ; `.yml.i.parseLiteral);
@@ -112,6 +113,7 @@
         ];
     :("\n" sv .yml.i.trim s@where tl<=l),endWith;
     };
+
 .yml.i.parseFoldedScalar:{[s]
     if[10h=type s; s:enlist s];
     endWith:"\n"; / default to end with a newline
@@ -215,6 +217,7 @@
         s1 / default - return without comments
         ];
     };
+
 / nulls booleans and infinities
 .yml.i.nbi:(!) . flip (
     (""     ; (::));
@@ -234,6 +237,7 @@
     / try to .j.k to resolve some escape sequences that json handles
     :@[.j.k; ssr[last[d]#s; "#";"\\#"]; last[d]#s]; 
     };
+
 .yml.i.parseSingleQuote:{[s]
     d:1+ss[s;"'"] except raze ss[s;"''"]+\:0 1; / ignore escaped single quotes
     if[(2<>count d) or 0<count trim .yml.i.rmComment last[d]_s; 
@@ -242,10 +246,11 @@
     };
 
 / it starts with a number as has valid number components (decimals or e notation)
-.yml.i.isNumber:{(x[0]in .Q.n)& all x in .Q.n,".e+"}
+.yml.i.isNumber:{(x[0]in .Q.n)& all x in .Q.n,".e+"};
 
 / allow iso or kdb date formats, e.g. 2001.01.01 or 2001-01-01
 .yml.i.isTs:{x like "[1-9][0-9][0-9][0-9][.-][0-3][0-9][.-][0-3][0-9]*"};
+
 .yml.i.parseTs:{
     if[not lower[x 10]in"td "; '"invalid ts type"];
     ts:trim @[x," ";10; :; "D"]; / convert to kdb timestamp format
@@ -264,6 +269,7 @@
 
 / TODO - add .yml.dump for writing out yaml from kdb objects
 .yml.i.spaces:2;
+
 / Write a q value as simplified block-style YAML: a dictionary becomes a mapping, a list or a table (one mapping per
 / row) a sequence, :: an empty value, and a timestamp is written in ISO 8601.  A string holding a quote, a backslash,
 / a tab, a newline or a digit is single-quoted; any other is written plain, so one that reads as another scalar
@@ -276,6 +282,7 @@
     };
 
 .yml.i.sc:"'\\\"\n\t",.Q.n; / if a string contains any of these characters then escape it in single quotes
+
 .yml.i.write:{[x;lvl]
     s:(.yml.i.spaces*lvl)#" ";
     out:$[
@@ -289,7 +296,7 @@
         raze .yml.i.writeLi[;lvl]each x;
       type[x] in neg 19 12h;
         .h.iso8601 x;
-      any nbi:x~/:value .yml.i.nbi;
+      any x~/:value .yml.i.nbi;
         .yml.i.nbi?x;
       string x
       ];

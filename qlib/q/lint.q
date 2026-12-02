@@ -932,6 +932,7 @@
 .lint.i.type_names:{[nodes;types]
     tokens:where nodes[`kind] in `sym`str`num;
     tokens where {[types;text] any types~\:text}[types] each nodes[`text] tokens};
+
 .lint.i.casts:{[nodes;types]
     named:.lint.i.type_names[nodes;types];
     named where ((nodes[`kind]=`verb) and nodes[`text] like "$") nodes[`right] named};
@@ -1909,7 +1910,6 @@
 / (.lint.i.typed_pieces), that signals 'type with the parameters replaced by each of their prototypes.  A name in a
 / query or a nested function is not the parameter; a piece holding a literal piece that fails is never one.
 .lint.i.typed_param_error:{[nodes]
-    k:nodes`kind;
     t:nodes`text;
     none:([] start:`long$(); end:`long$(); rule:`symbol$(); msg:());
     if[not .lint.i.has_checks nodes; :none];

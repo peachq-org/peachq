@@ -19,14 +19,14 @@
 / @col pid the worker an owned alias kills on hclose; owned says it has one
 / @eg .pq.conns[]
 / @eg exec handle from .pq.conns[] where spec=`:pq:qfork:w1
-.pq.conns:{[] .pq.c.conns[]}
+.pq.conns:{[] .pq.c.conns[]};
 
 / What peachq itself holds behind a `:pq: handle, a dict of tables: a table coordinate answers `schema (col dtype
 / logical iskey t, as bound on first touch); an alias answers `tables (table origin bound: what is bound, `q or `duckdb
 / by the sidecar, when) and `stats (binds hits rebinds dropped).  Connection facts are .pq.conns[]; the catalog is SQL.
 / @param x the `:pq: symbol; anything else is 'type, an alias that is not open 'conn
 / @eg .pq.info hopen (`:pq:duckdb:demo;":memory:")
-.pq.info:{[x] .pq.c.info x}
+.pq.info:{[x] .pq.c.info x};
 
 / Declare which text columns of a DuckDB table or view q did not write are symbols, as the template table's types say.
 / The declaration is written into the database's _q_schema, so it stays with the table for every session, and replaces
@@ -50,7 +50,7 @@
   sc:.duckdb.c.info[h;t]`schema; j:(lower sc`col)?lower tc;
   ok:(0#0b),(ty="s") and {[sc;j] $[j<count sc;"VARCHAR"~sc[`dtype] j;0b]}[sc] each j;
   d:distinct sc[`col] j where ok; .duckdb.c.declare[h;t;([] col:d; logical:(count d)#`symbol)];
-  flip `col`type`applied!(tc;ty;ok)}
+  flip `col`type`applied!(tc;ty;ok)};
 
 / The syntax tree of q source text, for tools: `nodes`errors!(nodes;errors).  It never stops at an error: every
 / statement (cut as \l cuts them) and every closing bracket starts afresh, and a statement it finds well-formed is
@@ -62,7 +62,7 @@
 / `adverb: an expr is each ;-separated slot, a cmd an opaque \ or <letter>) statement, args a [ after a term
 / @eg .pq.syntax "f:{[a;b] a+1}"
 / @eg (.pq.syntax "f:{x+1\ng:2")`errors
-.pq.syntax:{[src] .pq.c.syntax src}
+.pq.syntax:{[src] .pq.c.syntax src};
 
 / Every top-level definition in q source text, documented or not, for editors and tools.  The text is cut and its
 / comments read as \l reads them, and never run: a \l in it is not followed, \d is followed as text from the root, and
@@ -145,7 +145,7 @@
 / @eg .pq.valence (-)
 / @eg .pq.valence {x+y}[1]
 / @eg .pq.valence (@)
-.pq.valence:{[x] .pq.c.valence x}
+.pq.valence:{[x] .pq.c.valence x};
 
 / Measure elapsed time by q statement during .[f;args].
 / @param f (any) The callable or value to apply.
@@ -154,7 +154,7 @@
 / @throws access Under restricted evaluation, including reval.
 / @throws nyi When profiling is already active.
 / @eg .pq.profile[+;2 3]
-.pq.profile:{[f;args] .pq.c.profile[f;args]}
+.pq.profile:{[f;args] .pq.c.profile[f;args]};
 
 / Apply f . args under a deadline: once dur passes, signal 'stop, as Ctrl-C would, until the call has unwound.
 / @param dur (timespan|second|minute|time|int|long) The time allowed; an integer is milliseconds, as \t; 0 is no deadline.
@@ -166,7 +166,7 @@
 / @throws type When dur is not one of the types above.
 / @eg .pq.timeoutRun[1000;+;2 3]
 / @eg @[.pq.timeoutRun[100;{while[1b]}];enlist (::);{x}]
-.pq.timeoutRun:{[dur;f;args] .pq.c.timeoutRun[dur;f;args]}
+.pq.timeoutRun:{[dur;f;args] .pq.c.timeoutRun[dur;f;args]};
 
 / Open (or re-point) `:pq:q:alias on another q process, the same call as hopen (`:pq:q:alias;arg); answers that symbol.
 / @param arg (any) what hopen takes (port, `::5000, `:host:port:user:pass, (conn;timeout) ...), or a `conn`timeout dict
@@ -219,7 +219,7 @@
 / The live terminal size, with the 25/80 fallback and [10,2000] clamp that \c 0N uses.
 / @return (rows;cols)
 / @eg .pq.termsize[]
-.pq.termsize:{[] .pq.c.termsize[]}
+.pq.termsize:{[] .pq.c.termsize[]};
 
 / The parallel runner's knobs and counters as a dict, for tests of the parallel paths.
 .pq.dbg.par:{[] .pq.c.par[]};
@@ -228,7 +228,7 @@
 / (on), else a tty whose TERM is not dumb.
 / @return boolean
 / @eg .pq.cancolor[]
-.pq.cancolor:{[] .pq.c.cancolor[]}
+.pq.cancolor:{[] .pq.c.cancolor[]};
 
 / The modern display of x as a string: exactly what the console prints when it is not in \classic mode, whatever the
 / session's mode, clipped by \c like .Q.s.  A table or keyed table is the pipe table; anything else is the text .Q.s
@@ -250,23 +250,26 @@
 / @ignore
 .pq.drsamples:{[k] c:"bgxhijefcspmdznuvt"; if[not k; :@[.'[$;;`$]c,'1;c?"gs";:;(0Ng;`abc)]];
   g:"G"$("8c680a01-5a49-5aab-5a65-d4bfddb6a661";"5ae7962d-49f2-404d-5aec-f7c8abbae288";"5a580fb6-656b-5e69-d445-417ebfe71994");
-  (101b;g),("xhijef"$\:3 1 2),("bca";`b`ca`abc),(10_c)$\:2022.06.04D10:20:30.4 2023.01.02D03:04:05.006 2021.12.31D23:59:59.999}
+  (101b;g),("xhijef"$\:3 1 2),("bca";`b`ca`abc),(10_c)$\:2022.06.04D10:20:30.4 2023.01.02D03:04:05.006 2021.12.31D23:59:59.999};
+
 / @ignore
-.pq.drtype:{[x] c:"bgxhijefcspmdznuvt"; $[x~`err;".";$[0>type x;c;upper c]("h"$(1+til 19)except 3)?abs type x]}
+.pq.drtype:{[x] c:"bgxhijefcspmdznuvt"; $[x~`err;".";$[0>type x;c;upper c]("h"$(1+til 19)except 3)?abs type x]};
+
 / @ignore
 .pq.drform:{[f;m] c:"bgxhijefcspmdznuvt"; v:.pq.drsamples not m~`dyadic;
   n:$[-11h=type f;string f;-10h=type f;enlist f;f];
   g:$[not (type f)in -11 -10 10h;f;m~`dyadic;eval parse "{x ",n," y}";eval parse n];
   if[m~`dyadic; -1 {x," | ",1_raze " ",'y}'[c;{[g;v;x]{[g;x;y].pq.drtype .[g;(x;y);{`err}]}[g;x]each v}[g;v]each v]; :(::)];
   r:$[m~`monadic;::;lower].pq.drtype each{[g;x].[g;enlist x;{`err}]}[g]each v;
-  -1 ("domain:";"range: "),'{raze " ",'x}each($[m~`monadic;upper c;c];r);}
+  -1 ("domain:";"range: "),'{raze " ",'x}each($[m~`monadic;upper c;c];r);};
+
 / Print a verb's domain and range grid in the layout the KX reference pages use, probed with a sample of every type
 / (an atom each side of a dyad, a three-item vector for a monad): a lower-case letter is an atom result, upper-case
 / a list, "." an error.  After KX's tools.q (qdocs/docs/docs/tools.q, CC BY 4.0).
 / @param verb a symbol or char naming a verb in .Q.ops[], or a function
 / @eg .pq.dr `neg
 / @eg .pq.dr "+"
-.pq.dr:{[verb] t:.Q.ops[]; i:(t`name)?$[-11h=type verb;verb;`$$[-10h=type verb;enlist verb;verb]]; $[i>=count t`name;"not in .Q.ops[]";t[`dyadic]i;.pq.drform[verb;`dyadic];.pq.drform[verb;`monadic]]}
+.pq.dr:{[verb] t:.Q.ops[]; i:(t`name)?$[-11h=type verb;verb;`$$[-10h=type verb;enlist verb;verb]]; $[i>=count t`name;"not in .Q.ops[]";t[`dyadic]i;.pq.drform[verb;`dyadic];.pq.drform[verb;`monadic]]};
 
 / THE name resolver of every door that answers a select somewhere else (a DuckDB table, a parquet file, a q peer's table,
 / a kafka topic): one walk, so a name means the same through each.  .pq.i.resolve[cl;env;tree] answers the select's
@@ -277,7 +280,8 @@
 / 'unpush leaves the select to q, in the frame it was written in: a name with no value, an assignment, a nested select
 / whose table cannot be read here (it reads a column, or is no table) or that names a column of the enclosing one.
 / @ignore
-.pq.i.lit:{[v] $[(type v) in -11 11 0h;enlist v;v]}
+.pq.i.lit:{[v] $[(type v) in -11 11 0h;enlist v;v]};
+
 / a name: a column, or a dotted name under one, stays; any other is its value.  dep are the columns of the enclosing
 / selects that a nested one's table does not have.
 / @ignore
@@ -289,10 +293,12 @@
   .pq.i.lit $[(null h) or env~(::);@[get;x;{[e] '`unpush}];
     not h in key env;'`unpush;
     1=count s;env h;
-    .[{[d;k] d . k};(env h;`$1_s);{[e] '`unpush}]]}
+    .[{[d;k] d . k};(env h;`$1_s);{[e] '`unpush}]]};
+
 / a select inside the select, (?;table;where;by;phrase;...) as parse writes its slots
 / @ignore
-.pq.i.sel:{[x] (any (x 0)~/:(?;!)) and (count x) in 5 6 7}
+.pq.i.sel:{[x] (any (x 0)~/:(?;!)) and (count x) in 5 6 7};
+
 / one expression; a projection's elided argument is no expression
 / @ignore
 .pq.i.rs:{[cl;dep;env;x]
@@ -303,7 +309,8 @@
   if[.pq.i.sel x; :.pq.i.rsub[cl;dep;env;x]];
   n:$[11h=t;.z.s[cl;dep;env] each x;@[x;where 101h<>type each x;.z.s[cl;dep;env]]];
   if[not (.Q.c.lty n) in 0 11h; '`unpush];
-  n}
+  n};
+
 / A nested select's table is read first, once, so its names are resolved against its own columns.
 / @ignore
 .pq.i.rsub:{[cl;dep;env;x]
@@ -311,14 +318,16 @@
   t:@[eval;src;{[e] '`unpush}]; if[not .Q.qt t; '`unpush];
   ic:(cols t),`i; f:.pq.i.rs[ic;(cl,dep) except ic;env]; g:{[f;p] $[99h=type p;(key p)!f each value p;(0h=type p) and 1=count p;enlist f first p;p]};
   w:x 2; w:$[(0h=type w) and (1=count w) and 0h=type first w;enlist f each first w;w];
-  (x 0;t;w;g[f] x 3;g[f] x 4),.pq.i.rs[cl;dep;env] each 5_x}
+  (x 0;t;w;g[f] x 3;g[f] x 4),.pq.i.rs[cl;dep;env] each 5_x};
+
 / Whether a resolved part reads no column.  value, eval, get and parse of text or of a name read the select's columns
 / where q runs them, so they count as reading one.
 / @ignore
 .pq.i.free:{[x]
   t:.Q.c.lty x; if[-11h=t; :null x]; if[(not t in 0 11h) or 2>count x; :1b]; if[.pq.i.sel x; :1b];
   a:x 1; a:$[(0h=type a) and 1=count a;first a;a];
-  $[(any (x 0)~/:(value;eval;get;parse)) and (type a) in -11 -10 0 10 11h;0b;all .z.s each x]}
+  $[(any (x 0)~/:(value;eval;get;parse)) and (type a) in -11 -10 0 10 11h;0b;all .z.s each x]};
+
 / A resolved where term with each operand that reads no column, beside one that reads one, run here and its value in
 / its place (col<verb>expr, either way round); an operand that fails is left for q.  The branches of a cond are run
 / only with the whole of it.
@@ -327,26 +336,29 @@
   if[(0h<>.Q.c.lty x) or 2>count x; :x]; if[.pq.i.sel[x] or (($)~x 0) and 3<count x; :x];
   x:@[x;where 101h<>type each x;.z.s]; f:.pq.i.free each x;
   if[all f; :x];
-  @[x;where f and {[y] ((.Q.c.lty y) in 0 11h) and 1<count y} each x;{[y] @[{[y] .pq.i.lit eval y};y;{[y;e] y}[y]]}]}
+  @[x;where f and {[y] ((.Q.c.lty y) in 0 11h) and 1<count y} each x;{[y] @[{[y] .pq.i.lit eval y};y;{[y;e] y}[y]]}]};
+
 / @ignore
 .pq.i.resolve:{[cl;env;tree]
   f:.pq.i.rs[cl,`i;();env]; g:{[f;x] $[99h=type x;(key x)!f each value x;(0h=type x) and 0<count x;f x;x]};
-  (tree 0;{[f;x] .pq.i.rfold f x}[f] each tree 1;g[f] tree 2;g[f] tree 3),4_tree}
+  (tree 0;{[f;x] .pq.i.rfold f x}[f] each tree 1;g[f] tree 2;g[f] tree 3),4_tree};
+
 / The tree a provider's qsql hook is handed ends with the dict of what its names mean to the caller (the select seam,
 / q_funsql.c ques_pushed): (env;the tree without it), env :: for a tree that carries none.
 / @ignore
-.pq.i.seam:{[tree] e:(4<count tree) and 99h=type last tree; ($[e;last tree;::];$[e;-1_tree;tree])}
+.pq.i.seam:{[tree] e:(4<count tree) and 99h=type last tree; ($[e;last tree;::];$[e;-1_tree;tree])};
 / the same over a seam tree, for a door's hook
 / @ignore
-.pq.i.resolveSeam:{[cl;tree] .pq.i.resolve[cl] . .pq.i.seam tree}
+.pq.i.resolveSeam:{[cl;tree] .pq.i.resolve[cl] . .pq.i.seam tree};
 / Every symbol in a tree but a dict's keys, the names a select gives its outputs; and by them the columns of cl a resolved
 / select rt reads, in cl's order: all under an empty phrase, and p for p.date.  A literal symbol counts: one column too many is harmless.
 / @ignore
-.pq.i.syms:{[x] $[99h=type x;raze .z.s each value x;0h=type x;raze .z.s each x;11h=abs type x;(),x;`$()]}
+.pq.i.syms:{[x] $[99h=type x;raze .z.s each value x;0h=type x;raze .z.s each x;11h=abs type x;(),x;`$()]};
+
 / @ignore
 .pq.i.reads:{[cl;rt]
   if[()~rt 3; :cl];
-  n:.pq.i.syms 1_rt; cl where cl in n,`$first each "." vs/: string n}
+  n:.pq.i.syms 1_rt; cl where cl in n,`$first each "." vs/: string n};
 
 .pq.i.q.bind:{[c;t] c ({[t] cols get t};t)};
 .pq.i.q.get:{[c;t] c (get;t)};
@@ -552,6 +564,7 @@
   home:getenv `HOME;
   if[not count home; home:getenv `USERPROFILE];
   home,"/.qhist.d"};
+
 .pq.i.QHIST:(::);
 
 / A handle's history directory name: host_port, credentials dropped, anything outside [A-Za-z0-9_.-] made `_`.

@@ -13,31 +13,36 @@
 / select from `:trade.parquet where px>2
 
 / @ignore
-.parquet.i.file:{[f] $[-11h=type f;.duckdb.i.file f;11h=type f;"[",(", " sv .parquet.i.file each f),"]";'`type]}
+.parquet.i.file:{[f] $[-11h=type f;.duckdb.i.file f;11h=type f;"[",(", " sv .parquet.i.file each f),"]";'`type]};
 / @ignore
-.parquet.i.opt:{[k;v] .duckdb.i.ident[k],"=",.duckdb.i.lit v}
+.parquet.i.opt:{[k;v] .duckdb.i.ident[k],"=",.duckdb.i.lit v};
+
 / @ignore
 .parquet.i.copyval:{[v]
   $[11h=type v;"(",(", " sv .duckdb.i.ident each v),")";
     99h=type v;"{",(", " sv {[k;x] .duckdb.i.ident[k],": ",.parquet.i.copyval x}'[key v;value v]),"}";
-    .duckdb.i.lit v]}
+    .duckdb.i.lit v]};
+
 / @ignore
-.parquet.i.rel:{[src;opts] "read_parquet(",(", " sv (enlist src),.duckdb.i.opts[.parquet.i.opt;opts]),")"}
+.parquet.i.rel:{[src;opts] "read_parquet(",(", " sv (enlist src),.duckdb.i.opts[.parquet.i.opt;opts]),")"};
+
 / @ignore
 .parquet.i.kv:{[c;src]
   r:.duckdb.exec[c;"SELECT decode(value) AS v FROM parquet_kv_metadata(",src,") WHERE decode(key) = 'q_schema' LIMIT 1"];
-  $[count r;first r`v;""]}
+  $[count r;first r`v;""]};
+
 / @ignore
 .parquet.i.coord:{[t]
   if[-11h<>type v:value flip t; :()];
   if[not (s:string v) like ":pq:duckdb:*"; :()];
   i:last where s=":";
-  (`$i#s; `$-1_(1+i)_s)}
+  (`$i#s; `$-1_(1+i)_s)};
+
 / @ignore
 .parquet.i.copy:{[c;rel;file;sc;opts]
   kv:$[count sc;enlist "KV_METADATA {q_schema: ",(.duckdb.i.lit .j.j sc),"}";()];
   o:.duckdb.i.opts[{[k;v] .duckdb.i.ident[k]," ",.parquet.i.copyval v};opts];
-  .duckdb.exec[c;"COPY ",rel," TO ",(.parquet.i.file file)," (",(", " sv (enlist "FORMAT PARQUET"),kv,o),")"]}
+  .duckdb.exec[c;"COPY ",rel," TO ",(.parquet.i.file file)," (",(", " sv (enlist "FORMAT PARQUET"),kv,o),")"]};
 
 / Write a table to a parquet file and answer the file.  A DuckDB-backed table copies in place; any other table is
 / staged through the main DuckDB database first.
@@ -55,11 +60,12 @@
     .parquet.i.copy[ct 0;"(SELECT ",($[count sc; ", " sv .duckdb.c.qname each sc`col; "*"])," FROM ",(.duckdb.c.qname ct 1),")";file;sc;opts]; :file];
   c:.duckdb.main[]; .duckdb.set[c;.duckdb.i.staging;$[-11h=type value flip table;select from table;table]];
   .parquet.i.copy[c;.duckdb.c.qname .duckdb.i.staging;file;.duckdb.c.schema[c;.duckdb.i.staging];opts];
-  .duckdb.hdel[c;.duckdb.i.staging]; file}
+  .duckdb.hdel[c;.duckdb.i.staging]; file};
 
 / @ignore
 .parquet.i.desc:{[c;rel]
-  update col:`$col from .duckdb.exec[c;"SELECT column_name AS col, column_type AS dtype FROM (DESCRIBE SELECT * FROM ",rel,")"]}
+  update col:`$col from .duckdb.exec[c;"SELECT column_name AS col, column_type AS dtype FROM (DESCRIBE SELECT * FROM ",rel,")"]};
+
 / What a q_schema entry says q wrote, ([col] logical): the two fields a read needs, as text.  A row without them is left
 / out, any other field is unread (a file has no key, so iskey says nothing), and an entry that is no JSON list of rows
 / says nothing at all.
@@ -68,7 +74,8 @@
   j:@[.j.k;kv;{[e] ()}]; if[not (type j) in 0 98h; j:()];
   f:{[k;x] $[99h<>type x;"";not k in key x;"";10h=type x k;x k;""]};
   n:f[`col] each j; l:f[`logical] each j; i:where (0<count each n) and 0<count each l;
-  ([col:`$n i] logical:`$l i)}
+  ([col:`$n i] logical:`$l i)};
+
 / The view of the files src names in SQL (.duckdb.i.fview): their columns as DuckDB declares them, beside what the q_schema
 / entry of head, the first of them, says q wrote.  Its rows are ordered by row number, after the file's place in the read
 / where src may name more than one (a list keeps the order it was given in, a file named twice included; a glob expands
@@ -83,11 +90,12 @@
   if[$[count d;not `file_index in d`col;0b];
     :.duckdb.i.fview[rel;(select from d where col<>`file_row_number) lj qs;by]];
   rel:.parquet.i.rel[src;opts];
-  .duckdb.i.fview[rel;.parquet.i.desc[c;rel] lj qs;()]}
+  .duckdb.i.fview[rel;.parquet.i.desc[c;rel] lj qs;()]};
 
 / the kept views, each (source as written;options;view): a source's columns are read once a session, as \l reads a db's
 / @ignore
-.parquet.i.kept:()
+.parquet.i.kept:();
+
 / THE view of a source, every parquet door's one way in, kept for the session.  A statement names the source as written,
 / so DuckDB expands a glob on every read and a new file is seen at once.  Answers (view;kept), kept saying the view was
 / not built by this call; anew builds it whatever is kept.
@@ -98,7 +106,8 @@
   h:.parquet.i.file first (),file;
   if[any h in "*?[{"; h:@[{[c;h] .duckdb.i.lit first .duckdb.exec[c;"SELECT min(file) AS f FROM glob(",h,")"]`f}c;h;h]];
   v:.parquet.i.build[c;.parquet.i.file file;h;$[-11h=type file;not any (string file) in "*?[{";0b];opts];
-  $[null i;.parquet.i.kept,:enlist (file;o;v);.parquet.i.kept[i;2]:v]; (v;0b)}
+  $[null i;.parquet.i.kept,:enlist (file;o;v);.parquet.i.kept[i;2]:v]; (v;0b)};
+
 / Forget the columns kept of a parquet source, as \l reads a changed db anew: a source's columns are read once a session,
 / so after rewriting a file with new or retyped columns, refresh it.  A new file in a glob is seen without.
 / @param file a file, glob or list as a read names it (a glob whose text before its first wildcard the file starts with
@@ -108,7 +117,8 @@
 .parquet.refresh:{[file]
   m:{[f;p] l:(min p?"*?[{")#p; d:f,$["/"=last f;"";"/"]; (f~p) or (d~(count d)#p) or (not l~p) and l~(count l)#f};
   m:$[file~(::);{[m;f;s] 1b};{[m;f;s] any raze (string (),f) m/:\: string (),s}][m] file;
-  .parquet.i.kept:.parquet.i.kept where not m each .parquet.i.kept[;0];}
+  .parquet.i.kept:.parquet.i.kept where not m each .parquet.i.kept[;0];};
+
 / f[c;view] over the view of a source.  A kept view DuckDB refuses at its names or types may be stale and not the query's
 / fault (a file rewritten by another, SET binary_as_string): it is built anew and f run once more.  A read that ran and
 / failed is not, but for a Conversion Error (a column retyped under it), nor one q refused.
@@ -119,18 +129,18 @@
   anew:{[c;file;opts;f;e]
     if[not (e~"duckdb") and (.duckdb.i.unbound c) or .duckdb.err[c] like "Conversion Error*"; 'e];
     f[c;first .parquet.i.view[c;file;opts;1b]]};
-  .[f;(c;r 0);anew[c;file;opts;f]]}
+  .[f;(c;r 0);anew[c;file;opts;f]]};
 
 / what cols and meta of a file answer, as (cols;meta), from its view alone: no row is read
 / @ignore
-.parquet.i.shape:{[file] .parquet.i.with[file;();{[c;v] n:count v`cols; (v`cols;([c:v`cols] t:v`t; f:n#`; a:n#`))}]}
+.parquet.i.shape:{[file] .parquet.i.with[file;();{[c;v] n:count v`cols; (v`cols;([c:v`cols] t:v`t; f:n#`; a:n#`))}]};
 
 / The columns of a file that .parquet.read does not show because q has no type for theirs; DuckDB's SQL still reads them.
 / A file written from a q table hides none.
 / @param opts the read_parquet options, as .parquet.read takes them
 / @return a table ([] col; dtype), dtype as DuckDB declares it
 / @eg .parquet.hidden[`:t.parquet;()]
-.parquet.hidden:{[file;opts] .parquet.i.with[file;opts;{[c;v] v`hidden}]}
+.parquet.hidden:{[file;opts] .parquet.i.with[file;opts;{[c;v] v`hidden}]};
 
 / Where a file does not read into q exactly, as .duckdb.inspect answers for a table: one row per column and issue,
 / counted by DuckDB in one statement over the file.  A column q wrote (the file's q_schema describes it) is not inspected,
@@ -138,7 +148,7 @@
 / @param opts the read_parquet options, as .parquet.read takes them
 / @return a table ([] col; dtype; qtype; issue; rows)
 / @eg .parquet.inspect[`:t.parquet;()]
-.parquet.inspect:{[file;opts] .parquet.i.with[file;opts;.duckdb.i.finspect]}
+.parquet.inspect:{[file;opts] .parquet.i.with[file;opts;.duckdb.i.finspect]};
 
 / Read a parquet file (or files) as a table, optionally through a select pushed down to DuckDB.
 / @param file `:x.parquet, a glob as `$":data/*.parquet", a URL, or a list of them
@@ -151,7 +161,8 @@
 .parquet.read:{[file;opts;query]
   if[.duckdb.i.none query; :.parquet.i.with[file;opts;.duckdb.i.fpull]];
   if[not (?)~query 0; '`type];
-  .parquet.i.with[file;opts;{[q;c;v] .duckdb.i.fselect[c;v;.pq.i.resolve[v`cols;::;(enlist v`rel),q]]}[eval each 2_query]]}
+  .parquet.i.with[file;opts;{[q;c;v] .duckdb.i.fselect[c;v;.pq.i.resolve[v`cols;::;(enlist v`rel),q]]}[eval each 2_query]]};
+
 / The suffix door's select (select ... from `:f.parquet): tree is its arguments as ? takes them and, last, what each name
 / they mention means where the select was written (.pq.i.resolveSeam).  :: leaves the select to q: the resolver's refusal,
 / or a restricted evaluation that may not load the translator.
@@ -160,29 +171,30 @@
   if[not .duckdb.i.translates[]; :(::)];
   .parquet.i.with[file;();{[tree;c;v]
     rt:@[.pq.i.resolveSeam[v`cols];tree;{[e] ::}];
-    $[rt~(::);::;.duckdb.i.fselect[c;v;rt]]}[tree]]}
+    $[rt~(::);::;.duckdb.i.fselect[c;v;rt]]}[tree]]};
 
 / @ignore
 .parquet.i.bytes:{[t]
   f:hsym `$$[count d:getenv `TMPDIR;d;count d:getenv `TEMP;d;"/tmp"],"/pq",(string .z.i),"_",(string "j"$.z.p),".parquet";
-  .parquet.write[f;t;()]; b:read1 f; hdel f; b}
+  .parquet.write[f;t;()]; b:read1 f; hdel f; b};
 
 / @ignore
-.parquet.i.fn:{[fn;file] .duckdb.exec[.duckdb.main[];"SELECT * FROM ",fn,"(",.parquet.i.file[file],")"]}
+.parquet.i.fn:{[fn;file] .duckdb.exec[.duckdb.main[];"SELECT * FROM ",fn,"(",.parquet.i.file[file],")"]};
 / The file's schema: one row per column, DuckDB's parquet_schema columns verbatim.
 / @eg .parquet.schema `:t.parquet
-.parquet.schema:{[file] .parquet.i.fn["parquet_schema";file]}
+.parquet.schema:{[file] .parquet.i.fn["parquet_schema";file]};
 / One row per column chunk per row group: DuckDB's parquet_metadata.
 / @eg select path_in_schema, row_group_id, num_values from .parquet.metadata `:t.parquet
-.parquet.metadata:{[file] .parquet.i.fn["parquet_metadata";file]}
+.parquet.metadata:{[file] .parquet.i.fn["parquet_metadata";file]};
 / The file-level metadata: created_by, num_rows, num_row_groups, format_version, encryption_algorithm.
 / @eg .parquet.file_metadata `:t.parquet
-.parquet.file_metadata:{[file] .parquet.i.fn["parquet_file_metadata";file]}
+.parquet.file_metadata:{[file] .parquet.i.fn["parquet_file_metadata";file]};
 / The file's key-value metadata, one row per key (a q-written file carries q_schema).
 / @eg .parquet.kv_metadata `:t.parquet
-.parquet.kv_metadata:{[file] .parquet.i.fn["parquet_kv_metadata";file]}
+.parquet.kv_metadata:{[file] .parquet.i.fn["parquet_kv_metadata";file]};
+
 / Per row group, whether the bloom filter on a column excludes a value: DuckDB's parquet_bloom_probe.
 / @eg .parquet.bloom_probe[`:t.parquet;`a;1]
 .parquet.bloom_probe:{[file;column;val]
   args:", " sv (.parquet.i.file file;.duckdb.i.lit column;.duckdb.i.lit val);
-  .duckdb.exec[.duckdb.main[];"SELECT * FROM parquet_bloom_probe(",args,")"]}
+  .duckdb.exec[.duckdb.main[];"SELECT * FROM parquet_bloom_probe(",args,")"]};

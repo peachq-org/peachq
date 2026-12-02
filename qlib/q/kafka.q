@@ -58,6 +58,7 @@
   -2 @[{[code;reason]
     at:$[null reason`topic; ""; " ",string[reason`topic]," partition ",string[reason`partition]," offset ",string reason`offset];
     "kafka: ",string[code],at,": ",$[10h=type reason`error; reason`error; -3!reason`error]}[code];reason;{[code;reason;err] "kafka: ",(-3!code)," ",-3!reason}[code;reason]];};
+
 / Called with librdkafka's statistics JSON (a string) every statistics.interval.ms, when that key is set.  The
 / default does nothing; .kafka.set_statcb replaces it.
 .kafka.statcb:{[h;json] };
@@ -79,6 +80,7 @@
   `fetch.wait.max.ms`fetch.queue.backoff.ms`fetch.message.max.bytes`max.partition.fetch.bytes`fetch.max.bytes,
   `fetch.min.bytes`fetch.error.backoff.ms`offset.store.method`isolation.level`enable.partition.eof`check.crcs,
   `auto.commit.enable`auto.offset.reset`offset.store.path`offset.store.sync.interval.ms`consume.callback.max.messages;
+
 .kafka.i.PRODUCER_KEYS:`transactional.id`transaction.timeout.ms`enable.idempotence`enable.gapless.guarantee,
   `queue.buffering.max.messages`queue.buffering.max.kbytes`queue.buffering.max.ms`linger.ms`message.send.max.retries,
   `retries`queue.buffering.backpressure.threshold`compression.codec`compression.type`compression.level,
@@ -156,6 +158,7 @@
   if[null opts`tombstones; opts[`tombstones]:$[symbol; `reject; `row]];
   if[(arity=1) and opts[`tombstones]=`reject; '"kafka: option tombstones: a one-argument target gets the raw batch, so `row or `skip"];
   (target;opts;$[arity=1; `batch; opts`decode])};
+
 / options as given, checked against the names allowed and each one's own shape; a bad one is named
 .kafka.i.options:{[allowed;opts]
   if[count opts; if[not 11h=type key opts; '`type]];
@@ -245,6 +248,7 @@
   offsets:.kafka.i.next .kafka.i.processed x;
   if[count offsets; .kafka.c.commit[h;offsets;0b]];
   };
+
 / the topic partition offset rows of x, a table or a batch's misc, or a 'type that says what x is
 .kafka.i.processed:{[x]
   wrong:{[what] '"type: .kafka.commit x ",what,"; it takes the rows a target processed (with topic partition offset) or a one-partition batch's misc"};
@@ -257,6 +261,7 @@
   if[count missing; wrong["has no column ",", " sv string missing]];
   if[any (null x`offset) or 0>x`offset; wrong["has a null or negative offset"]];
   x};
+
 / the offset each partition reads next: the one after the last processed
 .kafka.i.next:{[rows] 0!select offset:1+max offset by topic,partition from rows};
 
@@ -309,6 +314,7 @@
   if[not 99h=type cfg; :.kafka.c.new[alias;cfg;cfg]];
   cfg:@[cfg;where 11h=type each cfg;{[names] "," sv string names}];
   .kafka.c.new[alias;.kafka.i.PRODUCER_KEYS _ cfg;.kafka.i.CONSUMER_KEYS _ cfg]};
+
 .kafka.i.close:{[token]
   h:.kafka.c.handle token;
   delete from `.kafka.i.subs where handle=h;
@@ -317,6 +323,7 @@
   .kafka.i.opts:keys_of[.kafka.i.opts;h] _ .kafka.i.opts;
   .kafka.i.samples:keys_of[.kafka.i.samples;h] _ .kafka.i.samples;
   .kafka.c.destroy token};
+
 / @ignore
 .kafka.call:{[token;msg;sync]
   if[not 0h=.Q.c.lty msg; '`type];
@@ -328,6 +335,7 @@
 
 .kafka.i.run:{[target;msgs] @[{[target;batch] (1b;target batch)}[target]; msgs; {[err] (0b;err)}]};
 .kafka.i.deliver:{[h;batch] {[h;batch;topic] @[.kafka.i.deliver_topic[h;batch];topic;.kafka.i.astray[h;batch;topic]]}[h;batch] each distinct batch`topic; };
+
 / a signal out of one topic's delivery holds that topic alone, and says so on stderr
 .kafka.i.astray:{[h;batch;topic;err]
   -2 "kafka: ",string[topic],": '",err;
@@ -336,8 +344,10 @@
   msgs:batch where batch[`topic]=topic;
   @[.kafka.c.hold[h];0!select offset:min offset by topic,partition from msgs;{[err] -2 "kafka: hold: '",err}];
   .kafka.i.subs[(h;topic);`paused]:1b};
+
 / errcb told; a signal out of it is one stderr line carrying what it was told and its own error
 .kafka.i.tell:{[h;code;reason] if[`errcb in key `.kafka; @[.kafka.errcb[h;code];reason;{[code;reason;err] -2 "kafka: ",string[code]," ",(-3!reason),"; .kafka.errcb failed: '",err}[code;reason]]]};
+
 .kafka.i.deliver_topic:{[h;batch;topic]
   sub:.kafka.i.subs (h;topic);
   msgs:batch where batch[`topic]=topic;
@@ -360,10 +370,12 @@
   reason:`topic`partition`offset`error!(topic;bad`partition;bad`offset;$[undecoded;bad`error;result 1]);
   .kafka.i.tell[h;$[undecoded;`decode;`target];reason];
   };
+
 / a one-argument target's batch: tombstones skipped when asked, `::` in data otherwise
 .kafka.i.raw:{[h;topic;msgs]
   if[`skip=.kafka.i.opts[(h;topic);`tombstones]; msgs:msgs where not (::)~/:msgs`data];
   (.kafka.i.targets (h;topic)) msgs};
+
 .kafka.i.land:{[h;topic;sub;msgs]
   opts:.kafka.i.opts (h;topic);
   target:.kafka.i.targets (h;topic);
@@ -376,6 +388,7 @@
   misc:`topic`partitions`offsets`rows`tombstones!(topic;distinct msgs`partition;(min;max)@\:msgs`offset;count decoded 0;tombs);
   $[-11h=type target; if[count decoded 0; target upsert decoded 0]; target[decoded 0;rejects;misc]];
   (count rejects;$[`skip=opts`tombstones; count tombs; 0])};
+
 / (rows; rejects; tombstones): a null value (a tombstone) is a message, by the tombstones option a row of typed nulls
 / beside its message columns (data `:: in a raw decode), skipped, or a reject; an empty value is a decode reject
 .kafka.i.decode:{[msgs;dec;opts;target]
@@ -405,7 +418,9 @@
   meta_cols:opts`meta;
   if[(count meta_cols) and count at; rows:$[98h=type rows; (meta_cols#msgs at),'rows; meta_cols#msgs at]];
   (rows;`partition`offset xasc rejects;tombs)};
+
 .kafka.i.rejects:{[msgs;bad;errs] (.kafka.i.META#msgs bad),'([] error:errs; bytes:msgs[bad;`data])};
+
 / the batch as JSON lines through .j.read's target seam: a blank message is a reject .j.read would skip, and a
 / batch it refuses whole (nothing in it parses) is decoded a line at a time so each message's verdict is its own
 .kafka.i.json:{[msgs;opts;target]
@@ -442,6 +457,7 @@
     if[(count err) or count .kafka.i.rj; bad,:good idx; errs,:$[count err; `$err; first .kafka.i.rj`error]];
     idx+:1];
   (.kafka.i.decoded_rows[]; blank,bad; .kafka.i.why[lines;blank,bad;first_errs,errs;opts;target])};
+
 / each reject's reason in words: the loader's one-word verdict, then what in the message earned it
 .kafka.i.why:{[lines;idx;errs;opts;target]
   existing:$[-11h=type target; @[value;target;{[err] ::}]; ::];
@@ -464,7 +480,9 @@
       $[10h=type got; (not want in "sC*") and null (upper want)$got; want in "bhijef"; not (type got) in -1 -9h; 0b]}[fields]'[key wanted;value wanted];
     if[any wrong; col:(key wanted) first where wrong; :"type: ",string[col]," is ",(.j.j fields col),", wanted ",wanted col];
     string[err],": ",text}[wanted;path]'[lines idx;errs]};
+
 .kafka.i.decoded_rows:{[] $[`tmp in key `.kafka.i; .kafka.i.tmp; ()]};
+
 .kafka.i.oracle:{[target;meta_cols]
   existing:$[-11h=type target; @[value;target;{[err] ::}]; ::];
   $[(type existing) in 98 99h; .kafka.i.tmp:0#((cols existing) except meta_cols)#0!existing; ![`.kafka.i;();0b;enlist `tmp]];
@@ -473,6 +491,7 @@
 / the table coordinate `:pq:kafka:alias:topic/ - every door reads to the high-water mark at the call
 .kafka.i.load:{[token;names] $[names~(::); .kafka.i.topics token; (),names]};
 .kafka.i.topics:{[token] names:exec distinct topic from .kafka.c.metadata token; names where not names like "__*"};
+
 .kafka.i.sample:{[token;topic]
   h:.kafka.c.handle token;
   if[(h;topic) in key .kafka.i.samples; :.kafka.i.samples (h;topic)];
@@ -481,6 +500,7 @@
   / an empty topic's columns are not its schema yet: sample it again next time
   if[count rows; .kafka.i.samples[(h;topic)]:rows];
   rows};
+
 / a read's batch decoded as the topic's subscription decodes it, the read's own options over that, and strict whatever
 / levers the subscription keeps
 .kafka.i.decoded:{[token;topic;batch;given]
@@ -500,13 +520,16 @@
     if[not any opts`ignore_errors`store_rejects; .kafka.i.strict[topic;first bad]];
     if[opts`store_rejects; .kafka.i.keep[opts`rejects_table;bad]]];
   $[98h=type result 0; result 0; 0#.kafka.i.META#batch]};
+
 .kafka.i.strict:{[topic;bad]
   name:string topic;
   '"kafka: ",name," partition ",string[bad`partition]," offset ",string[bad`offset]," does not decode (",bad[`error],
     "); .kafka.read[h;(`",name,";(enlist `ignore_errors)!enlist 1b)] skips bad messages, store_rejects keeps them"};
+
 / rejects land keyed by topic partition offset, so a message rejected twice is one row
 .kafka.i.keep:{[name;rejects]
   $[(type @[value;name;{[err] ::}]) in 98 99h; name upsert rejects; name set `topic`partition`offset xkey rejects]};
+
 / the .kafka.read bounds a where clause pushes down, from its literal partition=, partition in, offset within/>/>=/</<=
 / and msgtime within/>/>= constraints; the clause is re-applied in full afterwards, so a bound only prunes
 .kafka.i.bounds:{[clauses]
@@ -528,6 +551,7 @@
       if[(verb~(within)) and 12h=type lit; since:lit 0]]];
   given:(not parts~(::); not all null span; not null since);
   (`partition`offset`msgtime where given)!(parts;span;since) where given};
+
 / @ignore
 .kafka.bind:{[token;topic] cols .kafka.i.sample[token;topic]};
 / @ignore
@@ -537,19 +561,23 @@
 .kafka.count:{[token;topic] 0N};
 / @ignore
 .kafka.get:{[token;topic] .kafka.read[token;topic]};
+
 / @ignore
 .kafka.qsql:{[token;columns;tree]
   resolved:@[.pq.i.resolveSeam[columns];tree;{[err] ::}];
   if[resolved~(::); :(::)];
   rows:.kafka.read[token;(resolved 0;.kafka.i.bounds resolved 1)];
   (?) . (enlist rows),1_resolved};
+
 / @ignore
 .kafka.set:{[token;topic;rows] '`domain};
+
 / rows as JSON lines for the wire: full precision whatever \P, and finite timestamps, datetimes and dates as ISO 8601
 .kafka.i.json_rows:{[rows]
   finite:{[at] not (null at) or $[-15h=type at; 0w=abs "f"$at; -14h=type at; 0Wi=abs "i"$at; 0W=abs "j"$at]};
   iso:{[finite;col] $[(type col) in 12 14 15h; {[finite;at] $[finite at; @[string at;$[-14h=type at; 4 7; 4 7 10];:;$[-14h=type at; "--"; "--T"]]; at]}[finite] each col; col]}[finite];
   {[row] .j.jd (row;(enlist `prec)!enlist 0)} each flip iso each flip rows};
+
 / @ignore
 .kafka.upsert:{[token;topic;rows]
   if[not 98h=type rows; '`type];

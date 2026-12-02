@@ -35,6 +35,7 @@ i.init:{ [func]
     @[value func;::;{'lg "setUpError",x}]};
 
 i.win:{[] "w"=first string .z.o};
+
 i.text:{[p] s:$[10h=abs type p; (),p; string p]; s:$[":"=first s; 1_s; s]; s:$[.pkg.i.win[]; ssr[s;"\\";"/"]; s];
     $["-"=first s; "./",s; s]};
 
