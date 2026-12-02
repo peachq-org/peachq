@@ -97,7 +97,8 @@
 / a symbol names a global table each batch's rows are upserted into (created when absent, upserted when keyed; its
 / meta fixes the types), decoded from JSON by default; every target takes options as (target;opts); a function of three arguments
 / {[rows;rejects;misc] ...} receives the decoded rows, the batch's reject records (under ignore_errors too) and misc
-/ (`topic`partitions`offsets`rows`tombstones, the last a table of the batch's tombstones); a function of ONE argument receives the raw batch table of topic partition offset msgtime msgkey headers data
+/ (`topic`partitions`offsets`rows`tombstones, the last a table of the batch's tombstones); a function of ONE argument
+/ receives the raw batch table of topic partition offset msgtime msgkey headers data
 / (msgkey and data byte vectors, headers a dict per message).  The batch's offsets are committed when the target returns,
 / unless the option commit is `manual.
 / A message that fails to decode, or a target that signals, leaves the batch uncommitted, rewinds and pauses the
@@ -346,13 +347,15 @@
   .kafka.i.subs[(h;topic);`paused]:1b};
 
 / errcb told; a signal out of it is one stderr line carrying what it was told and its own error
-.kafka.i.tell:{[h;code;reason] if[`errcb in key `.kafka; @[.kafka.errcb[h;code];reason;{[code;reason;err] -2 "kafka: ",string[code]," ",(-3!reason),"; .kafka.errcb failed: '",err}[code;reason]]]};
+.kafka.i.tell:{[h;code;reason]
+  if[`errcb in key `.kafka; @[.kafka.errcb[h;code];reason;{[code;reason;err] -2 "kafka: ",string[code]," ",(-3!reason),"; .kafka.errcb failed: '",err}[code;reason]]]};
 
 .kafka.i.deliver_topic:{[h;batch;topic]
   sub:.kafka.i.subs (h;topic);
   msgs:batch where batch[`topic]=topic;
   if[null sub`messages;
-    :.kafka.i.tell[h;`target;`topic`partition`offset`error!(topic;first msgs`partition;first msgs`offset;"no subscription takes this topic: its messages are neither delivered nor committed")]];
+    :.kafka.i.tell[h;`target;`topic`partition`offset`error!(topic;first msgs`partition;first msgs`offset;
+      "no subscription takes this topic: its messages are neither delivered nor committed")]];
   if[sub`paused; :.kafka.c.hold[h; 0!select offset:min offset by topic,partition from msgs]];
   raw:sub[`decode]=`batch;
   result:$[raw; .kafka.i.run[.kafka.i.raw[h;topic]; msgs]; .kafka.i.run[.kafka.i.land[h;topic;sub;]; msgs]];
@@ -575,7 +578,8 @@
 / rows as JSON lines for the wire: full precision whatever \P, and finite timestamps, datetimes and dates as ISO 8601
 .kafka.i.json_rows:{[rows]
   finite:{[at] not (null at) or $[-15h=type at; 0w=abs "f"$at; -14h=type at; 0Wi=abs "i"$at; 0W=abs "j"$at]};
-  iso:{[finite;col] $[(type col) in 12 14 15h; {[finite;at] $[finite at; @[string at;$[-14h=type at; 4 7; 4 7 10];:;$[-14h=type at; "--"; "--T"]]; at]}[finite] each col; col]}[finite];
+  iso:{[finite;col]
+    $[(type col) in 12 14 15h; {[finite;at] $[finite at; @[string at;$[-14h=type at; 4 7; 4 7 10];:;$[-14h=type at; "--"; "--T"]]; at]}[finite] each col; col]}[finite];
   {[row] .j.jd (row;(enlist `prec)!enlist 0)} each flip iso each flip rows};
 
 / @ignore

@@ -35,8 +35,8 @@
 / A table of the handle's catalog as a q table.  A table q wrote reads back as written.  Any other table reads by one q type
 / per DuckDB type, with no companion columns: NULL, INT_MIN and NaN are the q null, a NULL VARCHAR is "", a NULL BOOLEAN 0b,
 / a NULL list empty; VARCHAR is a string, DECIMAL a float, TIME a timespan, TIMESTAMPTZ its UTC instant; a timestamp past
-/ q's range is 0Wp, one before it -0Wp, a date outside it 'duckdb; .duckdb.inspect counts all of these; a column whose type q does not hold is left out (.duckdb.hidden names them).  Rows come in
-/ rowid order where the table has one.  .duckdb.getx and SQL read every column exactly.
+/ q's range is 0Wp, one before it -0Wp, a date outside it 'duckdb; .duckdb.inspect counts all of these; a column whose type q does not
+/ hold is left out (.duckdb.hidden names them).  Rows come in rowid order where the table has one.  .duckdb.getx and SQL read every column exactly.
 .duckdb.get:{[c;t] $[.duckdb.i.foreign[c;t];.duckdb.i.fread[c;t;.duckdb.i.fpull];.duckdb.c.get[c;t]]};
 / Create or replace a table of the handle's catalog from a q table, or from the pair .duckdb.getx answers.
 .duckdb.set:{[c;t;d] .duckdb.c.set[c;t;d]; t};

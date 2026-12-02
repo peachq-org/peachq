@@ -7,6 +7,7 @@
 / calls .help.c.loaddb and nothing else does.
 / >>> GENERATED from help-builtins.tsv by `python3 tools/gen-help-builtins.py`
 / >>> edit the TSV, rerun (it splices this block in place), commit both.
+/ @qlintsuppress LINE_LENGTH generated help data: one registration per name, its call lines joined
 .help.i.r[`abs;"abs -5 3 -2                         / 5 3 2                   take the magnitude, dropping the sign"];
 .help.i.r[`aj;"aj[`sym`time;trade;quote]           /                         as-of join: take the last y row at or before each x time"];
 .help.i.r[`aj0;"aj0[`sym`time;trade;quote]          /                         as-of join that keeps the matched row's own time"];
