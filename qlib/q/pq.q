@@ -269,7 +269,10 @@
 / @param verb a symbol or char naming a verb in .Q.ops[], or a function
 / @eg .pq.dr `neg
 / @eg .pq.dr "+"
-.pq.dr:{[verb] t:.Q.ops[]; i:(t`name)?$[-11h=type verb;verb;`$$[-10h=type verb;enlist verb;verb]]; $[i>=count t`name;"not in .Q.ops[]";t[`dyadic]i;.pq.drform[verb;`dyadic];.pq.drform[verb;`monadic]]};
+.pq.dr:{[verb]
+    t:.Q.ops[];
+    i:(t`name)?$[-11h=type verb;verb;`$$[-10h=type verb;enlist verb;verb]];
+    $[i>=count t`name;"not in .Q.ops[]";t[`dyadic]i;.pq.drform[verb;`dyadic];.pq.drform[verb;`monadic]]};
 
 / THE name resolver of every door that answers a select somewhere else (a DuckDB table, a parquet file, a q peer's table,
 / a kafka topic): one walk, so a name means the same through each.  .pq.i.resolve[cl;env;tree] answers the select's

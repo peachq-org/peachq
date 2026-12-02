@@ -532,6 +532,7 @@ generateReport:{ [runTestsResult; path]
     origC:system "c";
     system "c 2000 2000";
     f:hopen @[hdel; path; path];
+    / @qlintsuppress LINE_LENGTH(1) a long HTML string literal, kept whole
     f "<html xmlns='http://www.w3.org/1999/xhtml' xml:lang='en' ><head><meta http-equiv='content-type' content='text/html; charset=iso-8859-1' /><title>qUnit Run - TimeStored.com</title><link rel='stylesheet' href='http://www.timestored.com/css/qunit.css' type='text/css' media='screen' /><link rel='shortcut icon' type='image/png' href='http://www.timestored.com/favicon.png' /></head><body><div id='wrap'><div id='page'><div id='header'><h2><a class='qlogo' href='http://www.timestored.com/kdb-guides/kdb-regression-unit-tests?utm_source=qunitrun&utm_medium=app&utm_campaign=qunitrun' target='a'>q<span>Unit</span></a> - <a target='a' href='http://www.timestored.com'>TimeStored.com</a></h2></div><div id='main'>";
     f formatTable update cssClass:status from delete actual,expected,result,msg from runTestsResult;
     testToHtml:{ [f; testDict]
@@ -543,6 +544,7 @@ generateReport:{ [runTestsResult; path]
     f "<h2>Log</h2><textarea class='log'>";
     f each 2 _ .qunit.l;
     f "</textarea>";
+    / @qlintsuppress LINE_LENGTH(1) a long HTML string literal, kept whole
     f "<script src='http://www.timestored.com/js/qunit.js'></script></div><div id='footer'> <p>&copy; 2013 <a class='qlogo' href='http://www.timestored.com/kdb-guides/kdb-regression-unit-tests?utm_source=qunitrun&utm_medium=app&utm_campaign=qunitrun' target='a'>q<span>Unit</span></a> | <a target='a' href='http://www.timestored.com'>TimeStored.com</a> | <a target='a' href='http://www.timestored.com/kdb-training?utm_source=qunitrun&utm_medium=app&utm_campaign=qunitrun'>KDB Training</a> | <a target='a' href='http://www.timestored.com/contact?utm_source=qunitrun&utm_medium=app&utm_campaign=qunitrun'>Contact Us</a></p></div></div></div>";
     hclose f;
     setConsole origC;
