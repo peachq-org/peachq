@@ -1,4 +1,4 @@
-/* q_beep — the .termbox.i.beep native: a blocking tone (hz, ms) — ALSA on
+/* q_beep — the .termbox.c.beep native: a blocking tone (hz, ms) — ALSA on
  * Linux, Beep() on Windows, CoreAudio on macOS — with the terminal bell as the
  * fallback wherever no audio path opens.  Bound by `.pq.load_natives` beside
  * the termbox natives; `.termbox` wraps .termbox.beep on top. */

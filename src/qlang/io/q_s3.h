@@ -21,7 +21,7 @@ ray_t* q_s3_read(ray_t* pathstr, int64_t off, int64_t want);
 /* `key` of the prefix: the sorted names one level under it, () when nothing is there, NULL when it names an object. */
 ray_t* q_s3_list(ray_t* pathstr);
 
-void q_s3_register(void);                     /* `.pq.load_natives`s3`: .s3.i.config .s3.i.which .s3.i.configs */
+void q_s3_register(void);                     /* `.pq.load_natives`s3`: .s3.c.config .s3.c.which .s3.c.configs */
 
 void q_s3_mirror(void);                       /* every config, the default resolved, into DuckDB's main as it opens */
 

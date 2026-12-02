@@ -38,7 +38,7 @@
 / @eg exec val from .md.parse "```q\n1+1\n```\n\n```sh\nls\n```\n" where kind=`code, info like "q*"
 / @eg first exec val from .md.parse["|a|b|\n|-|-|\n|1|x|"] where kind=`table
 .md.parse:{[source]
-  t:.md.i.parse .md.i.text source;
+  t:.md.c.parse .md.i.text source;
   @[t;`val;@[;where t[`kind]=`table;.md.i.csv]]};
 
 / The document rendered as XHTML: the contents of <body>, following the CommonMark reference rendering.
@@ -47,4 +47,4 @@
 / @return (string) the XHTML
 / @throws type a source that is none of those
 / @eg .md.html "# Title\n\nSome *text*.\n\n---\n"
-.md.html:{[source] .md.i.html .md.i.text source};
+.md.html:{[source] .md.c.html .md.i.text source};

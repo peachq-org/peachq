@@ -89,7 +89,7 @@
 / @return (string)
 / @throws kafka librdkafka not found - set PEACHQ_KAFKA_LIB or install it
 / @eg .kafka.version[]
-.kafka.version:{[] .kafka.i.version[]};
+.kafka.version:{[] .kafka.c.version[]};
 
 / Subscribe the alias to a topic.  The target decides what a batch becomes:
 / a symbol names a global table each batch's rows are upserted into (created when absent, upserted when keyed; its
@@ -126,12 +126,12 @@
   if[not -11h=type topic; '`type];
   if["^"=first string topic; '"kafka: sub ",string[topic]," is a pattern, not a topic; .kafka.sub takes a topic's name"];
   sub:.kafka.i.sub_target target;
-  h:.kafka.i.handle h;
+  h:.kafka.c.handle h;
   current:.kafka.i.subs (h;topic);
   / a live subscription only changes its target: resuming an unpaused partition would refetch it from the start
-  $[null current`messages; .kafka.i.subscribe[h; distinct topic,exec topic from .kafka.i.subs where handle=h];
-    current`paused; .kafka.i.resume[h;topic]; ::];
-  if[not null sub[1]`max_per_wake; .kafka.i.max_wake[h;sub[1]`max_per_wake]];
+  $[null current`messages; .kafka.c.subscribe[h; distinct topic,exec topic from .kafka.i.subs where handle=h];
+    current`paused; .kafka.c.resume[h;topic]; ::];
+  if[not null sub[1]`max_per_wake; .kafka.c.max_wake[h;sub[1]`max_per_wake]];
   `.kafka.i.subs upsert (h;topic;sub 2;0^current`messages;0^current`rejected;0^current`tombstones;current`lastoffset;0b);
   .kafka.i.targets[(h;topic)]:sub 0;
   .kafka.i.opts[(h;topic)]:sub 1;
@@ -151,7 +151,7 @@
     target:target 0];
   symbol:-11h=type target;
   if[not symbol or 100h<=type target; '`type];
-  arity:$[symbol; 0; .kafka.i.rank target];
+  arity:$[symbol; 0; .kafka.c.rank target];
   if[not arity in 0 1 3; '`rank];
   if[null opts`tombstones; opts[`tombstones]:$[symbol; `reject; `row]];
   if[(arity=1) and opts[`tombstones]=`reject; '"kafka: option tombstones: a one-argument target gets the raw batch, so `row or `skip"];
@@ -176,14 +176,14 @@
 / Drop a topic from the alias's subscription.
 / @eg .kafka.unsub[h;`trades]
 .kafka.unsub:{[h;topic]
-  h:.kafka.i.handle h;
+  h:.kafka.c.handle h;
   / librdkafka keeps a partition's pause across a resubscribe, so a later sub would never fetch it
-  if[.kafka.i.subs[(h;topic);`paused]; .kafka.i.resume[h;topic]];
+  if[.kafka.i.subs[(h;topic);`paused]; .kafka.c.resume[h;topic]];
   .kafka.i.subs:(enlist (h;topic)) _ .kafka.i.subs;
   .kafka.i.targets:(enlist (h;topic)) _ .kafka.i.targets;
   .kafka.i.opts:(enlist (h;topic)) _ .kafka.i.opts;
   .kafka.i.samples:(enlist (h;topic)) _ .kafka.i.samples;
-  .kafka.i.subscribe[h; exec topic from .kafka.i.subs where handle=h];
+  .kafka.c.subscribe[h; exec topic from .kafka.i.subs where handle=h];
   };
 
 / The subscriptions of an alias (h) or of every alias ([]): topic target decode messages rejected tombstones
@@ -192,7 +192,7 @@
 / @eg .kafka.subs h
 .kafka.subs:{[h]
   subs:0!.kafka.i.subs;
-  if[not h~(::); subs:select from subs where handle=.kafka.i.handle h];
+  if[not h~(::); subs:select from subs where handle=.kafka.c.handle h];
   targets:$[count subs; .kafka.i.targets each flip (subs`handle;subs`topic); ()];
   subs:`handle`topic`target xcols update target:targets from subs;
   $[h~(::); subs; delete handle from subs]};
@@ -205,7 +205,7 @@
 / the whole call is checked before anything is queued, and () is 'kafka (nothing to publish)
 / @eg .kafka.pub[h;`trades;"AAPL";"{\"sym\":\"AAPL\",\"px\":1.5}"]
 / @eg .kafka.pub[h;`trades;`;("{\"sym\":\"IBM\",\"px\":1}";"{\"sym\":\"IBM\",\"px\":2}")]
-.kafka.pub:{[h;topic;msgkey;data] .kafka.i.produce[h;topic;msgkey;.kafka.i.payloads[msgkey;data]]};
+.kafka.pub:{[h;topic;msgkey;data] .kafka.c.produce[h;topic;msgkey;.kafka.i.payloads[msgkey;data]]};
 
 / the whole of a publish checked before any of it is queued: one payload (a string, a byte vector, or :: for a
 / tombstone) or a non-empty list of them, and a key per payload when keys are a list
@@ -224,14 +224,14 @@
 / Wait up to ms for every message the alias has queued to be delivered.
 / @throws kafka Local: Timed out when some are still queued
 / @eg .kafka.flush[h;5000]
-.kafka.flush:{[h;ms] .kafka.i.flush[h;ms]};
+.kafka.flush:{[h;ms] .kafka.c.flush[h;ms]};
 
 / The alias's assigned partitions: topic partition committed position low high lag.  position is the next offset the
 / alias reads (the delivered position, else the committed one, else low) and lag is high-position.  The table is empty
 / until the group assigns the partitions, in the first wakes after .kafka.sub; caught up is a non-empty table whose
 / lag is all 0.
 / @eg .kafka.offsets h
-.kafka.offsets:{[h] .kafka.i.offsets h};
+.kafka.offsets:{[h] .kafka.c.offsets h};
 
 / Commit what a target processed, synchronously: x is its rows (any table with topic partition offset - the meta
 / option keeps them) or the misc of a batch from one partition.  Each partition's commit is the offset after the last
@@ -243,7 +243,7 @@
 / @eg .kafka.commit[h;([] topic:enlist `trades; partition:enlist 0i; offset:enlist 0)]
 .kafka.commit:{[h;x]
   offsets:.kafka.i.next .kafka.i.processed x;
-  if[count offsets; .kafka.i.commit[h;offsets;0b]];
+  if[count offsets; .kafka.c.commit[h;offsets;0b]];
   };
 / the topic partition offset rows of x, a table or a batch's misc, or a 'type that says what x is
 .kafka.i.processed:{[x]
@@ -265,12 +265,12 @@
 / @eg .kafka.assign[h;(enlist `trades)!enlist 0 1]
 .kafka.assign:{[h;parts]
   if[99h=type parts; parts:raze {[topic;ids] ([] topic:count[ids]#topic; partition:"i"$(),ids)}'[key parts; value parts]];
-  .kafka.i.assign[h;parts]};
+  .kafka.c.assign[h;parts]};
 
 / The broker's topics as a table of topic partition leader replicas low high; a topic deleted while it is listed is
 / left out.
 / @eg .kafka.metadata h
-.kafka.metadata:{[h] .kafka.i.metadata h};
+.kafka.metadata:{[h] .kafka.c.metadata h};
 
 / Read a topic to its high-water mark at the call: every message, decoded as .kafka.sub decodes the topic (JSON when
 / unsubscribed), message columns first.  (topic;opts) narrows or relaxes it.  Three keys bound the read: partition (an
@@ -297,7 +297,7 @@
   if[not -12h=type since; '`type];
   lo:$[not null span 0; 0|span 0; not null since; since; 0];
   hi:$[null span 1; ::; 1+span 1];
-  rows:.kafka.i.decoded[h;topic;.kafka.i.read[h;topic;$[parts~(::); ::; "i"$(),parts];lo;hi;.kafka.TIMEOUT];given];
+  rows:.kafka.i.decoded[h;topic;.kafka.c.read[h;topic;$[parts~(::); ::; "i"$(),parts];lo;hi;.kafka.TIMEOUT];given];
   if[not parts~(::); rows:rows where rows[`partition] in "i"$(),parts];
   if[not null span 0; rows:rows where rows[`offset]>=span 0];
   if[not null span 1; rows:rows where rows[`offset]<=span 1];
@@ -306,24 +306,24 @@
 
 / a symbol list value is spelled as librdkafka writes a list: joined with commas
 .kafka.i.open:{[alias;cfg]
-  if[not 99h=type cfg; :.kafka.i.new[alias;cfg;cfg]];
+  if[not 99h=type cfg; :.kafka.c.new[alias;cfg;cfg]];
   cfg:@[cfg;where 11h=type each cfg;{[names] "," sv string names}];
-  .kafka.i.new[alias;.kafka.i.PRODUCER_KEYS _ cfg;.kafka.i.CONSUMER_KEYS _ cfg]};
+  .kafka.c.new[alias;.kafka.i.PRODUCER_KEYS _ cfg;.kafka.i.CONSUMER_KEYS _ cfg]};
 .kafka.i.close:{[token]
-  h:.kafka.i.handle token;
+  h:.kafka.c.handle token;
   delete from `.kafka.i.subs where handle=h;
   keys_of:{[dict;h] (key dict) where (key dict)[;0]=h};
   .kafka.i.targets:keys_of[.kafka.i.targets;h] _ .kafka.i.targets;
   .kafka.i.opts:keys_of[.kafka.i.opts;h] _ .kafka.i.opts;
   .kafka.i.samples:keys_of[.kafka.i.samples;h] _ .kafka.i.samples;
-  .kafka.i.destroy token};
+  .kafka.c.destroy token};
 / @ignore
 .kafka.call:{[token;msg;sync]
   if[not 0h=.Q.c.lty msg; '`type];
   if[not count[msg] in 2 3; '`length];
   msgkey:$[3=count msg; msg 1; ::];
-  .kafka.i.produce[token;msg 0;msgkey;.kafka.i.payloads[msgkey;last msg]];
-  if[sync; .kafka.i.flush[token;.kafka.TIMEOUT]];
+  .kafka.c.produce[token;msg 0;msgkey;.kafka.i.payloads[msgkey;last msg]];
+  if[sync; .kafka.c.flush[token;.kafka.TIMEOUT]];
   };
 
 .kafka.i.run:{[target;msgs] @[{[target;batch] (1b;target batch)}[target]; msgs; {[err] (0b;err)}]};
@@ -334,7 +334,7 @@
   if[not (h;topic) in key .kafka.i.subs; :(::)];
   if[.kafka.i.subs[(h;topic);`paused]; :(::)];
   msgs:batch where batch[`topic]=topic;
-  @[.kafka.i.hold[h];0!select offset:min offset by topic,partition from msgs;{[err] -2 "kafka: hold: '",err}];
+  @[.kafka.c.hold[h];0!select offset:min offset by topic,partition from msgs;{[err] -2 "kafka: hold: '",err}];
   .kafka.i.subs[(h;topic);`paused]:1b};
 / errcb told; a signal out of it is one stderr line carrying what it was told and its own error
 .kafka.i.tell:{[h;code;reason] if[`errcb in key `.kafka; @[.kafka.errcb[h;code];reason;{[code;reason;err] -2 "kafka: ",string[code]," ",(-3!reason),"; .kafka.errcb failed: '",err}[code;reason]]]};
@@ -343,17 +343,17 @@
   msgs:batch where batch[`topic]=topic;
   if[null sub`messages;
     :.kafka.i.tell[h;`target;`topic`partition`offset`error!(topic;first msgs`partition;first msgs`offset;"no subscription takes this topic: its messages are neither delivered nor committed")]];
-  if[sub`paused; :.kafka.i.hold[h; 0!select offset:min offset by topic,partition from msgs]];
+  if[sub`paused; :.kafka.c.hold[h; 0!select offset:min offset by topic,partition from msgs]];
   raw:sub[`decode]=`batch;
   result:$[raw; .kafka.i.run[.kafka.i.raw[h;topic]; msgs]; .kafka.i.run[.kafka.i.land[h;topic;sub;]; msgs]];
   / a target that unsubscribed or closed the alias ended the subscription: no commit, no tally
   if[not (h;topic) in key .kafka.i.subs; :(::)];
   if[result 0;
-    if[`auto=.kafka.i.opts[(h;topic);`commit]; .kafka.i.commit[h;.kafka.i.next msgs;1b]];
+    if[`auto=.kafka.i.opts[(h;topic);`commit]; .kafka.c.commit[h;.kafka.i.next msgs;1b]];
     tally:$[raw; (0;$[`skip=.kafka.i.opts[(h;topic);`tombstones]; sum (::)~/:msgs`data; 0]); result 1];
     .kafka.i.subs[(h;topic);`messages`rejected`tombstones`lastoffset]:(sub[`messages]+count msgs; sub[`rejected]+tally 0; sub[`tombstones]+tally 1; max msgs`offset);
     :(::)];
-  .kafka.i.hold[h; 0!select offset:min offset by topic,partition from msgs];
+  .kafka.c.hold[h; 0!select offset:min offset by topic,partition from msgs];
   .kafka.i.subs[(h;topic);`paused]:1b;
   undecoded:result[1]~"decode";
   bad:$[undecoded; .kafka.i.failed; first msgs];
@@ -472,19 +472,19 @@
 
 / the table coordinate `:pq:kafka:alias:topic/ - every door reads to the high-water mark at the call
 .kafka.i.load:{[token;names] $[names~(::); .kafka.i.topics token; (),names]};
-.kafka.i.topics:{[token] names:exec distinct topic from .kafka.i.metadata token; names where not names like "__*"};
+.kafka.i.topics:{[token] names:exec distinct topic from .kafka.c.metadata token; names where not names like "__*"};
 .kafka.i.sample:{[token;topic]
-  h:.kafka.i.handle token;
+  h:.kafka.c.handle token;
   if[(h;topic) in key .kafka.i.samples; :.kafka.i.samples (h;topic)];
   / a schema, not data: the sample skips a message that does not decode
-  rows:.kafka.i.decoded[token;topic;.kafka.i.read[token;topic;::;neg .kafka.SAMPLE;::;.kafka.TIMEOUT];(enlist `ignore_errors)!enlist 1b];
+  rows:.kafka.i.decoded[token;topic;.kafka.c.read[token;topic;::;neg .kafka.SAMPLE;::;.kafka.TIMEOUT];(enlist `ignore_errors)!enlist 1b];
   / an empty topic's columns are not its schema yet: sample it again next time
   if[count rows; .kafka.i.samples[(h;topic)]:rows];
   rows};
 / a read's batch decoded as the topic's subscription decodes it, the read's own options over that, and strict whatever
 / levers the subscription keeps
 .kafka.i.decoded:{[token;topic;batch;given]
-  h:.kafka.i.handle token;
+  h:.kafka.c.handle token;
   if[0=count batch; :$[(h;topic) in key .kafka.i.samples; 0#.kafka.i.samples (h;topic); .kafka.i.META#batch]];
   sub:.kafka.i.subs (h;topic);
   subscribed:not null sub`messages;
@@ -553,6 +553,6 @@
 / @ignore
 .kafka.upsert:{[token;topic;rows]
   if[not 98h=type rows; '`type];
-  .kafka.i.produce[token;topic;::;.kafka.i.json_rows rows];
-  .kafka.i.flush[token;.kafka.TIMEOUT];
+  .kafka.c.produce[token;topic;::;.kafka.i.json_rows rows];
+  .kafka.c.flush[token;.kafka.TIMEOUT];
   topic};

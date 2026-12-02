@@ -1,7 +1,7 @@
 / help.q - the .help doc store: every doc comment the engine saw, queryable.
 / PURE q by owner ruling - no C implements the STORE; C only classifies comment
 / runs, calls the two hooks, and delivers the deferred builtin bundle behind the
-/ .help.i.loaddb native.  Re-pointing any of them is NOT a supported contract.
+/ .help.c.loaddb native.  Re-pointing any of them is NOT a supported contract.
 / Schema after qstudio's man.q.  Headers are parsed ON INGEST - only the
 / structured rows are stored, so a changed parse rule means "reload the file".
 / ALWAYS-ON: the core bootstrap loads this file (q_runtime.c), last of the
@@ -13,7 +13,7 @@
 / help-db.q, file-less and line-less like every other builtin.  That whole
 / file, page entries included, is deferred: FIRST HELP ACCESS is the one thing
 / that loads it (owner 2026-09-03) - not boot, not a library load.  Every READER
-/ calls .help.i.loaddb (get/text/find/i.index/show/full); .help.oneline does
+/ calls .help.c.loaddb (get/text/find/i.index/show/full); .help.oneline does
 / NOT, because it fires on every line typed and must never pull in a load as
 / a side effect of typing.  So the REPL hint for a builtin is dark until the
 / session's first real lookup, and live after it.
@@ -99,7 +99,7 @@
 
 / one name's documentation as text - its description, then its tags.
 .help.get:{[name]
-  .help.i.loaddb[];
+  .help.c.loaddb[];
   render:{[n;r]
     tagline:{[t;p;d]
       h:"  @",string[t],$[null p;"";" ",string p];
@@ -156,7 +156,7 @@
 / exactly one documented match answers ITS page, else the matching rows come
 / back as a table to narrow by (empty = no match).
 .help.text:{[pattern]
-  .help.i.loaddb[];
+  .help.c.loaddb[];
   if[.help.i.blank pattern;:.help.i.index[]];
   lw:.help.i.ladder .help.i.str pattern;
   t:lw where 0<count each lw;
@@ -165,8 +165,8 @@
   $[1=count m:distinct r`fullname;.help.get first m;r]}
 
 / the effective console (rows;cols): `\c`, its auto (`0N`) axes filled from
-/ the live terminal (.help.i.termsize, a C native bound at boot).
-.help.i.csize:{[] .help.i.termsize[]^system"c"}
+/ the live terminal (.help.c.termsize, a C native bound at boot).
+.help.i.csize:{[] .help.c.termsize[]^system"c"}
 
 / lines clipped to the console width with the console's own `..` mark, so no
 / printed help line ever wraps.
@@ -200,7 +200,7 @@
 .help.i.out:{[r] $[10h=type r;-1 "\n" sv .help.i.clip "\n" vs r;show r];}
 
 .help.i.show:{[pattern]
-  .help.i.loaddb[];
+  .help.c.loaddb[];
   if[.help.i.blank pattern;:.help.i.out .help.i.index[]];
   s:.help.i.str pattern;
   lw:.help.i.ladder s;
@@ -221,7 +221,7 @@
 / the OTHER printing door (`??`): the full ladder, plain text, no gutter, no
 / preview.  Kept separate from .help.show because the two spellings mean
 / different things at the prompt; both print, neither returns.
-.help.full:{[pattern] @[{[p] .help.i.loaddb[]; .help.i.out .help.text p};pattern;{[e] -1 "help: ",e;}];}
+.help.full:{[pattern] @[{[p] .help.c.loaddb[]; .help.i.out .help.text p};pattern;{[e] -1 "help: ",e;}];}
 
 / the datatype reference, transcribed from basics/datatypes.md: a VALUE, not a
 / function, because it is a constant - which pins help.q after dotq.q for .Q.t,
@@ -372,7 +372,7 @@
 / name included, so one term can name a row the other describes and prose
 / naming a private still finds it.
 .help.find:{[pattern]
-  .help.i.loaddb[];
+  .help.c.loaddb[];
   ps:.help.i.globs lower .help.i.str pattern;
   t:.help.args[];
   if[0=count t;:t];
@@ -511,7 +511,7 @@
 / the session holds (.help.namespaces: the library's files and the user's own),
 / or the `\l pq` line while none is loaded.  Layout is prose: order lives here.
 .help.i.index:{[]
-  .help.i.loaddb[];
+  .help.c.loaddb[];
   row:{[p] "  ",.help.oneline p};
   ns:`ns xasc select from .help.namespaces[] where not ns in `.z`.Q`.h`.j;
   ns:{[n;s] "  ",.help.i.line["\\?",string n;s]}'[ns`ns;ns`summary];

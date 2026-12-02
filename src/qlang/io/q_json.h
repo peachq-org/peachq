@@ -17,7 +17,7 @@ typedef enum { Q_JSON_AUTO = 0, Q_JSON_ARRAY, Q_JSON_ND } q_json_frame_t;
  * binding.  Owned table, or an owned error. */
 ray_t* q_json_read_table(ray_t* src, q_json_frame_t frame);
 
-/* Bind the `.j.i.read` / `.j.i.info` natives behind `.j.read` / `.j.info`
+/* Bind the `.j.c.read` / `.j.c.info` natives behind `.j.read` / `.j.info`
  * call.  At the `\l pq` GATE, not q_runtime_create: `.j` pre-gate is kdb's three. */
 void q_json_register(void);
 

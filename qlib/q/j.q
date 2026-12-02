@@ -51,11 +51,11 @@
 / @eg .j.read["{\"a\":1}\n{\"a\":2}\n";::;::;()!()]
 / @eg .j.read["{\"status\":\"OK\",\"results\":[{\"t\":\"2026.01.01\"}]}";::;(enlist `t)!enlist "d";(enlist `path)!enlist `results]
 / @eg .j.read["[{\"a\":1}]";`t;::;()!()]
-.j.read:{[source;target;types;opts] r:.j.i.frag[source;opts]; .j.i.read[r 0;target;types;r 1]};
+.j.read:{[source;target;types;opts] r:.j.i.frag[source;opts]; .j.c.read[r 0;target;types;r 1]};
 
 / The schema .j.read would use, as the dict its types argument takes, without loading the document.
 / A nested column, or one whose values do not share a q type, answers "*".  Only sample_size records are read.
 / @param opts the options dict .j.read takes
 / @return a dict of column name to type char
 / @eg .j.info["[{\"a\":1,\"b\":\"x\",\"o\":{\"p\":1}}]";()!()]
-.j.info:{[source;opts] r:.j.i.frag[source;opts]; .j.i.info[r 0;r 1]};
+.j.info:{[source;opts] r:.j.i.frag[source;opts]; .j.c.info[r 0;r 1]};

@@ -267,7 +267,7 @@ static ray_t* apply_profile(ray_t* f, ray_t* args) {
 }
 
 void q_profile_pq_register(void) {
-    const char* name = ".pq.i.profile";
+    const char* name = ".pq.c.profile";
     ray_t* f = ray_fn_binary(name, RAY_FN_NONE, apply_profile);
     q_env_bind_native(name, f, 2);
     drop(f);

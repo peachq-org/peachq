@@ -15,7 +15,7 @@
 #include "qlang/q_builtins.h"      /* q_count_fn — the count fallback */
 #include "qlang/eval/q_eval.h"     /* q_eval_apply_value / q_eval_apply_call_sym — THE apply seam and its by-name front */
 #include "lang/eval.h"             /* ray_eval_get_restricted */
-#include "lang/env.h"              /* ray_fn_vary — the .pq.i.load native */
+#include "lang/env.h"              /* ray_fn_vary — the .pq.c.load native */
 #include "table/sym.h"             /* ray_sym_intern_runtime, ray_sym_str */
 #include "core/ipc.h"              /* ray_ipc_conn_stamp — is the peer's socket still THAT connection */
 #include "qlang/q_dotz.h"          /* q_dotz_now_ns — the clock connection stamps are on */
@@ -951,7 +951,7 @@ ray_t* q_provider_key(ray_t* x) {
     return err ? err : names;
 }
 
-/* .pq.i.load[h; tables] — the handle (the alias sym, or the legacy int) spelled back to its coordinate */
+/* .pq.c.load[h; tables] — the handle (the alias sym, or the legacy int) spelled back to its coordinate */
 static ray_t* pq_load_fn(ray_t** args, int64_t n) {
     if (n != 2) return q_err(QE_RANK);
     ray_t* h = args[0];
@@ -964,7 +964,7 @@ static ray_t* pq_load_fn(ray_t** args, int64_t n) {
     return r;
 }
 
-/* .pq.i.info x — the provider's own hidden data, by coordinate form as `key` dispatches: a table coordinate asks
+/* .pq.c.info x — the provider's own hidden data, by coordinate form as `key` dispatches: a table coordinate asks
  * .X.info[token; name], a connection .X.info[token; ::]; a non-`:pq:` argument is 'type, a kind without the hook 'nyi */
 static ray_t* pq_info_fn(ray_t* x) {
     const char* s; size_t n;
@@ -988,7 +988,7 @@ static ray_t* pq_info_fn(ray_t* x) {
 }
 
 void q_provider_pq_register(void) {
-    static const char nm[] = ".pq.i.load", in[] = ".pq.i.info";
+    static const char nm[] = ".pq.c.load", in[] = ".pq.c.info";
     ray_t* obj = ray_fn_vary(nm, RAY_FN_NONE, pq_load_fn);
     q_env_bind_native(nm, obj, 2);
     ray_release(obj);

@@ -16,6 +16,6 @@ ray_t* q_zip_member(ray_t* arch, int64_t asize, const char* m, size_t mn, q_io_s
 /* OWNED list of the file entries' names (strings, a directory's left out), in central-directory order. */
 ray_t* q_zip_names(ray_t* arch, int64_t asize);
 
-void q_zip_register(void);                    /* `.pq.load_natives`zip`: .zip.i.info */
+void q_zip_register(void);                    /* `.pq.load_natives`zip`: .zip.c.info */
 
 #endif /* QLANG_Q_ZIP_H */

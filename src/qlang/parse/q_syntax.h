@@ -4,6 +4,6 @@
 #ifndef Q_SYNTAX_H
 #define Q_SYNTAX_H
 
-void q_syntax_pq_register(void);   /* binds .pq.i.syntax */
+void q_syntax_pq_register(void);   /* binds .pq.c.syntax */
 
 #endif

@@ -24,7 +24,7 @@
 / @eg .crypto.hash[`$"sha2-256";"abc"]
 / @eg raze string .crypto.hash[`md5;"abc"]
 / @eg .crypto.hash[`$"sha2-256";("abc";`abc;0x616263)]
-.crypto.hash:{[algo;data] .crypto.i.hash[algo;data]};
+.crypto.hash:{[algo;data] .crypto.c.hash[algo;data]};
 
 / The HMAC (RFC 2104) of data under secret, with the digest named by algo as .crypto.hash names it.
 / @param algo (symbol) the digest name, as .crypto.hash takes it
@@ -36,7 +36,7 @@
 / @throws type secret is not one text, bytes or symbol, or data (or an element of it) is not
 / @eg raze string .crypto.hmac[`$"sha2-256";"key";"abc"]
 / @eg .crypto.hmac[`$"sha2-256";"key";`abc`hello]
-.crypto.hmac:{[algo;secret;data] .crypto.i.hmac[algo;secret;data]};
+.crypto.hmac:{[algo;secret;data] .crypto.c.hmac[algo;secret;data]};
 
 / n cryptographically secure random bytes from OpenSSL's generator, which seeds itself from the OS; \S does not
 / reach it.
@@ -45,13 +45,13 @@
 / @throws domain n outside 1 to 4294967295
 / @throws type n is not an integer
 / @eg .crypto.randbytes 16
-.crypto.randbytes:{[n] .crypto.i.randbytes n};
+.crypto.randbytes:{[n] .crypto.c.randbytes n};
 
 / The digest names .crypto.hash accepts in this process: the seventeen it knows, less any this OpenSSL cannot
 / compute.
 / @return (symbol list) the names, always holding `$"sha2-256"
 / @eg .crypto.algos[]
-.crypto.algos:{[] .crypto.i.algos[]};
+.crypto.algos:{[] .crypto.c.algos[]};
 
 / SHA-256 of data: .crypto.hash[`$"sha2-256";].
 / @eg raze string .crypto.sha256 "abc"

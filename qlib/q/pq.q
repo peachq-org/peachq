@@ -19,14 +19,14 @@
 / @col pid the worker an owned alias kills on hclose; owned says it has one
 / @eg .pq.conns[]
 / @eg exec handle from .pq.conns[] where spec=`:pq:qfork:w1
-.pq.conns:{[] .pq.i.conns[]}
+.pq.conns:{[] .pq.c.conns[]}
 
 / What peachq itself holds behind a `:pq: handle, a dict of tables: a table coordinate answers `schema (col dtype
 / logical iskey t, as bound on first touch); an alias answers `tables (table origin bound: what is bound, `q or `duckdb
 / by the sidecar, when) and `stats (binds hits rebinds dropped).  Connection facts are .pq.conns[]; the catalog is SQL.
 / @param x the `:pq: symbol; anything else is 'type, an alias that is not open 'conn
 / @eg .pq.info hopen (`:pq:duckdb:demo;":memory:")
-.pq.info:{[x] .pq.i.info x}
+.pq.info:{[x] .pq.c.info x}
 
 / Declare which text columns of a DuckDB table or view q did not write are symbols, as the template table's types say.
 / The declaration is written into the database's _q_schema, so it stays with the table for every session, and replaces
@@ -47,9 +47,9 @@
   if[not (template~()) or 98h=type template; '`type];
   if[not .duckdb.i.foreign[h;t]; '`domain];
   tc:$[template~();0#`;cols template]; ty:$[count tc;exec t from meta template;""];
-  sc:.duckdb.i.info[h;t]`schema; j:(lower sc`col)?lower tc;
+  sc:.duckdb.c.info[h;t]`schema; j:(lower sc`col)?lower tc;
   ok:(0#0b),(ty="s") and {[sc;j] $[j<count sc;"VARCHAR"~sc[`dtype] j;0b]}[sc] each j;
-  d:distinct sc[`col] j where ok; .duckdb.i.declare[h;t;([] col:d; logical:(count d)#`symbol)];
+  d:distinct sc[`col] j where ok; .duckdb.c.declare[h;t;([] col:d; logical:(count d)#`symbol)];
   flip `col`type`applied!(tc;ty;ok)}
 
 / The syntax tree of q source text, for tools: `nodes`errors!(nodes;errors).  It never stops at an error: every
@@ -62,7 +62,7 @@
 / `adverb: an expr is each ;-separated slot, a cmd an opaque \ or <letter>) statement, args a [ after a term
 / @eg .pq.syntax "f:{[a;b] a+1}"
 / @eg (.pq.syntax "f:{x+1\ng:2")`errors
-.pq.syntax:{[src] .pq.i.syntax src}
+.pq.syntax:{[src] .pq.c.syntax src}
 
 / Every top-level definition in q source text, documented or not, for editors and tools.  The text is cut and its
 / comments read as \l reads them, and never run: a \l in it is not followed, \d is followed as text from the root, and
@@ -83,7 +83,7 @@
 
 / .pq.outline of src from its .pq.syntax nodes, for a caller that has them.
 .pq.i.outline_of:{[src;nodes]
-    outline:.pq.i.outline src;
+    outline:.pq.c.outline src;
     slots:`start xasc select start, end from nodes where kind=`expr, parent in exec id from nodes where parent=-1;
     tokens:`start xasc select start, end from nodes where not kind in `stmt`cmd`comment`expr;
     found:`at xasc outline`defs;
@@ -111,7 +111,7 @@
     `.pq.i.Docs set (names;docs;parsed);
     parsed};
 
-/ Per definition of found (.pq.i.outline's rows, by at), the type each declared parameter's signature slot checks
+/ Per definition of found (.pq.c.outline's rows, by at), the type each declared parameter's signature slot checks
 / (.pq.i.slot_type), ` where none, from the params of the first top-level lambda after its name within its slot,
 / which ends at ends.
 .pq.i.types:{[nodes;found;ends]
@@ -145,7 +145,7 @@
 / @eg .pq.valence (-)
 / @eg .pq.valence {x+y}[1]
 / @eg .pq.valence (@)
-.pq.valence:{[x] .pq.i.valence x}
+.pq.valence:{[x] .pq.c.valence x}
 
 / Measure elapsed time by q statement during .[f;args].
 / @param f (any) The callable or value to apply.
@@ -154,7 +154,7 @@
 / @throws access Under restricted evaluation, including reval.
 / @throws nyi When profiling is already active.
 / @eg .pq.profile[+;2 3]
-.pq.profile:{[f;args] .pq.i.profile[f;args]}
+.pq.profile:{[f;args] .pq.c.profile[f;args]}
 
 / Apply f . args under a deadline: once dur passes, signal 'stop, as Ctrl-C would, until the call has unwound.
 / @param dur (timespan|second|minute|time|int|long) The time allowed; an integer is milliseconds, as \t; 0 is no deadline.
@@ -166,7 +166,7 @@
 / @throws type When dur is not one of the types above.
 / @eg .pq.timeoutRun[1000;+;2 3]
 / @eg @[.pq.timeoutRun[100;{while[1b]}];enlist (::);{x}]
-.pq.timeoutRun:{[dur;f;args] .pq.i.timeoutRun[dur;f;args]}
+.pq.timeoutRun:{[dur;f;args] .pq.c.timeoutRun[dur;f;args]}
 
 / Open (or re-point) `:pq:q:alias on another q process, the same call as hopen (`:pq:q:alias;arg); answers that symbol.
 / @param arg (any) what hopen takes (port, `::5000, `:host:port:user:pass, (conn;timeout) ...), or a `conn`timeout dict
@@ -205,7 +205,7 @@
 / @eg .pq.tlsinfo[]
 / @eg first exec last_error from .pq.tlsinfo[] where transport=`peachq
 .pq.tlsinfo:{[]
-  t:enlist(enlist[`transport]!enlist`peachq),.pq.i.tlsinfo[];
+  t:enlist(enlist[`transport]!enlist`peachq),.pq.c.tlsinfo[];
   if[not`:pq:duckdb:main in exec spec from .pq.conns[];:t];
   q:"SELECT name, value FROM duckdb_settings() WHERE name IN ('ca_cert_file','enable_curl_server_cert_verification')";
   r:.duckdb.exec[.duckdb.main[];q];
@@ -219,13 +219,16 @@
 / The live terminal size, with the 25/80 fallback and [10,2000] clamp that \c 0N uses.
 / @return (rows;cols)
 / @eg .pq.termsize[]
-.pq.termsize:{[] .pq.i.termsize[]}
+.pq.termsize:{[] .pq.c.termsize[]}
+
+/ The parallel runner's knobs and counters as a dict, for tests of the parallel paths.
+.pq.dbg.par:{[] .pq.c.par[]};
 
 / Whether stdout should carry ANSI colour: PEACHQ_COLORS=0/1 overrides everything, then NO_COLOR (off), FORCE_COLOR
 / (on), else a tty whose TERM is not dumb.
 / @return boolean
 / @eg .pq.cancolor[]
-.pq.cancolor:{[] .pq.i.cancolor[]}
+.pq.cancolor:{[] .pq.c.cancolor[]}
 
 / The modern display of x as a string: exactly what the console prints when it is not in \classic mode, whatever the
 / session's mode, clipped by \c like .Q.s.  A table or keyed table is the pipe table; anything else is the text .Q.s
@@ -233,7 +236,7 @@
 / @param x (any) the value to render
 / @return (string) the display, ending in a newline
 / @eg .pq.render_modern ([]a:1 2;b:`x`y)
-.pq.render_modern:{[x] .pq.i.render_modern x};
+.pq.render_modern:{[x] .pq.c.render_modern x};
 
 / The console's syntax colours, role to colour, read by the highlighter at each redraw.  Roles: kw keywords, str
 / strings, esc string escapes, cmt comments, sym symbols, num numbers, tmp temporals and typed nulls, op verbs and
@@ -359,7 +362,7 @@
 / @param t (table) a table or keyed table
 / @return string, `-1`-ready
 / @eg .pq.summary ([]a:1 2 3;b:`x`y`x)
-.pq.summary:{[t] "  " sv .pq.i.facts t};
+.pq.summary:{[t] "  " sv .pq.c.facts t};
 
 / The qStudio evaluation wrapper, sent byte-identical (firms detect its prefix); 10485760 is qStudio's default size
 / gate.  Answers (sizeOk; $[sizeOk; ((runOk;`);value or (error;backtrace)); 0b]; consoleText).
@@ -401,8 +404,8 @@
   heads:where not texts like ")*";   / a q)) line is input to the debugger the q) line before it suspends into
   texts:{x where maxs not x=")"} each texts;
   lead:texts til first heads,count texts;
-  if[count lead; .pq.i.console[::;lead]];
-  {.pq.i.console[first x;1_x]} each heads cut texts};
+  if[count lead; .pq.c.console[::;lead]];
+  {.pq.c.console[first x;1_x]} each heads cut texts};
 
 / The text as a q string literal's body (qStudio's KdbHelper.escape, in its order): backslash, tab, CR, LF, quote.
 .pq.i.remote_escape:{[text]
@@ -625,4 +628,4 @@
 / @param files (symbol|symbol list) the files to load; [] for every library file
 / @return (symbol list) the files this call loaded
 / @eg .pq.load`regexp
-.pq.load:{[files] .pq.i.run $[files~(::);.pq.i.files;(),files] except .pq.i.loaded[]};
+.pq.load:{[files] .pq.i.run $[files~(::);.pq.i.files;(),files] except .pq.c.loaded[]};

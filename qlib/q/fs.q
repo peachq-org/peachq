@@ -89,8 +89,6 @@
     @[system; $[.fs.i.win[]; "rmdir /s /q ",a; "rm -rf -- ",a]; {'`io}];
     p};
 
-.fs.i.rmtree:.fs.i.rmtreeQ;
-
 / make a directory and any missing parents, answering its path: Python's os.makedirs with exist_ok=True, so an existing
 / directory is no error.  A file is 'domain.
 / @param p (any) a path, a string or a symbol - or a list of them
@@ -133,3 +131,4 @@
     dir};
 
 @[{.pq.load_natives x};`fs;::];
+.fs.i.rmtree:@[get; `.fs.c.rmtree; {[e] .fs.i.rmtreeQ}];

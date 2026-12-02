@@ -904,7 +904,7 @@ static ray_t* qd_name_arg(int slot, ray_t* x, qd_name_t* out) {
     return NULL;
 }
 
-/* .duckdb.i.qname `t — the name as SQL, so a q-side door spells it exactly as the C doors do. */
+/* .duckdb.c.qname `t — the name as SQL, so a q-side door spells it exactly as the C doors do. */
 static ray_t* qd_qname_fn(ray_t* x) {
     char t[256];
     qd_name_t name;
@@ -1169,7 +1169,7 @@ static int qd_dict_path(ray_t* d, ray_t** out) {
     return *out && !RAY_IS_ERR(*out);
 }
 
-/* .duckdb.i.open[alias; arg] — the host's open hook.  arg is the db path, or a dict of `path` beside DuckDB's own
+/* .duckdb.c.open[alias; arg] — the host's open hook.  arg is the db path, or a dict of `path` beside DuckDB's own
  * ATTACH/SET options (qd_config_apply; `timeout`, `stdout` and `stderr` mean nothing to an in-process engine and are
  * 'domain).  ":memory:"
  * is the shared in-memory catalog.  The alias names the catalog the path is attached under.  Answers the TOKEN. */
@@ -1237,7 +1237,7 @@ static ray_t* qd_close_fn(ray_t* x) {
     return RAY_NULL_OBJ;
 }
 
-/* .duckdb.i.main[] — the handle; a native rather than a q-cached token so the first call is what opens main */
+/* .duckdb.c.main[] — the handle; a native rather than a q-cached token so the first call is what opens main */
 static ray_t* qd_main_fn(ray_t** args, int64_t n) {
     ray_t* e = qd_door(args, n, 1, NULL);
     if (!e) e = qd_main_need();
@@ -1252,7 +1252,7 @@ static void qd_main_view_drop(const char* qn) {
     qd_bound_drop(g_main.slot, nm.key);
 }
 
-/* .duckdb.i.link[token; qname; table] — the q global qname, bound to the table the token's connection sees, becomes
+/* .duckdb.c.link[token; qname; table] — the q global qname, bound to the table the token's connection sees, becomes
  * the same-named VIEW in main's own catalog: CREATE OR REPLACE VIEW "qname" AS SELECT * FROM "cat"."schema"."table",
  * marked by its COMMENT so unlink and the loader can tell it from a user's view of that name.  A view, never a
  * copy; once the catalog detaches it errors on use, as the pointer's own get does.  A pointer into main's own
@@ -1287,7 +1287,7 @@ static ray_t* qd_link_wrap(ray_t** args, int64_t n) {
     return RAY_NULL_OBJ;
 }
 
-/* .duckdb.i.unlink[token; qname] — the token is not looked at: the view drops by name after its alias is closed too;
+/* .duckdb.c.unlink[token; qname] — the token is not looked at: the view drops by name after its alias is closed too;
  * the marker probe is what keeps a self-pointer symmetric and a user's own view of that name standing */
 static ray_t* qd_unlink_wrap(ray_t** args, int64_t n) {
     char qn[256];
@@ -1312,7 +1312,7 @@ static ray_t* qd_unlink_wrap(ray_t** args, int64_t n) {
     return RAY_NULL_OBJ;
 }
 
-/* .duckdb.i.hdel[c; t] — drop the OBJECT t names (a view when that is what it is, else a table) and its
+/* .duckdb.c.hdel[c; t] — drop the OBJECT t names (a view when that is what it is, else a table) and its
  * sidecar rows (a view's are its declarations): the one key law spells them, so nothing dropped outlives it in _q_schema. */
 static ray_t* qd_hdel_wrap(ray_t** args, int64_t n) {
     int slot = -1;
@@ -1337,7 +1337,7 @@ static ray_t* qd_hdel_wrap(ray_t** args, int64_t n) {
     return args[1];
 }
 
-/* .duckdb.i.tables[c] — the LOADABLE names of the connection's catalog, sorted: the tables and views of its current
+/* .duckdb.c.tables[c] — the LOADABLE names of the connection's catalog, sorted: the tables and views of its current
  * schema (a bare name binds there) less the bridge's own (the _q_schema sidecar; the link views, each already a q
  * name).  What .duckdb.load[h;::] binds. */
 static ray_t* qd_tables_fn(ray_t* x) {
@@ -1363,7 +1363,7 @@ static ray_t* qd_tables_fn(ray_t* x) {
     return out;
 }
 
-/* .duckdb.i.err[] — the last message behind a 'duckdb, any connection; [c] — that connection's */
+/* .duckdb.c.err[] — the last message behind a 'duckdb, any connection; [c] — that connection's */
 static ray_t* qd_err_fn(ray_t* x) {
     const char* m = g_err_last;
     if (x && !RAY_IS_NULL(x)) {
@@ -1380,7 +1380,7 @@ static const qd_bound_t* qd_bound_door(ray_t** args, int64_t n, int* slot, qd_na
     return q_duckdb_bound(*slot, name, e);
 }
 
-/* .duckdb.i.meta[h;`t] — kdb-exact ([c] t;f;a) from the bound table: t is the char of the column a fetch would yield */
+/* .duckdb.c.meta[h;`t] — kdb-exact ([c] t;f;a) from the bound table: t is the char of the column a fetch would yield */
 static ray_t* qd_meta_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
@@ -1389,7 +1389,7 @@ static ray_t* qd_meta_wrap(ray_t** args, int64_t n) {
     return b ? q_duckdb_schema_bound_meta(b) : e;
 }
 
-/* .duckdb.i.schema[h;`t] — the push's schema from the bound table, () for a table the sidecar does not mark as q's */
+/* .duckdb.c.schema[h;`t] — the push's schema from the bound table, () for a table the sidecar does not mark as q's */
 static ray_t* qd_schema_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
@@ -1398,7 +1398,7 @@ static ray_t* qd_schema_wrap(ray_t** args, int64_t n) {
     return b ? q_duckdb_schema_bound_schema(b, false) : e;
 }
 
-/* .duckdb.i.decl[h;`t] — a foreign table's declared columns from the bound table, ([] col; logical) */
+/* .duckdb.c.decl[h;`t] — a foreign table's declared columns from the bound table, ([] col; logical) */
 static ray_t* qd_decl_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
@@ -1407,7 +1407,7 @@ static ray_t* qd_decl_wrap(ray_t** args, int64_t n) {
     return b ? q_duckdb_schema_bound_decl(b) : e;
 }
 
-/* .duckdb.i.declare[h;`t;decl] — a foreign table's declarations replaced by decl ([] col; logical), in one
+/* .duckdb.c.declare[h;`t;decl] — a foreign table's declarations replaced by decl ([] col; logical), in one
  * transaction; with none to write, a database that has no sidecar is left without one */
 static ray_t* qd_declare_wrap(ray_t** args, int64_t n) {
     int slot = -1;
@@ -1427,7 +1427,7 @@ static ray_t* qd_declare_wrap(ray_t** args, int64_t n) {
     return RAY_NULL_OBJ;
 }
 
-/* .duckdb.i.rows[h;`t] — the bound entry's row count: the maxrows check's whole knowledge, no statement on a hit */
+/* .duckdb.c.rows[h;`t] — the bound entry's row count: the maxrows check's whole knowledge, no statement on a hit */
 static ray_t* qd_rows_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
@@ -1436,7 +1436,7 @@ static ray_t* qd_rows_wrap(ray_t** args, int64_t n) {
     return b ? ray_i64(b->rows) : e;
 }
 
-/* .duckdb.i.maxrows[h;`t;n] — the maxrows refusal: 'limit, the table, its count and the threshold in .duckdb.err[] */
+/* .duckdb.c.maxrows[h;`t;n] — the maxrows refusal: 'limit, the table, its count and the threshold in .duckdb.err[] */
 static ray_t* qd_maxrows_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
@@ -1450,7 +1450,7 @@ static ray_t* qd_maxrows_wrap(ray_t** args, int64_t n) {
     return q_err(QE_LIMIT);
 }
 
-/* .duckdb.i.unbind[h;`t] — the entry let go, a REBIND: the next touch reads the table afresh (get, the self-heal),
+/* .duckdb.c.unbind[h;`t] — the entry let go, a REBIND: the next touch reads the table afresh (get, the self-heal),
  * the resolution context with it — another connection may have raised the sidecar since */
 static ray_t* qd_unbind_wrap(ray_t** args, int64_t n) {
     int slot = -1;
@@ -1481,7 +1481,7 @@ static ray_t* qd_dict(const char* const* names, ray_t** vals, int n) {
     return bad;
 }
 
-/* .duckdb.i.info[h;`t] / [h;::] — the bridge's own hidden data (docs/duckdb-api.md): a table's bound schema with the
+/* .duckdb.c.info[h;`t] / [h;::] — the bridge's own hidden data (docs/duckdb-api.md): a table's bound schema with the
  * meta char beside each row, binding it first; or what the connection holds bound and its counters */
 static ray_t* qd_info_wrap(ray_t** args, int64_t n) {
     int slot = -1;
@@ -1995,8 +1995,8 @@ static ray_t* qd_sql_any(ray_t** args, int64_t n, bool pair) {
 static ray_t* qd_sql_wrap(ray_t** args, int64_t n)  { return qd_sql_any(args, n, false); }
 static ray_t* qd_sqlx_wrap(ray_t** args, int64_t n) { return qd_sql_any(args, n, true); }
 
-/* .duckdb.i.prepnames[h;sql] — DuckDB's own parameter names of the text, statement by statement in index order:
- * the oracle the scanner (.duckdb.i.params) is tested against, and nothing else's.  Each statement is bound as a
+/* .duckdb.c.prepnames[h;sql] — DuckDB's own parameter names of the text, statement by statement in index order:
+ * the oracle the scanner (.duckdb.c.params) is tested against, and nothing else's.  Each statement is bound as a
  * prepare would be, so one DuckDB will not bind refuses with its text — except one that expands into a group (a
  * dynamic PIVOT), which DuckDB binds only when it runs: its markers are answered unvalidated. */
 static ray_t* qd_prepnames_wrap(ray_t** args, int64_t n) {
@@ -2040,13 +2040,13 @@ static ray_t* qd_prepnames_wrap(ray_t** args, int64_t n) {
     return r;
 }
 
-/* .duckdb.i.params sql — the $names as the scanner reads them (q_duckdb_params.c): text alone, no library */
+/* .duckdb.c.params sql — the $names as the scanner reads them (q_duckdb_params.c): text alone, no library */
 static ray_t* qd_params_fn(ray_t* x) {
     const char* tp; int64_t tn;
     return q_str_text_bytes(x, &tp, &tn) ? q_duckdb_params(tp, (size_t)tn) : q_err(QE_TYPE);
 }
 
-/* .duckdb.i.spelled sql — the same markers as written (the parser's capture names), internal */
+/* .duckdb.c.spelled sql — the same markers as written (the parser's capture names), internal */
 static ray_t* qd_spelled_fn(ray_t* x) {
     const char* tp; int64_t tn;
     return q_str_text_bytes(x, &tp, &tn) ? q_duckdb_params_spelled(tp, (size_t)tn) : q_err(QE_TYPE);
@@ -2154,7 +2154,7 @@ static void qd_bind_vary(const char* name, int rank, ray_vary_fn fn) {
     ray_release(obj);
 }
 
-/* .duckdb.i.types[] — QD_TYPES[] projected as a q table `dtype`ktype`logical`canon`needs`companion.
+/* .duckdb.c.types[] — QD_TYPES[] projected as a q table `dtype`ktype`logical`canon`needs`companion.
  * The C array is the ONE home of the mapping (append-only contract, fidelity spec
  * 2026-07-14); q-side consumers DERIVE from this table, never re-author it.  Every
  * row is included, ' '-meta rows too — filtering is the consumer's business.  needs
@@ -2223,7 +2223,7 @@ static ray_t* qd_types_fn(ray_t** args, int64_t n) {
     return bad ? bad : tbl;
 }
 
-/* The INTERNAL native surface (`.duckdb.i.*`) the `.duckdb` provider hooks
+/* The INTERNAL native surface (`.duckdb.c.*`) the `.duckdb` provider hooks
  * are written over — the connection, the typed round-trip and one raw exec.
  * The public bespoke API (connect/sql/select/connections/version) was
  * REPLACED 2026-08-07 by the `:pq:duckdb:` virtual-table surface, not wrapped;
@@ -2231,34 +2231,34 @@ static ray_t* qd_types_fn(ray_t** args, int64_t n) {
  * Registration fires from `.pq.load_natives`, so a session that never loads `.duckdb` is kdb-clean. */
 void q_duckdb_register(void) {
     /* NO dlopen here — the library is resolved lazily on first use. */
-    qd_bind_vary (".duckdb.i.open",   4, qd_open_wrap);
-    qd_bind_unary(".duckdb.i.close",  qd_close_fn);
-    qd_bind_vary (".duckdb.i.main",   1, qd_main_fn);
-    qd_bind_vary (".duckdb.i.link",   3, qd_link_wrap);
-    qd_bind_vary (".duckdb.i.unlink", 2, qd_unlink_wrap);
-    qd_bind_vary (".duckdb.i.hdel",   2, qd_hdel_wrap);
-    qd_bind_unary(".duckdb.i.tables", qd_tables_fn);
-    qd_bind_unary(".duckdb.i.err",    qd_err_fn);
-    qd_bind_vary (".duckdb.i.exec",   2, qd_sql_wrap);
-    qd_bind_vary (".duckdb.i.execx",  2, qd_sqlx_wrap);
-    qd_bind_vary (".duckdb.i.prepnames", 2, qd_prepnames_wrap);
-    qd_bind_unary(".duckdb.i.params", qd_params_fn);
-    qd_bind_unary(".duckdb.i.spelled", qd_spelled_fn);
-    qd_bind_unary(".duckdb.i.qname",  qd_qname_fn);
-    qd_bind_vary (".duckdb.i.get",    2, qd_get_wrap);
-    qd_bind_vary (".duckdb.i.getx",   2, qd_getx_wrap);
-    qd_bind_vary (".duckdb.i.set",    3, qd_set_wrap);
-    qd_bind_vary (".duckdb.i.append", 3, qd_append_wrap);
-    qd_bind_vary (".duckdb.i.meta",   2, qd_meta_wrap);
-    qd_bind_vary (".duckdb.i.schema", 2, qd_schema_wrap);
-    qd_bind_vary (".duckdb.i.decl",   2, qd_decl_wrap);
-    qd_bind_vary (".duckdb.i.declare", 3, qd_declare_wrap);
-    qd_bind_vary (".duckdb.i.unbind", 2, qd_unbind_wrap);
-    qd_bind_vary (".duckdb.i.rows",   2, qd_rows_wrap);
-    qd_bind_vary (".duckdb.i.maxrows", 3, qd_maxrows_wrap);
-    qd_bind_vary (".duckdb.i.info",   2, qd_info_wrap);
-    qd_bind_vary (".duckdb.i.types",  1, qd_types_fn);
+    qd_bind_vary (".duckdb.c.open",   4, qd_open_wrap);
+    qd_bind_unary(".duckdb.c.close",  qd_close_fn);
+    qd_bind_vary (".duckdb.c.main",   1, qd_main_fn);
+    qd_bind_vary (".duckdb.c.link",   3, qd_link_wrap);
+    qd_bind_vary (".duckdb.c.unlink", 2, qd_unlink_wrap);
+    qd_bind_vary (".duckdb.c.hdel",   2, qd_hdel_wrap);
+    qd_bind_unary(".duckdb.c.tables", qd_tables_fn);
+    qd_bind_unary(".duckdb.c.err",    qd_err_fn);
+    qd_bind_vary (".duckdb.c.exec",   2, qd_sql_wrap);
+    qd_bind_vary (".duckdb.c.execx",  2, qd_sqlx_wrap);
+    qd_bind_vary (".duckdb.c.prepnames", 2, qd_prepnames_wrap);
+    qd_bind_unary(".duckdb.c.params", qd_params_fn);
+    qd_bind_unary(".duckdb.c.spelled", qd_spelled_fn);
+    qd_bind_unary(".duckdb.c.qname",  qd_qname_fn);
+    qd_bind_vary (".duckdb.c.get",    2, qd_get_wrap);
+    qd_bind_vary (".duckdb.c.getx",   2, qd_getx_wrap);
+    qd_bind_vary (".duckdb.c.set",    3, qd_set_wrap);
+    qd_bind_vary (".duckdb.c.append", 3, qd_append_wrap);
+    qd_bind_vary (".duckdb.c.meta",   2, qd_meta_wrap);
+    qd_bind_vary (".duckdb.c.schema", 2, qd_schema_wrap);
+    qd_bind_vary (".duckdb.c.decl",   2, qd_decl_wrap);
+    qd_bind_vary (".duckdb.c.declare", 3, qd_declare_wrap);
+    qd_bind_vary (".duckdb.c.unbind", 2, qd_unbind_wrap);
+    qd_bind_vary (".duckdb.c.rows",   2, qd_rows_wrap);
+    qd_bind_vary (".duckdb.c.maxrows", 3, qd_maxrows_wrap);
+    qd_bind_vary (".duckdb.c.info",   2, qd_info_wrap);
+    qd_bind_vary (".duckdb.c.types",  1, qd_types_fn);
     /* the two DIAGNOSTICS, bound under .duckdb directly: neither has q-side logic, and a shim in front of a
      * diagnostic is one more thing to keep honest.  `unsafe` marks the one that bypasses the type contract. */
-    qd_bind_vary (".duckdb.i.unsafeExecText", 2, qd_unsafe_exec_text_wrap);
+    qd_bind_vary (".duckdb.c.unsafeExecText", 2, qd_unsafe_exec_text_wrap);
 }

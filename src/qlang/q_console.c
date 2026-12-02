@@ -6,7 +6,7 @@
 #include "qlang/io/q_io.h"             /* q_io_fwrite / q_io_write_fd — the byte writers */
 #include "core/ipc.h"                  /* ray_ipc_current_handle — a handler writes the server console */
 #include "core/platform.h"             /* RAY_OS_WINDOWS — the `\c 0N` terminal query; RAY_TLS */
-#include "qlang/q_env.h"               /* q_env_bind_native — the .pq.i.termsize/.pq.i.cancolor natives */
+#include "qlang/q_env.h"               /* q_env_bind_native — the .pq.c.termsize/.pq.c.cancolor natives */
 #include "lang/env.h"                  /* ray_fn_unary */
 #include <stdatomic.h>
 #include <stdio.h>
@@ -169,7 +169,7 @@ bool q_console_isatty(int fd) {
 #endif
 }
 
-/* `.pq.i.termsize[]` — the LIVE terminal (rows;cols), same query + 25/80 fallback + [10,2000] coercion as the `\c 0N`
+/* `.pq.c.termsize[]` — the LIVE terminal (rows;cols), same query + 25/80 fallback + [10,2000] coercion as the `\c 0N`
  * auto axes; the q side (help preview, .pq.termsize) cannot reach ioctl any other way. */
 static ray_t* termsize_fn(ray_t* x) {
     (void)x;
@@ -183,7 +183,7 @@ static ray_t* termsize_fn(ray_t* x) {
     return ray_vec_append(v, &cc);
 }
 
-/* `.pq.i.cancolor[]` — the colour law for stdout, which q cannot ask isatty about. */
+/* `.pq.c.cancolor[]` — the colour law for stdout, which q cannot ask isatty about. */
 static ray_t* cancolor_fn(ray_t* x) {
     (void)x;
     return ray_bool(q_console_color(q_console_isatty(1)));
@@ -195,7 +195,7 @@ static void console_bind(const char* nm, ray_unary_fn fn) {
     ray_release(obj);
 }
 void q_console_pq_register(void) {
-    console_bind(".pq.i.termsize", termsize_fn);
-    console_bind(".pq.i.cancolor", cancolor_fn);
+    console_bind(".pq.c.termsize", termsize_fn);
+    console_bind(".pq.c.cancolor", cancolor_fn);
 }
-void q_console_help_register(void) { console_bind(".help.i.termsize", termsize_fn); }
+void q_console_help_register(void) { console_bind(".help.c.termsize", termsize_fn); }

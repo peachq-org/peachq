@@ -21,17 +21,17 @@
 / Leading and trailing whitespace (" \t\n\r") removed; q's trim strips only spaces.
 .str.strip:{[text]
     text:.str.i.text text;
-    $[0h=.Q.c.lty text; .z.s each text; .str.i.strip text]};
+    $[0h=.Q.c.lty text; .z.s each text; .str.c.strip text]};
 
 / Leading whitespace removed.
 .str.lstrip:{[text]
     text:.str.i.text text;
-    $[0h=.Q.c.lty text; .z.s each text; .str.i.lstrip text]};
+    $[0h=.Q.c.lty text; .z.s each text; .str.c.lstrip text]};
 
 / Trailing whitespace removed.
 .str.rstrip:{[text]
     text:.str.i.text text;
-    $[0h=.Q.c.lty text; .z.s each text; .str.i.rstrip text]};
+    $[0h=.Q.c.lty text; .z.s each text; .str.c.rstrip text]};
 
 / Does text begin with prefix?  An empty prefix always does.
 / @eg .str.startswith[("apple";"banana");"a"]
@@ -69,12 +69,12 @@
 / any q value; a plain string only has %% unescaped.
 / @param msg a format string, or a list of one plus its arguments
 / @eg .str.printf ("%s: %'d rows in %.1fs";"trade";1234567;0.25)
-.str.printf:{[msg] .str.i.msg[msg; .str.i.printf; ssr[;"%%";"%"]]};
+.str.printf:{[msg] .str.i.msg[msg; .str.c.printf; ssr[;"%%";"%"]]};
 
 / Python-style formatting (DuckDB's format grammar): {} {0} {:>8.2f} {:,}; a plain string only has {{ }} unescaped.
 / @param msg a format string, or a list of one plus its arguments
 / @eg .str.format ("{:>6}|{:,}";"ab";1234567)
-.str.format:{[msg] .str.i.msg[msg; .str.i.format; {ssr[ssr[x;"{{";"{"];"}}";"}"]}]};
+.str.format:{[msg] .str.i.msg[msg; .str.c.format; {ssr[ssr[x;"{{";"{"];"}}";"}"]}]};
 
 / Is every character a letter, and is there at least one?
 .str.isalpha:{[text]

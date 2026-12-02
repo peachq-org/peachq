@@ -381,6 +381,6 @@ void q_builtins_register(void) {
     /* .Q.pn stays UNBOUND (ref/dotq.md): `` `pn in key `.Q `` must be 0b — qStudio's safeCount relies on it. */
     /* .j JSON namespace (.j.j/.j.k/.j.jd) is defined in q — src/qlang/j.q, loaded
      * at q_runtime_create; the C homes are the `-31!`/`-29!` bangs (q_bang.c). */
-    /* The `.duckdb.i.*` natives bind at the `\l pq` GATE (q_pq.c), not here:
+    /* The `.duckdb.c.*` natives bind at the `\l pq` GATE (q_pq.c), not here:
      * duckdb is a virtual-table provider, and the pre-gate env stays kdb-clean. */
 }

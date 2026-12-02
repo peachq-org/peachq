@@ -1,5 +1,5 @@
 /* q_duckdb_params — the `$name` scanner: the parameter markers of a SQL statement as DuckDB's lexer finds them
- * (docs/duckdb-api.md § Parameters), tested row by row against DuckDB's own answer (.duckdb.i.prepnames).  Text
+ * (docs/duckdb-api.md § Parameters), tested row by row against DuckDB's own answer (.duckdb.c.prepnames).  Text
  * only — no libduckdb — so the parser can call it on a box without the library.  Skipped as the lexer skips them:
  * '…' strings ('' escapes; E'…' adds backslash escapes), "…" identifiers, -- line comments, nested block comments,
  * and $tag$…$tag$ / $$…$$ dollar quotes; a $ glued to an identifier (a$x) is part of it.  A name folds to lowercase

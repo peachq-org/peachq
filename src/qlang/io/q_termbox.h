@@ -1,4 +1,4 @@
-/* q_termbox — the .termbox.i.* natives: an xterm-only cell terminal (raw mode
+/* q_termbox — the .termbox.c.* natives: an xterm-only cell terminal (raw mode
  * nested inside the REPL's, front/back cell buffers, diff-present with
  * 16/256/truecolor, decoded key + SGR-mouse input with a timeout) and its
  * headless door (init on two file paths).  Bound by `.pq.load_natives`;

@@ -1,5 +1,5 @@
 /* q_md — Markdown as q values.  md4c (third_party/md4c) does all of the parsing and the HTML rendering; this file
- * only adapts its callbacks: .md.i.parse folds the block events into one row per block, .md.i.html collects
+ * only adapts its callbacks: .md.c.parse folds the block events into one row per block, .md.c.html collects
  * md4c-html's XHTML.  A markdown table's val is its cells as strings, rows of them header first, which `.md`
  * hands to .csv.read. */
 #include "qlang/q_count.h"
@@ -8,7 +8,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_utf8.h"   /* q_utf8_enc — a decoded entity's bytes */
 #include "qlang/ops/q_table.h"   /* q_table_cols_from_accs — the block table's assembly */
-#include "qlang/q_env.h"         /* q_env_bind_native — the .md.i.* bindings */
+#include "qlang/q_env.h"         /* q_env_bind_native — the .md.c.* bindings */
 #include "lang/env.h"            /* ray_fn_unary */
 #include "lang/eval.h"           /* RAY_FN_NONE */
 #include "md4c.h"
@@ -321,6 +321,6 @@ static void md_bind(const char* nm, ray_unary_fn fn) {
 }
 
 void q_md_register(void) {
-    md_bind(".md.i.parse", md_parse_fn);
-    md_bind(".md.i.html", md_html_fn);
+    md_bind(".md.c.parse", md_parse_fn);
+    md_bind(".md.c.html", md_html_fn);
 }

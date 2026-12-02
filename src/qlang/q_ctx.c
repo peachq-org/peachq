@@ -22,7 +22,7 @@
 #include "qlang/q_dotz.h"         /* q_dotz_quiet — `-q` silences a transcript's prompt and echo, as the piped console's */
 #include "qlang/ops/q_sys.h"      /* q_sys_gc_mode / q_sys_err_trap_mode — the statement-seam policy; q_sys_prompt */
 #include "qlang/io/q_io.h"        /* q_io_read_slice — THE byte core a load reads through */
-#include "lang/env.h"             /* ray_fn_binary / ray_fn_vary — the .pq.i.console and .pq.i.timeoutRun natives */
+#include "lang/env.h"             /* ray_fn_binary / ray_fn_vary — the .pq.c.console and .pq.c.timeoutRun natives */
 #include "lang/eval.h"            /* ray_eval_set_remote_value_fn, RAY_FN_NONE */
 #include "lang/internal.h"        /* duration_unit_ns — a .pq.timeoutRun duration's unit */
 #include "mem/heap.h"             /* ray_heap_gc — the `\g 1` statement-end collect */
@@ -684,7 +684,7 @@ static const char* ctx_known_file(const char* p, int64_t n) {
  * comment block and a lone `\` ends the file.  kdb's single-letter handlers
  * (ctx_script_lang) keep their statement-by-statement routing. */
 
-static FILE* g_console_out;   /* the load in progress's streams: what `.pq.i.console` prints to; NULL = stdout/stderr */
+static FILE* g_console_out;   /* the load in progress's streams: what `.pq.c.console` prints to; NULL = stdout/stderr */
 static FILE* g_console_err;
 
 /* The transcript's `q))` lines, served to the debugger a line of it suspends into: the console's reader while that
@@ -723,7 +723,7 @@ static int ctx_qcmd_read(const char* prompt, char* buf, size_t cap) {
     return (int)n;
 }
 
-/* `.pq.i.console[x;nested]` — see q_ctx.h: prompt and input echo (none under `-q`, as the piped console), then the
+/* `.pq.c.console[x;nested]` — see q_ctx.h: prompt and input echo (none under `-q`, as the piped console), then the
  * line as the console runs it — `.z.pi`, display, an error suspending into the debugger with `nested` (the
  * transcript's following `q))` lines) as its input, else printed and the run continuing.  Never a history record
  * (nobody typed it), and at top level: a transcript's `a:1` is the session's.  A q)) line the replay did not need
@@ -784,7 +784,7 @@ static ray_t* timeout_ms(ray_t* d, int64_t* ms) {
     return NULL;
 }
 
-/* `.pq.i.timeoutRun[dur;f;args]` — f . args under a deadline: its value, its own error, or 'stop once dur passed */
+/* `.pq.c.timeoutRun[dur;f;args]` — f . args under a deadline: its value, its own error, or 'stop once dur passed */
 static ray_t* pq_timeout_run_fn(ray_t** a, int64_t n) {
     (void)n;
     int64_t ms = 0;
@@ -796,11 +796,11 @@ static ray_t* pq_timeout_run_fn(ray_t** a, int64_t n) {
 }
 
 void q_ctx_pq_register(void) {
-    ray_t* fn = ray_fn_binary(".pq.i.console", RAY_FN_NONE, pq_console_fn);
-    q_env_bind_native(".pq.i.console", fn, 2);
+    ray_t* fn = ray_fn_binary(".pq.c.console", RAY_FN_NONE, pq_console_fn);
+    q_env_bind_native(".pq.c.console", fn, 2);
     ray_release(fn);
-    fn = ray_fn_vary(".pq.i.timeoutRun", RAY_FN_NONE, pq_timeout_run_fn);
-    q_env_bind_native(".pq.i.timeoutRun", fn, 3);
+    fn = ray_fn_vary(".pq.c.timeoutRun", RAY_FN_NONE, pq_timeout_run_fn);
+    q_env_bind_native(".pq.c.timeoutRun", fn, 3);
     ray_release(fn);
 }
 

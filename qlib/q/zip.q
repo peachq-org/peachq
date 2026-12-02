@@ -20,7 +20,7 @@
 / @throws corrupt the file is not a zip archive, or its directory is damaged
 / @throws nyi a multi-disk archive
 / @eg .zip.info[`:data.zip;()!()]
-.zip.info:{[file;opts] .zip.i.opts opts; .zip.i.info file};
+.zip.info:{[file;opts] .zip.i.opts opts; .zip.c.info file};
 
 / One entry's bytes, the uncompressed content as read1 gives it; "c"$ makes it text.
 / @param file the archive, `:data.zip or "data.zip"

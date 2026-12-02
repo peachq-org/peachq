@@ -1,4 +1,4 @@
-/* q_ffi — the .ffi.i.* natives: the KX-ffikdb-compatible FFI core over the
+/* q_ffi — the .ffi.c.* natives: the KX-ffikdb-compatible FFI core over the
  * vendored libffi (third_party/libffi; surface spec: the published ffikdb
  * reference, adopted Apache-2.0 per the ksql precedent — see `.ffi`).
  * The KX law kept verbatim: type LETTERS feed the CIF; VALUES marshal from
@@ -748,9 +748,9 @@ void q_ffi_register(void) {
 #ifdef RAY_FFI
     qffi_main_thread = qffi_thread_id();
 #endif
-    qffi_bind_native_v(".ffi.i.bind",   3, qffi_bind_fn);
-    qffi_bind_native_v(".ffi.i.call",   2, qffi_call_fn);
-    qffi_bind_native_v(".ffi.i.callfn", 2, qffi_callfn_fn);
-    qffi_bind_native_u(".ffi.i.cvar",   qffi_cvar_fn);
-    qffi_bind_native_u(".ffi.i.errno",  qffi_errno_fn);
+    qffi_bind_native_v(".ffi.c.bind",   3, qffi_bind_fn);
+    qffi_bind_native_v(".ffi.c.call",   2, qffi_call_fn);
+    qffi_bind_native_v(".ffi.c.callfn", 2, qffi_callfn_fn);
+    qffi_bind_native_u(".ffi.c.cvar",   qffi_cvar_fn);
+    qffi_bind_native_u(".ffi.c.errno",  qffi_errno_fn);
 }

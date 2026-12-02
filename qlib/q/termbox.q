@@ -20,38 +20,38 @@
 / Take the terminal: raw input, the alternate screen, cursor hidden.
 / @throws os stdin/stdout is not a terminal
 / @throws domain a session is already open
-.termbox.init:{[] .termbox.i.init[]};
+.termbox.init:{[] .termbox.c.init[]};
 
 / Hand the terminal back exactly as init found it.  Safe to call when no session is open.
-.termbox.shutdown:{[] .termbox.i.shutdown[]};
+.termbox.shutdown:{[] .termbox.c.shutdown[]};
 
 / The screen width in cells, as of the last present.
-.termbox.width:{[] first .termbox.i.size[]};
+.termbox.width:{[] first .termbox.c.size[]};
 
 / The screen height in cells, as of the last present.
-.termbox.height:{[] last .termbox.i.size[]};
+.termbox.height:{[] last .termbox.c.size[]};
 
 / Blank every cell of the back buffer (space, default colours).  Nothing shows until present.
-.termbox.clear:{[] .termbox.i.clear[]};
+.termbox.clear:{[] .termbox.c.clear[]};
 
 / Write the back buffer to the terminal: only the cells that changed since the last present are sent.
 / A resized window is noticed here; the next peek_event answers a `resize event.
-.termbox.present:{[] .termbox.i.present[]};
+.termbox.present:{[] .termbox.c.present[]};
 
 / Forget what the terminal shows, so the next present repaints every cell.
-.termbox.invalidate:{[] .termbox.i.invalidate[]};
+.termbox.invalidate:{[] .termbox.c.invalidate[]};
 
 / Place the cursor at column x, row y (0-based; shown at the next present).  A negative coordinate hides it.
-.termbox.set_cursor:{[x;y] .termbox.i.set_cursor[x;y]};
+.termbox.set_cursor:{[x;y] .termbox.c.set_cursor[x;y]};
 
 / Hide the cursor (the state init starts in).
-.termbox.hide_cursor:{[] .termbox.i.set_cursor[-1;-1]};
+.termbox.hide_cursor:{[] .termbox.c.set_cursor[-1;-1]};
 
 / Write one cell of the back buffer at column x, row y (0-based).  A position off the screen is ignored.
 / @param ch a char, or a Unicode codepoint as a long
 / @param fg a style: .termbox.color.<name> or .termbox.rgb[r;g;b], plus any .termbox.attribute.<name>
 / @eg .termbox.set_cell[0;0;"@";.termbox.color.red+.termbox.attribute.bold;.termbox.color.default]
-.termbox.set_cell:{[x;y;ch;fg;bg] .termbox.i.set_cell[x;y;ch;fg;bg]};
+.termbox.set_cell:{[x;y;ch;fg;bg] .termbox.c.set_cell[x;y;ch;fg;bg]};
 
 / Write many cells at once: cell i lands at x[i], y[i].  Cells off the screen are dropped.
 / @param x column vector, or an atom that extends to the length of y
@@ -62,7 +62,7 @@
 / @param bg a style for every cell, or a long vector with one per cell
 / @throws length x, y, ch and a vector style do not agree
 / @eg .termbox.set_cells[til 5;0;"#####";.termbox.color.green;.termbox.color.default]
-.termbox.set_cells:{[x;y;ch;fg;bg] .termbox.i.set_cells[x;y;ch;fg;bg]};
+.termbox.set_cells:{[x;y;ch;fg;bg] .termbox.c.set_cells[x;y;ch;fg;bg]};
 
 / Write a string into the back buffer from column x, row y, one cell per character (a multibyte UTF-8
 / character is one cell); text past the right edge is dropped.  .termbox.print[x;y;fg;bg;text;w;align] places
@@ -71,29 +71,29 @@
 / @param bg a style, or a long vector with one style per character
 / @eg .termbox.print[0;0;.termbox.color.yellow;.termbox.color.default;"score 42"]
 / @eg .termbox.print[0;1;.termbox.color.default;.termbox.color.default;"centred";.termbox.width[];`centre]
-.termbox.print:$[`print in key`.termbox.i; .termbox.i.print; ::];
+.termbox.print:$[`print in key`.termbox.c; .termbox.c.print; ::];
 
 / Every pending event as a table with peek_event's columns, one row per event in arrival order: waits at most
 / ms milliseconds for the first, then takes what is already queued.  Empty when nothing arrived.
 / @param ms the timeout for the first event; negative waits forever
 / @eg select name, ch from .termbox.events 100
-.termbox.events:{[ms] .termbox.i.events ms};
+.termbox.events:{[ms] .termbox.c.events ms};
 
 / Milliseconds since init on a monotonic clock (never wall time); 0 before init, so a game can call it anywhere.
-.termbox.clock:{[] .termbox.i.clock[]};
+.termbox.clock:{[] .termbox.c.clock[]};
 
 / Word-wrap text to width cells (a multibyte character is one cell): breaks at spaces, a newline starts a new
 / line, a word wider than the width is split where it must be.  Needs no session.
 / @return a list of strings
 / @eg .termbox.wrap[10;"the quick brown fox jumps"]
-.termbox.wrap:{[width;text] .termbox.i.wrap[width;text]};
+.termbox.wrap:{[width;text] .termbox.c.wrap[width;text]};
 
 / Paint whole rows from the top-left corner, row y from the string at y.  .termbox.show[rows;fg;bg] also styles
 / them: a style atom for everything, a long vector with one style per row, or a list of long vectors with one
 / style per cell.  Rows below the screen and cells past the right edge are dropped.
 / @eg .termbox.show ("row 0";"row 1")
 / @eg .termbox.show[("row 0";"row 1");.termbox.color.red .termbox.color.green;.termbox.color.default]
-.termbox.show:$[`show in key`.termbox.i; .termbox.i.show; ::];
+.termbox.show:$[`show in key`.termbox.c; .termbox.c.show; ::];
 
 / Wait up to ms milliseconds for an event and answer it as a dict; a field that does not apply is null.
 / Mouse events arrive only after set_input_mode with .termbox.input.mouse.  There are no key-release events.
@@ -110,38 +110,38 @@
 / @col w width after a resize
 / @col h height after a resize
 / @eg .termbox.peek_event 100
-.termbox.peek_event:{[ms] .termbox.i.peek_event ms};
+.termbox.peek_event:{[ms] .termbox.c.peek_event ms};
 
 / Wait for the next event, with no timeout.  peek_event's answer.
-.termbox.poll_event:{[] .termbox.i.peek_event -1};
+.termbox.poll_event:{[] .termbox.c.peek_event -1};
 
 / Choose how input is read: a sum of .termbox.input.<name> values.  .termbox.input.mouse turns mouse reporting
 / on (clicks, wheel, releases and every pointer movement); esc and alt both read Esc-prefixed keys as alt-modified.
 / @return the previous mode
 / @eg .termbox.set_input_mode .termbox.input.esc+.termbox.input.mouse
-.termbox.set_input_mode:{[mode] .termbox.i.set_input_mode mode};
+.termbox.set_input_mode:{[mode] .termbox.c.set_input_mode mode};
 
 / Choose how colours are sent: a .termbox.output.<name> value.  init picks the richest the terminal reports
 / (COLORTERM, TERM); NO_COLOR or PEACHQ_COLORS=0 picks mono.  A style richer than the mode degrades to the
 / nearest colour the mode has.
 / @return the previous mode
 / @eg .termbox.set_output_mode .termbox.output.color256
-.termbox.set_output_mode:{[mode] .termbox.i.set_output_mode mode};
+.termbox.set_output_mode:{[mode] .termbox.c.set_output_mode mode};
 
 / Whether the terminal reported 24-bit colour at init.
-.termbox.has_truecolor:{[] .termbox.i.has_truecolor[]};
+.termbox.has_truecolor:{[] .termbox.c.has_truecolor[]};
 
 / The back buffer as a table with one row per cell, ch a long codepoint: what present would send, before it is sent.
 / @col ch the codepoint; "c"$ it for ASCII text
 / @eg select from .termbox.cells[] where ch<>32
-.termbox.cells:{[] .termbox.i.cells[]};
+.termbox.cells:{[] .termbox.c.cells[]};
 
 / Start a tone of hz for ms milliseconds and return at once (one plays at a time): 1b when a tone was started,
 / 0b when one is still playing (the call is dropped) or there was no audio device and the terminal bell rang instead.
 / @param hz 0-32767; 0 is silence
 / @param ms 0-60000
 / @eg .termbox.beep[440;200]
-.termbox.beep:{[hz;ms] .termbox.i.beep[hz;ms]};
+.termbox.beep:{[hz;ms] .termbox.c.beep[hz;ms]};
 
 / A 24-bit colour as a style long.  Styles are disjoint bit fields, so add colours and attributes.
 / @param r 0-255

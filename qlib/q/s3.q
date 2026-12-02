@@ -48,12 +48,12 @@
 .s3.config:{[scope;cfg]
   s:$[(::)~scope; enlist "s3://"; 10h=type scope; enlist scope; {$[10h=abs type x; (),x; -11h=type x; string x; '`type]} each (),scope];
   c:$[(::)~cfg; .s3.getAutoConfig[]; ()~cfg; (); 99h<>type cfg; '`type; cfg];
-  .s3.i.config[s; $[99h=type c; key[c]!{$[-11h=type x; string x; 10h=abs type x; (),x; '`type]} each value c; c]]};
+  .s3.c.config[s; $[99h=type c; key[c]!{$[-11h=type x; string x; 10h=abs type x; (),x; '`type]} each value c; c]]};
 
 / The config a path is read with, masked; the empty dict when nothing covers it.
 / @eg .s3.which `:s3://flatfiles/us_stocks_sip/x.csv.gz
-.s3.which:{[path] .s3.i.which $[-11h=type path; string path; path]};
+.s3.which:{[path] .s3.c.which $[-11h=type path; string path; path]};
 
 / A row per scope: the scope, then each setting of its config ("" for none), the secret and the token as "***".
 / @eg .s3.configs[]
-.s3.configs:{[] .s3.i.configs[]};
+.s3.configs:{[] .s3.c.configs[]};

@@ -4,7 +4,7 @@
 / @ignore
 .s.e:{[x] r:.duckdb.main[] x; if[(.s.i.head $[0h=.Q.c.lty x;first x;x]) in ("CREATE";"ALTER"); .s.i.sync[]]; r}
 / @ignore
-.s.i.sync:{[] h:.duckdb.main[]; .pq.i.load[h;.duckdb.i.tables[h] except key `.]}
+.s.i.sync:{[] h:.duckdb.main[]; .pq.c.load[h;.duckdb.c.tables[h] except key `.]}
 / @ignore
 .s.i.head:{[s]
   s:((s in " \t\r\n")?0b)_s;

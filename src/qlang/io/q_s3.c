@@ -490,7 +490,7 @@ static void cfg_mirror(const s3_cfg_t* c, int drop) {
     free(sc);
 }
 
-/* `.s3.i.config[scopes;cfg]` — scopes a list of path prefixes, cfg a dict keyed by the setting names with string
+/* `.s3.c.config[scopes;cfg]` — scopes a list of path prefixes, cfg a dict keyed by the setting names with string
  * values, or () to drop the scopes.  The config is kept here and never in a q value, takes each scope from whichever
  * config held it, and answers masked. */
 static ray_t* s3_config_fn(ray_t* scopes, ray_t* x) {
@@ -565,7 +565,7 @@ static ray_t* s3_config_fn(ray_t* scopes, ray_t* x) {
     return out;
 }
 
-/* `.s3.i.which path` — the config a path is read with, masked; the empty dict for none */
+/* `.s3.c.which path` — the config a path is read with, masked; the empty dict for none */
 static ray_t* s3_which_fn(ray_t* x) {
     if (ray_eval_get_restricted()) return q_err(QE_ACCESS);
     const char* p;
@@ -585,7 +585,7 @@ static int row_cmp(const void* a, const void* b) {
     return strcmp(((const s3_row_t*)a)->scope, ((const s3_row_t*)b)->scope);
 }
 
-/* `.s3.i.configs[]` — a row per scope in scope order: the scope, then every setting, "" where unset and masked */
+/* `.s3.c.configs[]` — a row per scope in scope order: the scope, then every setting, "" where unset and masked */
 static ray_t* s3_configs_fn(ray_t* x) {
     (void)x;
     if (ray_eval_get_restricted()) return q_err(QE_ACCESS);
@@ -628,13 +628,13 @@ void q_s3_mirror(void) {
 }
 
 void q_s3_register(void) {
-    ray_t* c = ray_fn_binary(".s3.i.config", RAY_FN_NONE, s3_config_fn);
-    q_env_bind_native(".s3.i.config", c, 2);
+    ray_t* c = ray_fn_binary(".s3.c.config", RAY_FN_NONE, s3_config_fn);
+    q_env_bind_native(".s3.c.config", c, 2);
     ray_release(c);
-    c = ray_fn_unary(".s3.i.which", RAY_FN_NONE, s3_which_fn);
-    q_env_bind_native(".s3.i.which", c, 1);
+    c = ray_fn_unary(".s3.c.which", RAY_FN_NONE, s3_which_fn);
+    q_env_bind_native(".s3.c.which", c, 1);
     ray_release(c);
-    c = ray_fn_unary(".s3.i.configs", RAY_FN_NONE, s3_configs_fn);
-    q_env_bind_native(".s3.i.configs", c, 1);
+    c = ray_fn_unary(".s3.c.configs", RAY_FN_NONE, s3_configs_fn);
+    q_env_bind_native(".s3.c.configs", c, 1);
     ray_release(c);
 }

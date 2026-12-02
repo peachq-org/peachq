@@ -25,28 +25,28 @@
 .pq.load_natives`duckdb;
 
 / @ignore
-.duckdb.call:{[c;q;sync] if[not sync; '`domain]; .duckdb.lastsql::q; .duckdb.i.exec[c;q]}
+.duckdb.call:{[c;q;sync] if[not sync; '`domain]; .duckdb.lastsql::q; .duckdb.c.exec[c;q]}
 / @ignore
-.duckdb.bind:{[c;t] $[.duckdb.i.foreign[c;t];.duckdb.i.ftable[c;t]`cols;(key .duckdb.i.meta[c;t])`c]}
+.duckdb.bind:{[c;t] $[.duckdb.i.foreign[c;t];.duckdb.i.ftable[c;t]`cols;(key .duckdb.c.meta[c;t])`c]}
 / @ignore
-.duckdb.rebind:{[c;t] .duckdb.i.unbind[c;t]; .duckdb.bind[c;t]}
+.duckdb.rebind:{[c;t] .duckdb.c.unbind[c;t]; .duckdb.bind[c;t]}
 / @ignore
-.duckdb.info:{[c;t] .duckdb.i.info[c;t]}
+.duckdb.info:{[c;t] .duckdb.c.info[c;t]}
 / A table of the handle's catalog as a q table.  A table q wrote reads back as written.  Any other table reads by one q type
 / per DuckDB type, with no companion columns: NULL, INT_MIN and NaN are the q null, a NULL VARCHAR is "", a NULL BOOLEAN 0b,
 / a NULL list empty; VARCHAR is a string, DECIMAL a float, TIME a timespan, TIMESTAMPTZ its UTC instant; a timestamp past
 / q's range is 0Wp, one before it -0Wp, a date outside it 'duckdb; .duckdb.inspect counts all of these; a column whose type q does not hold is left out (.duckdb.hidden names them).  Rows come in
 / rowid order where the table has one.  .duckdb.getx and SQL read every column exactly.
-.duckdb.get:{[c;t] $[.duckdb.i.foreign[c;t];.duckdb.i.fread[c;t;.duckdb.i.fpull];.duckdb.i.get[c;t]]}
+.duckdb.get:{[c;t] $[.duckdb.i.foreign[c;t];.duckdb.i.fread[c;t;.duckdb.i.fpull];.duckdb.c.get[c;t]]}
 / Create or replace a table of the handle's catalog from a q table, or from the pair .duckdb.getx answers.
-.duckdb.set:{[c;t;d] .duckdb.i.set[c;t;d]; t}
+.duckdb.set:{[c;t;d] .duckdb.c.set[c;t;d]; t}
 / @ignore
-.duckdb.append:{[c;t;d] .duckdb.i.append[c;t;d]; t}
+.duckdb.append:{[c;t;d] .duckdb.c.append[c;t;d]; t}
 / @ignore
 .duckdb.upsert:.duckdb.append
 / The meta of a table of the handle's catalog, read from DuckDB without fetching a row.
 .duckdb.meta:{[c;t]
-  if[not .duckdb.i.foreign[c;t]; :.duckdb.i.meta[c;t]];
+  if[not .duckdb.i.foreign[c;t]; :.duckdb.c.meta[c;t]];
   v:.duckdb.i.ftable[c;t]; n:count v`cols; ([c:v`cols] t:v`t; f:n#`; a:n#`)}
 / The columns of a table that q does not show because it has no type for theirs: absent from cols, meta, get and select,
 / read by SQL and .duckdb.getx.  A table q wrote hides none.
@@ -81,22 +81,22 @@
 / @eg .duckdb.exec[.duckdb.main[];("SELECT 'a' AS s";();([] col:enlist `s; dtype:enlist "VARCHAR"; logical:enlist `symbol))]
 / @eg .duckdb.exec[.duckdb.main[];"SELECT 1 AS one, 'a' AS s"]
 / @eg .duckdb.exec[.duckdb.main[];("SELECT $a + $b AS n";`a`b!1 2)]
-.duckdb.exec:{[handle;sql] .duckdb.i.exec[handle;sql]}
+.duckdb.exec:{[handle;sql] .duckdb.c.exec[handle;sql]}
 
 / A table with its DuckDB schema, as the pair (data;schema) that set and upsert accept back.
-.duckdb.getx:{[c;t] .duckdb.i.getx[c;t]}
+.duckdb.getx:{[c;t] .duckdb.c.getx[c;t]}
 / SQL's answer with its DuckDB schema, as the pair (data;schema); sql as .duckdb.exec takes it, parameters included.
-.duckdb.execx:{[c;sql] .duckdb.i.execx[c;sql]}
+.duckdb.execx:{[c;sql] .duckdb.c.execx[c;sql]}
 
 / The $name parameters a statement (string) declares, distinct and in first-occurrence order; $1 and ? are named by number.
 / @eg .duckdb.params "SELECT $x FROM t WHERE s='$y' AND n>$z"
-.duckdb.params:{[sql] .duckdb.i.params sql}
+.duckdb.params:{[sql] .duckdb.c.params sql}
 
 / The reason behind the last 'duckdb signal, first line the cause, cleared by the next call.
 / err[] is any connection's, err[handle] that connection's.
 / @return string
 / @eg @[.duckdb.exec[.duckdb.main[]];"SELECT * FROM no_such_table";{.duckdb.err[]}]
-.duckdb.err:{[handle] .duckdb.i.err handle}
+.duckdb.err:{[handle] .duckdb.c.err handle}
 
 / The DuckDB-to-q type map as a table, one row per contract entry.
 / @col dtype the DuckDB DDL spelling
@@ -105,7 +105,7 @@
 / @col canon whether a bare read of that DuckDB type produces this row
 / @col needs what a schema row must carry to round-trip: none, logical, dtype or both
 / @eg select from .duckdb.types[] where canon
-.duckdb.types:{[] .duckdb.i.types[]}
+.duckdb.types:{[] .duckdb.c.types[]}
 
 / @ignore
 .duckdb.i.lit:{[v]
@@ -226,7 +226,7 @@
 / wrote, or a list); push, the schema .sql.translate reads (empty when a shown name is one the
 / pushed statement uses itself) and src, the SELECT items of the relation that statement reads, by name: each shown column,
 / and each stored column a where term compares as it stands under its raw name.
-/ sch may say what q wrote (a parquet file's q_schema) or what was declared (a table's .duckdb.i.decl) in one more
+/ sch may say what q wrote (a parquet file's q_schema) or what was declared (a table's .duckdb.c.decl) in one more
 / column, logical: a column whose logical q writes over
 / its DuckDB type is q's own and reads as that q type, its nulls merged as a foreign column's are (.duckdb.i.fmerge);
 / any other column reads as foreign.
@@ -257,9 +257,9 @@
   w:where bare;
   `push`src!(p;(cl,al w)!sel,{[q;l;a] q,$[l=`utf8;.duckdb.i.FBYTES;""]," AS ",.duckdb.i.quote string a}'[qn w;lg w;al w])}
 / a table is q's when its _q_schema rows carry the table row .duckdb.set writes; column rows alone declare columns
-/ of a foreign table (.duckdb.i.decl), which its view reads as declared
+/ of a foreign table (.duckdb.c.decl), which its view reads as declared
 / @ignore
-.duckdb.i.foreign:{[c;t] 0=count .duckdb.i.schema[c;t]}
+.duckdb.i.foreign:{[c;t] 0=count .duckdb.c.schema[c;t]}
 / @ignore
 / the kept foreign views, each (handle and table;stamp;view) in a place of its own, and how many have taken one: a table
 / past the last place takes the oldest's, so what closed handles and dropped tables leave behind is bounded
@@ -274,11 +274,11 @@
 / DuckDB view has none, and its rows then come in no promised order.
 / @ignore
 .duckdb.i.ftable:{[c;t]
-  .duckdb.i.rows[c;t]; k:`$(string c),"/",string t; st:.duckdb.i.info[c;::]`tables;
+  .duckdb.c.rows[c;t]; k:`$(string c),"/",string t; st:.duckdb.c.info[c;::]`tables;
   if[t in st`table; st:st[`bound] st[`table]?t];
   i:.duckdb.i.fkept[;0]?k; if[i<count .duckdb.i.fkept; if[st~.duckdb.i.fkept[i;1]; :.duckdb.i.fkept[i;2]]];
-  sch:select col, dtype from .duckdb.i.info[c;t]`schema; rel:.duckdb.i.qname t;
-  if[count d:.duckdb.i.decl[c;t]; sch:update logical:(d[`col]!d`logical) col from sch];
+  sch:select col, dtype from .duckdb.c.info[c;t]`schema; rel:.duckdb.c.qname t;
+  if[count d:.duckdb.c.decl[c;t]; sch:update logical:(d[`col]!d`logical) col from sch];
   ord:$[`rowid in sch`col;();@[{[c;rel] .duckdb.exec[c;"SELECT rowid FROM ",rel," LIMIT 0"]; enlist "rowid"}[c];rel;{[e] ()}]];
   if[i=count .duckdb.i.fkept; i:.duckdb.i.fturn mod count .duckdb.i.fkept; .duckdb.i.fturn+:1];
   v:.duckdb.i.fview[rel;sch;ord]; .duckdb.i.fkept[i]:(k;st;v); v}
@@ -301,7 +301,7 @@
 / f[c;t] for a table of a handle.  The catalog no longer having what the bound entry lists (DDL from another
 / connection) binds it afresh, and f is run once more.
 / @ignore
-.duckdb.i.rebound:{[c;t;f] .[f;(c;t);{[c;t;f;e] if[not (e~"duckdb") and .duckdb.i.unbound c; 'e]; .duckdb.i.unbind[c;t]; f[c;t]}[c;t;f]]}
+.duckdb.i.rebound:{[c;t;f] .[f;(c;t);{[c;t;f;e] if[not (e~"duckdb") and .duckdb.i.unbound c; 'e]; .duckdb.c.unbind[c;t]; f[c;t]}[c;t;f]]}
 / f[c;view] over the foreign view of a table of a handle, run once more over the view bound afresh (.duckdb.i.rebound).
 / @ignore
 .duckdb.i.fread:{[c;t;f] .duckdb.i.rebound[c;t;{[f;c;t] f[c;.duckdb.i.ftable[c;t]]}[f]]}
@@ -360,7 +360,7 @@
 .duckdb.i.write0:{[url;lines]
   if[not all 10h=type each lines; '`type];
   c:.duckdb.main[]; .duckdb.set[c;.duckdb.i.staging;([] line:lines)];
-  .duckdb.exec[c;"COPY (SELECT line FROM ",(.duckdb.i.qname .duckdb.i.staging),") TO ",(.duckdb.i.file url)," (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '')"];
+  .duckdb.exec[c;"COPY (SELECT line FROM ",(.duckdb.c.qname .duckdb.i.staging),") TO ",(.duckdb.i.file url)," (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '')"];
   .duckdb.hdel[c;.duckdb.i.staging]; url}
 
 / Create or replace a DuckDB secret (the credentials httpfs uses for s3:// gcs:// hf://), or drop one.
@@ -389,7 +389,7 @@
 / or the error message as data when the statement fails.  A diagnostic, not a query door.
 / @return string
 / @eg .duckdb.unsafeExecText[.duckdb.main[];"SELECT [1,2,3] AS arr, {'a': 1} AS st"]
-.duckdb.unsafeExecText:{[handle;sql] .duckdb.i.unsafeExecText[handle;sql]}
+.duckdb.unsafeExecText:{[handle;sql] .duckdb.c.unsafeExecText[handle;sql]}
 
 / A table as DuckDB renders it, every column cast to VARCHAR (so nested, UUID, ENUM and BIT cells show), NULL as
 / the text NULL, rows in insertion order.  A text cell holding a newline or " | " misaligns its row.
@@ -398,9 +398,9 @@
 / .duckdb.exec[.duckdb.main[];"CREATE OR REPLACE TABLE u AS SELECT [1,2] AS arr, 1 AS a"]
 / .duckdb.unsafeText[.duckdb.main[];`u]
 .duckdb.unsafeText:{[handle;tableName]
-  names:1_"\n" vs .duckdb.i.unsafeExecText[handle;"SELECT column_name FROM (DESCRIBE ",(.duckdb.i.qname tableName),")"];
+  names:1_"\n" vs .duckdb.c.unsafeExecText[handle;"SELECT column_name FROM (DESCRIBE ",(.duckdb.c.qname tableName),")"];
   quoted:.duckdb.i.quote each names;
-  r:"\n" vs .duckdb.i.unsafeExecText[handle;"SELECT ",(", " sv {x,"::VARCHAR AS ",x} each quoted)," FROM ",(.duckdb.i.qname tableName)," ORDER BY rowid"];
+  r:"\n" vs .duckdb.c.unsafeExecText[handle;"SELECT ",(", " sv {x,"::VARCHAR AS ",x} each quoted)," FROM ",(.duckdb.c.qname tableName)," ORDER BY rowid"];
   flip (`$" | " vs r 0)!$[count 1_r; flip " | " vs/: 1_r; (count names)#enlist ()]}
 
 / The statement log: one row per statement the bridge issued, newest last.
@@ -424,7 +424,7 @@
 .duckdb.set_onsql:{[f] .duckdb.onsql::f;}
 
 / The row count of a table of the handle's catalog, counted by DuckDB.
-.duckdb.count:{[c;t] first .duckdb.i.exec[c; "SELECT COUNT(*) AS n FROM ",.duckdb.i.qname t]`n}
+.duckdb.count:{[c;t] first .duckdb.c.exec[c; "SELECT COUNT(*) AS n FROM ",.duckdb.c.qname t]`n}
 
 / Whether a qSQL select on a table of the handle runs what .sql.translate can move (where terms, limit, order; the select
 / phrase and by whole when every item translates) inside DuckDB before q runs the rest, read on every select; off, every select pulls
@@ -448,7 +448,7 @@
 / @ignore
 .duckdb.i.stale:{[c] any (first "\n" vs .duckdb.err c) like/: ("Binder Error: Referenced column*";"Catalog Error: Table with name*")}
 / @ignore
-.duckdb.i.big:{[c;t] .duckdb.maxrows<.[.duckdb.i.rows;(c;t);0N]}
+.duckdb.i.big:{[c;t] .duckdb.maxrows<.[.duckdb.c.rows;(c;t);0N]}
 / The part of the select rt that .sql.translate moves, run over the source rt 0 names with the schema sc, q running the
 / rest; :: when nothing moves.  with answers the text ahead of the statement that defines that source, given its SQL tree;
 / foreign says the source is a foreign view, whose result is read as one (.duckdb.exec's fourth item).
@@ -482,26 +482,26 @@
 / @ignore
 .duckdb.i.pushed:{[c;rt]
   big:.duckdb.i.big[c;rt 0];
-  $[count sc:.duckdb.i.schema[c;rt 0];.duckdb.i.run[c;rt;sc;{[tree] ""};big;0b];.duckdb.i.fpushed[c;.duckdb.i.ftable[c;rt 0];rt;big]]}
+  $[count sc:.duckdb.c.schema[c;rt 0];.duckdb.i.run[c;rt;sc;{[tree] ""};big;0b];.duckdb.i.fpushed[c;.duckdb.i.ftable[c;rt 0];rt;big]]}
 / @ignore
 .duckdb.i.push:{[c;rt]
   .duckdb.lastpush::(::);
   if[.duckdb.pushdown and .duckdb.i.translates[];
-    r:@[.duckdb.i.pushed[c];rt;{[c;rt;e] .duckdb.i.refused e; if[not .duckdb.i.stale c; :(::)]; .duckdb.i.unbind[c;rt 0];
+    r:@[.duckdb.i.pushed[c];rt;{[c;rt;e] .duckdb.i.refused e; if[not .duckdb.i.stale c; :(::)]; .duckdb.c.unbind[c;rt 0];
       @[.duckdb.i.pushed[c];rt;.duckdb.i.refused]}[c;rt]];
     if[not (::)~r; :r]];
-  if[.duckdb.i.big[c;rt 0]; .duckdb.i.maxrows[c;rt 0;"j"$.duckdb.maxrows]];
+  if[.duckdb.i.big[c;rt 0]; .duckdb.c.maxrows[c;rt 0;"j"$.duckdb.maxrows]];
   if[not .duckdb.i.foreign[c;rt 0]; :(?) . (enlist .duckdb.i.rebound[c;rt 0;.duckdb.i.qread[;;rt]]),1_rt];
   .duckdb.i.fread[c;rt 0;.duckdb.i.fresidue[;;rt]]}
 / The rows of a table q wrote that the select rt reads, of the columns it names (.pq.i.reads) in q's row order, as
 / .duckdb.i.fresidue pulls a foreign view's.  A keyed table is read whole: a select keeps its key.
 / @ignore
 .duckdb.i.qread:{[c;t;rt]
-  sc:.duckdb.i.schema[c;t]; k:select from sc where col<>`i;
+  sc:.duckdb.c.schema[c;t]; k:select from sc where col<>`i;
   if[any k`iskey; :.duckdb.get[c;t]];
   k:select from k where col in .pq.i.reads[k`col;rt];
   sel:$[count k;.duckdb.i.quote each string k`col;enlist "1 AS \"_q_1\""];
-  .duckdb.exec[c;("SELECT ",(", " sv sel)," FROM ",(.duckdb.i.qname t),$[`i in sc`col;" ORDER BY i";""];();k)]}
+  .duckdb.exec[c;("SELECT ",(", " sv sel)," FROM ",(.duckdb.c.qname t),$[`i in sc`col;" ORDER BY i";""];();k)]}
 / @ignore
 .duckdb.qsql:{[c;cl;tree] rt:@[.pq.i.resolveSeam[cl];tree;{[e] ::}]; $[rt~(::);::;.duckdb.i.push[c;rt]]}
 
@@ -509,15 +509,20 @@
 / Opened on the first call; every alias is a catalog attached to it, and .parquet and s) run here.
 / @return `:pq:duckdb:main
 / @eg .duckdb.exec[.duckdb.main[];"SELECT current_database()"]
-.duckdb.main:{[] .duckdb.i.main[]}
+.duckdb.main:{[] .duckdb.c.main[]}
 
 / Bind the handle's tables and views as q globals at the root, later-wins.  \l `:pq:duckdb:alias is the same door.
 / @param names () for none, :: for all, else the table names
 / @return the names bound
 / @eg .duckdb.load[.duckdb.main[];::]
-.duckdb.load:{[handle;names] .pq.i.load[handle;names]}
+.duckdb.load:{[handle;names] .pq.c.load[handle;names]}
 / @ignore
-.duckdb.i.load:{[c;tbls] $[tbls~(::); .duckdb.i.tables c; (),tbls]}
+.duckdb.i.load:{[c;tbls] $[tbls~(::); .duckdb.c.tables c; (),tbls]}
+/ the provider's connection hooks, which C itself implements
+.duckdb.i.open:.duckdb.c.open;
+.duckdb.i.close:.duckdb.c.close;
+.duckdb.i.link:.duckdb.c.link;
+.duckdb.i.unlink:.duckdb.c.unlink;
 
 / Drop a table (or view) of the handle's catalog.  hdel `:pq:duckdb:alias:table/ is the same verb.
 / A q global bound to it stays bound and errors on use.
@@ -525,4 +530,4 @@
 / @eg
 / .duckdb.exec[.duckdb.main[];"CREATE OR REPLACE TABLE u AS SELECT 1 AS a"]
 / .duckdb.hdel[.duckdb.main[];`u]
-.duckdb.hdel:{[handle;table] .duckdb.i.hdel[handle;table]}
+.duckdb.hdel:{[handle;table] .duckdb.c.hdel[handle;table]}

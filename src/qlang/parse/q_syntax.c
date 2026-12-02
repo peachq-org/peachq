@@ -393,7 +393,7 @@ static ray_t *syntax_fn(ray_t *x) {
     return out ? out : q_err(QE_OOM);
 }
 
-/* .pq.i.syntax_cache b: whether strict verdicts are memoised, answering the setting it replaces.  0b also empties the
+/* .pq.c.syntax_cache b: whether strict verdicts are memoised, answering the setting it replaces.  0b also empties the
  * memo, so a test can set a run with none against a cold one and a warm one. */
 static ray_t *syntax_cache_fn(ray_t *x) {
     if (!x || x->type != -RAY_BOOL) return q_err(QE_TYPE);
@@ -403,20 +403,20 @@ static ray_t *syntax_cache_fn(ray_t *x) {
     return ray_bool(was);
 }
 
-/* .pq.i.parse_state[]: q_parse_state, for a q memo of what a parse answers. */
+/* .pq.c.parse_state[]: q_parse_state, for a q memo of what a parse answers. */
 static ray_t *syntax_state_fn(ray_t *x) {
     (void)x;
     return q_parse_state();
 }
 
 void q_syntax_pq_register(void) {
-    ray_t *f = ray_fn_unary(".pq.i.syntax", RAY_FN_NONE, syntax_fn);
-    q_env_bind_native(".pq.i.syntax", f, 1);
+    ray_t *f = ray_fn_unary(".pq.c.syntax", RAY_FN_NONE, syntax_fn);
+    q_env_bind_native(".pq.c.syntax", f, 1);
     ray_release(f);
-    f = ray_fn_unary(".pq.i.syntax_cache", RAY_FN_NONE, syntax_cache_fn);
-    q_env_bind_native(".pq.i.syntax_cache", f, 1);
+    f = ray_fn_unary(".pq.c.syntax_cache", RAY_FN_NONE, syntax_cache_fn);
+    q_env_bind_native(".pq.c.syntax_cache", f, 1);
     ray_release(f);
-    f = ray_fn_unary(".pq.i.parse_state", RAY_FN_NONE, syntax_state_fn);
-    q_env_bind_native(".pq.i.parse_state", f, 1);
+    f = ray_fn_unary(".pq.c.parse_state", RAY_FN_NONE, syntax_state_fn);
+    q_env_bind_native(".pq.c.parse_state", f, 1);
     ray_release(f);
 }

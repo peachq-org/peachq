@@ -25,7 +25,7 @@
 #include "qlang/ops/q_dollar.h"  /* q_dollar_cast — the one conversion home */
 #include "qlang/io/q_io.h"       /* q_io_file_path + the resource-read seam */
 #include "qlang/io/q_loader.h"   /* the shared target seam: oracle + sink + the xcol rename */
-#include "qlang/q_env.h"         /* q_env_bind_native — the .j.i.* bindings */
+#include "qlang/q_env.h"         /* q_env_bind_native — the .j.c.* bindings */
 #include "lang/env.h"            /* ray_fn_vary */
 #include "table/sym.h"        /* ray_sym_vec_cell */
 #include <rayforce.h>
@@ -1720,13 +1720,13 @@ static ray_t* jr_arg(ray_t* x) {
     return (x && x->type != RAY_NULL) ? x : NULL;    /* :: and elided read as default */
 }
 
-/* .j.i.read[source;target;types;opts] */
+/* .j.c.read[source;target;types;opts] */
 static ray_t* j_read_fn(ray_t** args, int64_t n) {
     if (n != 4) return q_err(QE_RANK);
     return jr_read(args[0], jr_arg(args[1]), jr_arg(args[2]), jr_arg(args[3]), Q_JSON_AUTO, 0);
 }
 
-/* .j.i.info[source;opts] */
+/* .j.c.info[source;opts] */
 static ray_t* j_info_fn(ray_t** args, int64_t n) {
     if (n != 2) return q_err(QE_RANK);
     return jr_read(args[0], NULL, NULL, jr_arg(args[1]), Q_JSON_AUTO, 1);
@@ -1741,6 +1741,6 @@ static void jr_bind_fn(const char* name, int rank, ray_vary_fn fn) {
 }
 
 void q_json_register(void) {
-    jr_bind_fn(".j.i.read", 4, j_read_fn);
-    jr_bind_fn(".j.i.info", 2, j_info_fn);
+    jr_bind_fn(".j.c.read", 4, j_read_fn);
+    jr_bind_fn(".j.c.info", 2, j_info_fn);
 }
