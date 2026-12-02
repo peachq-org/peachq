@@ -73,7 +73,7 @@ i.bin:{[b] if[any "/\\" in b; :.pkg.i.abs b];
 
 / Run a project's qunit tests: load its q/ and test/ files, then run in a wiped scratch directory, so files the
 / tests write never land in the project; known values are read from test/expected under the root.
-/   r:.pkg.qunit[`root`exclude!(`:qlib;"kafka,remote,massive,ai,large,aoc")]; exit .pkg.process r
+/   q -classic -eval 'r:.pkg.qunit[`root`exclude!(`:qlib;"kafka,remote,massive,ai,large,aoc")]; exit .pkg.process r'
 / @param opts (dict) root, include, exclude (as for .qunit.runTests), scratch
 / @return the .qunit.runTests table
 qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
@@ -149,6 +149,10 @@ i.withEnv:{[env;f;x] k:key env; old:getenv each k;
     k setenv' old;
     r};
 
+/ A child runs in this q's mode: peachq's -classic is passed on, a second one harmless.  kx q has no \classic and
+/ runs an unknown \ command in the shell, so it is asked only of a q with a .pq namespace.
+i.mode:{[a] a,$[@[{99h=type value x}; `.pq; 0b]; $[1b~@[system; "classic"; 0b]; enlist "-classic"; ()]; ()]};
+
 / Start a q script in a child of this q, listening on a port the OS picks unless args name one.  Its stdout and
 / stderr go to the out and err files of its temp dir, and it exits when the handle answered here closes.
 /   h:.pkg.start[`:server.q; ("-s";"2")]; h "1+1"; .pkg.stop h
@@ -166,7 +170,7 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
     if[any (1_string dir) in " \"$`\\%"; .pkg.i.rm dir; '"start: the temp dir cannot be named on a command line: ",1_string dir];
     .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
         .pkg.i.lit[$[(::)~script; ""; .pkg.i.abs .pkg.i.text script]],"];";
-    @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),o`args;
+    @[.pkg.i.withEnv[o`env; system]; " " sv .pkg.i.mode (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),o`args;
         {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
@@ -201,7 +205,8 @@ i.runBoot:"{[c] system \"l \",c 0; .pkg.loadProject c 1; system \"l \",c 2; @[va
 /   r:.pkg.run[`:s.q; ("-q";"a"); `stdin`env!(enlist "\\\\"; enlist[`TZ]!enlist "UTC")]
 / @param x a (file; function) pair: the file, relative to the project root or absolute, is loaded after the project's
 /   path.q, fs.q and pkg.q, the function is called with args, and the child exits 0, or 1 after writing its error to
-/   stderr.  Else a script run with args as its command line, for a test whose subject is the file; () or :: is q alone.
+/   stderr; it runs in this q's mode (.pkg.i.mode).  Else a script run with args as its command line, for a test
+/   whose subject is the file; () or :: is q alone.
 / @param args the function's argument, or else the command line: strings, none holding a space
 / @param opts (dict or ::) stdin (string list, else empty) and env (dict of environment variable to string)
 / @return `rc`out`err!(exit code; stdout lines; stderr lines)
@@ -217,7 +222,8 @@ i.run:{[x;args;o;dir] f:.pkg.i.file dir;
         f["call"] set (1_string .pkg.getPath `:q/pkg.q; 1_string .pkg.root;
             $[s~.pkg.i.abs s; s; 1_string .pkg.getPath s]; x 1; args);
         f["boot.q"] 0: enlist .pkg.i.runBoot,.pkg.i.lit 1_string f"call"];
-    cmd:$[pair; (.fs.quote 1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args;
+    / a script or a bare q runs the caller's command line as given, as its .z.X is what such a test reads
+    cmd:$[pair; .pkg.i.mode (.fs.quote 1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args;
         (enlist .fs.quote .pkg.i.abs .pkg.i.text x),args];
     f["in"] 0: o`stdin;
     q:$[`bin in key `.pkg; .pkg.bin; .pkg.i.bin first .z.X];
