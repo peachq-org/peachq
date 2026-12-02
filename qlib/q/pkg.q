@@ -72,7 +72,7 @@ i.bin:{[b] if[any "/\\" in b; :.pkg.i.abs b];
 
 / Run a project's qunit tests: load its q/ and test/ files, then run in a wiped scratch directory, so files the
 / tests write never land in the project; known values are read from test/expected under the root.
-/   r:.pkg.qunit[`root`exclude!(`:qlib;"kafka,remote,massive,ai")]; exit .pkg.process r
+/   r:.pkg.qunit[`root`exclude!(`:qlib;"kafka,remote,massive,ai,large")]; exit .pkg.process r
 / @param opts (dict) root, include, exclude (as for .qunit.runTests), scratch
 / @return the .qunit.runTests table
 qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
