@@ -178,7 +178,8 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
     `.pkg.i.handles upsert (h; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
     h};
 
-/ Stop a child: send it exit, close its handle, wait until it has exited and remove its temp dir.  A child whose
+/ Stop a child: send it exit, close its handle and remove its temp dir, without waiting for it to exit (test tooling:
+/ a child that lingers dies with its parent's handle).  A child whose
 / handle was closed by hand has exited, and its handle number may name another connection by now, so it is left alone.
 / @param h (int or ::) a handle .pkg.start answered, or :: for every child still running
 / @return the handles stopped
@@ -188,7 +189,6 @@ stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     delete from `.pkg.i.handles where handle=h;
     / exit goes first, for a child whose .z.pc was replaced; only to its own pid, as the handle number may be reused
     if[not .pkg.i.exited c`dir; @[{[h;p] neg[h]({if[.z.i=x; exit 0]}; p); neg[h][]}[;c`pid]; h; ::]; @[hclose; h; ::]];
-    .pkg.i.ended[c`dir; c`port];
     .pkg.i.rm c`dir;
     h};
 
