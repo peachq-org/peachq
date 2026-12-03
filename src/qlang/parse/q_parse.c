@@ -669,6 +669,8 @@ typedef struct {
     ray_t **globals, *params;
     /* recursive descents in flight — see Q_PARSE_MAX_DEPTH */
     int depth;
+    /* inside a Where phrase: an enclosing query's Select phrase is still open, so a `by` is its clause */
+    int by_open;
 } Parser;
 
 /* The parser's recursion budget, charged by EVERY mutually-recursive descent
@@ -699,7 +701,6 @@ typedef enum { Q_NONE, Q_SELECT, Q_BY, Q_FROM, Q_WHERE } QCtx;
 
 static int qtok_sym_is(const Token *tk, const char *s);      /* name atom == s */
 static int qtok_query_verb(const Token *tk);                 /* select/exec/update/delete -> QSQL_V_*, else -1 */
-static int qtok_is_clause_kw(const Token *tk);               /* by/from/where */
 static int qtok_is_join_comma(const Token *tk);              /* dyadic bare `,` only */
 
 static ray_t *parse_E(Parser *p, ray_t **spans);
@@ -713,7 +714,7 @@ static P       parse_base(Parser *p);
 static P       parse_base_q(Parser *p, QCtx ctx);
 
 /* Real-parser qSQL path (parse_query) forward decls — definitions further down. */
-static P       parse_query(Parser *p);
+static P       parse_query(Parser *p, QCtx ctx);
 static ray_t  *parse_phrase_list(Parser *p, QCtx ctx);
 static ray_t  *qsql_normalize_phrases(ray_t *phrase_list, QCtx origin, int verb);
 /* qSQL statement verb — selects the per-verb slot shape (definition site has the
@@ -811,12 +812,6 @@ static int qtok_query_verb(const Token *tk) {
     return -1;
 }
 
-/* the clause keywords that separate qSQL sections */
-static int qtok_is_clause_kw(const Token *tk) {
-    return qtok_sym_is(tk, "by") || qtok_sym_is(tk, "from") ||
-           qtok_sym_is(tk, "where");
-}
-
 /* the dyadic bare join `,` verb token (NOT monadic enlist `,:`) */
 static int qtok_is_join_comma(const Token *tk) {
     return tk->kind == T_VERB && sym_name_is(tk->k, ",");
@@ -838,33 +833,19 @@ static int binding_node(ray_t *x, ray_t **name, ray_t **val) {
     return 1;
 }
 
-static int qsql_glyph_names_right(const q_op_t *row);
-
-/* A constant that never names a column: a vector, a char atom or a quoted symbol (,`s as noun_tree_value wraps it), a
- * paren list of them, or one applied to another (`. `sym, TorQ tickerlogreplay.q:310).  A numeric atom is not one. */
-static int unnaming_term(ray_t *e) {
-    if (e && (ray_is_vec(e) || q_type_is_char_atom(e))) return 1;
-    if (!e || e->type != RAY_LIST || q_count(e) < 1) return 0;
-    ray_t **a = (ray_t **)ray_data(e);
-    int64_t n = q_count(e), i = a[0] == q_registry_list_value();
-    if (i >= n) return 0;
-    for (; i < n; i++)
-        if (!unnaming_term(a[i])) return 0;
-    return 1;
-}
-
-/* Which argument names an unnamed phrase (qsql.md:234): a glyph's first (its last for # _ ^ $ @ .), any other
- * function's last; -1 for none.  An unnaming_term is skipped for the next term (funq decisiontree.q:56, adaboost.q:8,
- * TorQ tickerlogreplay.q:310, Diljhu, Dyhfgg); any other constant atom names x (qsql.md:237-243 `2*c2`). */
+/* Which item names an unnamed phrase, -1 for none (-> x): an application's last, or the one before it under an
+ * assignment or the six arithmetic operators + - * % & | (kdb primitives 1-6; `and` and `or` are 5 and 6).  So `a<b`
+ * is b, `a+b` and `a,:b` are a, and `2+a` and `a<2` are x; an elided slot is no item, so `a=` is a and `a+` is x
+ * (q 5: q-lint correctness.cases:36-98; q 4.1: q_ls q_oracle.q:214-266, :3711; qsql.md:234 `c2+c3`). */
 static int alias_arg(ray_t *expr) {
-    if (!expr || expr->type != RAY_LIST || q_count(expr) < 2) return -1;
-    ray_t **a = (ray_t **)ray_data(expr);
+    if (!expr || expr->type != RAY_LIST) return -1;
+    ray_t **e = (ray_t **)ray_data(expr);
     int n = (int)q_count(expr);
-    const q_op_t *row = q_registry_operand_row(a[0]);
-    int first = a[0] == q_registry_list_value() || (row && row->lex == QLEX_GLYPH && !qsql_glyph_names_right(row));
-    int k = first ? 1 : n - 1;
-    while (k < n && unnaming_term(a[k])) k++;
-    return k < n ? k : -1;
+    while (n > 1 && Q_IS_HOLE(e[n - 1])) n--;
+    q_valence_t v = Q_MONADIC;
+    int op = n > 1 ? q_registry_kdb_op_of(e[0], &v) : -1;
+    int k = n - 1 - ((v == Q_DYADIC && op >= 1 && op <= 6) || (n == 3 && q_parse_assign_head(e[0], NULL, NULL)));
+    return k > 0 ? k : -1;
 }
 
 /* The binding on a phrase's naming path (the phrase itself, or `g#sym:…'s), else NULL. */
@@ -981,11 +962,11 @@ static ray_t *table_lit_dict(ray_t *defs, int project) {
         } else {
             nm = qsql_derive_alias(d);
             nm = q_name_dedup(nm < 0 ? id_x : nm, (int64_t *)ray_data(keys), i, 0);
-            ex = d ? alias_unbind(d) : NULL;
+            ex = alias_unbind(d);
         }
         keys = ray_vec_append(keys, &nm);
         elided |= Q_IS_HOLE(ex);
-        vals = ray_list_append(vals, ex ? ex : RAY_NULL_OBJ);
+        vals = ray_list_append(vals, ex);
         ray_release(ex);
     }
     /* a dup column name in the LITERAL dies at parse like a select's
@@ -1144,34 +1125,32 @@ static ray_t *parse_E_closed(Parser *p, TKind close, const char *msg) {
     return e;
 }
 
+/* One column list of a table literal up to its closer: no columns, or a column in every slot. */
+static ray_t *table_lit_slots(Parser *p, TKind close, const char *msg) {
+    ray_t *cols = parse_E_closed(p, close, msg);
+    ray_t **c = (ray_t **)ray_data(cols);
+    int64_t n = q_count(cols);
+    if (n == 1 && !c[0]) cols->len = n = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (!c[i]) { ray_release(cols); q_die("table literal: empty column slot"); }
+    xyz_unbind(p->xyz, cols);
+    return cols;
+}
+
 /* Table literal `([k…] c1:e1; …)`, the cursor past its `(` and on the `[`.
  * Emits kdb's dict-then-flip parse tree: unkeyed (+:;(!;…)); keyed
  * keytab!valtab; NO value columns (`([a:`A;c:`C])`, xcol's rename
- * map) = the DICTIONARY literal (ref/cols.md; ChangesIn4.1.md). */
+ * map) = the DICTIONARY literal (ref/cols.md; ChangesIn4.1.md).  One `;` may follow the `]` (q 5:
+ * `([] ;x:1 2)`, q-lint refusals.cases:2005, 2661); any other empty slot is refused (refusals.cases:1978-2020). */
 static ray_t *table_lit_cols(Parser *p) {
     adv(p);
-    if (at(p, T_RBRACK)) {
-        adv(p);
-        /* `([])` is the ZERO-column empty table (qlib/src/unit.q:180
-         * `tmpDirs:([])`), not one elided column auto-named x. */
-        ray_t *cols;
-        if (at(p, T_RPAREN)) { adv(p); cols = ray_list_new(1); }
-        else cols = parse_E_closed(p, T_RPAREN, "expected ')'");
-        xyz_unbind(p->xyz, cols);
-        return table_lit_flip(cols);
-    }
-    ray_t *kcols = parse_E_closed(p, T_RBRACK, "expected ']' in keyed table literal");
-    xyz_unbind(p->xyz, kcols);
-    /* optional `;` after `]` — `([a:`x`y];b:10 20)` == `([a:`x`y]b:10 20)` */
-    if (at(p, T_SEMI)) adv(p);
-    if (at(p, T_RPAREN)) {
-        adv(p);
-        return table_lit_dict(kcols, 1);
-    }
+    ray_t *kcols = table_lit_slots(p, T_RBRACK, "expected ']' in table literal");
     park(kcols);
-    ray_t *vcols = parse_E_closed(p, T_RPAREN, "expected ')'");
+    if (at(p, T_SEMI)) adv(p);
+    ray_t *vcols = table_lit_slots(p, T_RPAREN, "expected ')'");
     pend_pop();
-    xyz_unbind(p->xyz, vcols);
+    if (q_count(kcols) && !q_count(vcols)) { ray_release(vcols); return table_lit_dict(kcols, 1); }
+    if (!q_count(kcols)) { ray_release(kcols); return table_lit_flip(vcols); }
     return bang_tree(table_lit_flip(kcols), table_lit_flip(vcols));
 }
 
@@ -1429,30 +1408,57 @@ static P parse_base(Parser *p) {
     }
 }
 
-/* select[…] sort spec `<c` / `>c` -> kdb's ENLISTED k-unary pair `,(<:;`c)`; the key may be an expression
- * (`select[>x+1]`, uqf lib/unparse/testcases.q, which KDB-X parses)
- * (extracted/basics/funsql.qcmd:391) — the registry VALUE at the head, never
- * an iasc/idesc spelling; the enlist is the tree quote, so the pair reaches
- * `?` as DATA in slot 6. */
-static int qtok_is_sort_glyph(const Token *tk) {
-    return tk->kind == T_VERB && (sym_name_is(tk->k, "<") || sym_name_is(tk->k, ">"));
+/* The select[…] list, the cursor past its `[`: every slot is one expression, and a leading `<` or `>` makes it the
+ * k-unary pair (<:;e) — the registry value at the head, never an iasc/idesc spelling (ref/select.md:104-121; the
+ * key may be an expression, `select[>x+1]`, uqf lib/unparse/testcases.q).  An empty slot is a C NULL; *lone says the
+ * list is one sort and nothing else. */
+static ray_t *qsql_read_slots(Parser *p, int *lone) {
+    ray_t **l = pend_push();
+    *l = ray_list_new(2);
+    do {
+        int dir = cur(p)->kind == T_VERB && (sym_name_is(cur(p)->k, "<") || sym_name_is(cur(p)->k, ">"))
+                      ? p->src[cur(p)->start] : 0;
+        if (dir) adv(p);
+        ray_t *e = parse_e(p, Q_NONE).v;
+        if (dir && !e) q_die("qsql: expected a sort key after < / > in select[...]");
+        if (dir) {
+            ray_t *xs[2] = { embed_glyph(dir == '>' ? ">" : "<", Q_MONADIC), e };
+            e = q_list(xs, 2);
+        }
+        *l = ray_list_append(*l, e);
+        ray_release(e);
+        *lone = dir && q_count(*l) == 1 && at(p, T_RBRACK);
+    } while (at(p, T_SEMI) && (adv(p), 1));
+    expect(p, T_RBRACK, "expected ']' closing select[...]");
+    ray_t *slots = *l;
+    pend_pop();
+    if (q_count(slots) == 1 && !*(ray_t **)ray_data(slots)) { ray_release(slots); q_die("qsql: select[] has no slot"); }
+    return slots;
 }
 
-static ray_t *qsql_sortspec(Parser *p) {
-    int desc = sym_name_is(cur(p)->k, ">");
-    adv(p);
-    P key = parse_e(p, Q_NONE);
-    if (key.role == R_NONE) q_die("qsql: expected a sort key after < / > in select[...]");
-    ray_t *xs[2] = { embed_glyph(desc ? ">" : "<", Q_MONADIC), key.v };
-    ray_t *pair = q_list(xs, 2);
-    return q_list(&pair, 1);
+/* The slots as the call's own arguments by position, appended to node: the count (an empty slot is 0W), then the
+ * sort, ENLISTED as the tree quote so `,(<:;`c)` reaches `?` as data, and dropped when empty (`select[n;]` is
+ * `select[n]`, unparse testcases.q:43); a lone sort is the sort.  A later slot is quoted the same way and left for
+ * `?` to refuse: q 5 parses `select[;;]` and `select[;>a;>b]` (q-lint refusals.cases:2617). */
+static ray_t *qsql_slots(ray_t *node, ray_t *slots, int lone) {
+    int64_t n = q_count(slots);
+    ray_t **e = (ray_t **)ray_data(slots);
+    ray_t *count = lone || !e[0] ? ray_i64(INT64_MAX) : e[0];
+    node = ray_list_append(node, count);
+    if (count != e[0]) ray_release(count);
+    for (int64_t i = !lone; i < n && (e[i] || n > 2); i++) {
+        ray_t *quoted = e[i] ? ray_list_append(ray_list_new(1), e[i]) : ray_list_new(0);
+        node = ray_list_append(node, quoted);
+        ray_release(quoted);
+    }
+    return node;
 }
 
 /* parse_query: THE qSQL query-tree parser.  Parses
  *     verb [phrases] [by L] from e [where L]
  * into the functional list (head; t; c=where; b=by; a=phrases), building the
  * c/b/a slots by normalizing raw parse_e phrase lists (qsql_normalize_phrases);
- * a select[…] bracket appends n (slot 5) and the enlisted sort pair (slot 6).
+ * a select[…] bracket appends its slots (qsql_slots).
  *
  *   head  `?` (select/exec) | `!` (update/delete)
  *   t     the from-expression (a bare name stays a name-ref)
@@ -1462,7 +1468,7 @@ static ray_t *qsql_sortspec(Parser *p) {
  *
  * It commits once on the verb keyword: every ordinary-q phrase parses through
  * the QCtx-threaded expression parser, so there is no fallback. */
-static P parse_query(Parser *p) {
+static P parse_query(Parser *p, QCtx ctx) {
     ray_t *A = NULL, *B = NULL, *C = NULL, *head = NULL, *node = NULL;
 
     /* The raw phrase lists and the from-expression live in the q_die leak
@@ -1472,31 +1478,14 @@ static P parse_query(Parser *p) {
     ray_t **b = pend_push();      /* by phrases    */
     ray_t **c = pend_push();      /* where phrases */
     ray_t **t = pend_push();      /* from-expr     */
-    ray_t **lim = pend_push();    /* select[n] limit expr (slot 5) */
-    ray_t **ord = pend_push();    /* select[n;<c] sort spec (slot 6) */
+    ray_t **slots = pend_push();  /* the select[…] list */
 
-    int verb = qtok_query_verb(cur(p)), start = cur(p)->start;   /* the cursor is on the verb keyword */
+    int verb = qtok_query_verb(cur(p)), start = cur(p)->start, lone = 0;   /* the cursor is on the verb keyword */
     adv(p);
 
-    /* select[n] / select[m n] / select[n;<c] / select[<c] (ref/select.md:104-121):
-     * the bracket belongs to the TEMPLATE — limit expr -> slot 5 (0W when order
-     * alone), sort spec -> slot 6 — never to the phrase list. */
     if (verb == QSQL_V_SELECT && at(p, T_LBRACK)) {
         adv(p);
-        if (!qtok_is_sort_glyph(cur(p))) {
-            P le = parse_e(p, Q_NONE);
-            if (le.role == R_NONE) q_die("qsql: expected limit expression in select[...]");
-            *lim = le.v;
-            /* an empty order slot is no order: unparse writes `select[n;]` for `select[n]` (testcases.q:43,63,71) */
-            if (at(p, T_SEMI)) {
-                adv(p);
-                if (!at(p, T_RBRACK)) *ord = qsql_sortspec(p);
-            }
-        } else {
-            *ord = qsql_sortspec(p);
-            *lim = ray_i64(INT64_MAX);             /* order alone: n = 0W */
-        }
-        expect(p, T_RBRACK, "expected ']' closing select[...]");
+        *slots = qsql_read_slots(p, &lone);
     }
 
     /* `select distinct` claims the b slot (basics/funsql.md:161-175) — SELECT
@@ -1559,11 +1548,14 @@ static P parse_query(Parser *p) {
      * parse_base_q hands to an enclosing query */
     if (qtok_sym_is(cur(p), "where")) {
         adv(p);
+        int open = p->by_open;
+        p->by_open = ctx == Q_SELECT || (ctx == Q_WHERE && open);
         *c = parse_phrase_list(p, Q_WHERE);
+        p->by_open = open;
         if (q_count(*c) == 0) q_die("qsql: empty where phrase");
     }
 
-    /* terminator: a statement boundary, or a by/from parse_base_q checks against the enclosing clause */
+    /* terminator: a statement boundary, or a by/from an enclosing query's clause takes */
     {
         Token *end = cur(p);
         if (end->kind != T_EOF && end->kind != T_SEMI && end->kind != T_RBRACK &&
@@ -1603,7 +1595,7 @@ static P parse_query(Parser *p) {
      * bug fails to LOAD and the operator is alerted before the code runs.
      * A within-phrase collision is NOT this law's: it auto-aliased above, so
      * the check sees the suffixed names (`x:a,x:a by x1:a` collides on x1). */
-    int64_t dup = verb == QSQL_V_SELECT ? qsql_cross_names_dup(A, B) : -1;
+    int64_t dup = verb == QSQL_V_UPDATE ? -1 : qsql_cross_names_dup(A, B);
     if (dup >= 0) {
         ray_release(A); ray_release(B); ray_release(C);
         char msg[256];
@@ -1614,62 +1606,49 @@ static P parse_query(Parser *p) {
         die_signal(QE_DUP, msg, n < (int)sizeof msg ? (size_t)n : sizeof msg - 1);
     }
 
-    /* a/b/c are consumed; the from-expr and the limit/order slots move out
+    /* a/b/c are consumed; the from-expr and the select[…] list move out
      * into the tree below, so take them before the pops free their frames. */
-    ray_t *from = *t;
-    ray_t *limv = *lim, *ordv = *ord;
+    ray_t *from = *t, *sl = *slots;
     pend_pop(); pend_pop(); pend_pop();
-    pend_pop(); pend_pop(); pend_pop();
+    pend_pop(); pend_pop();
 
     /* the VALUE head (value-heads-at-parse): the same immutable registry cell
      * the functional spelling carries — never a bare sym name-ref */
     head = embed_glyph(verb == QSQL_V_SELECT || verb == QSQL_V_EXEC ? "?" : "!", Q_DYADIC);
-    node = ray_list_new(limv ? (ordv ? 7 : 6) : 5);
+    node = ray_list_new(7);
     node = ray_list_append(node, head); ray_release(head);
     node = ray_list_append(node, from); ray_release(from);
     node = ray_list_append(node, C);    ray_release(C);
     node = ray_list_append(node, B);    ray_release(B);
     node = ray_list_append(node, A);    ray_release(A);
-    if (limv) { node = ray_list_append(node, limv); ray_release(limv); }
-    if (ordv) { node = ray_list_append(node, ordv); ray_release(ordv); }
+    if (sl) { node = qsql_slots(node, sl, lone); ray_release(sl); }
     pos_note(node, start);
     return (P){ R_NOUN, node, 0, 0, start };
 }
 
 /* Query-aware wrapper around parse_base.  Returns EMPTY (without consuming) at
  * a clause boundary / separator so the enclosing parse_e halts, and dies on a
- * by/from a nested query leaves where no enclosing query can take it.  With
+ * from a nested query leaves where no enclosing query can take it.  With
  * ctx == Q_NONE only a query verb is intercepted. */
 static P parse_base_q(Parser *p, QCtx ctx) {
     Token *tk = cur(p);
     if (qtok_query_verb(tk) >= 0) {
         /* reserved in every context (`.Q.res`, ref/dotq.md:1911-1916; owner ruling 2026-11-08), unlike `from:` */
         if (assign_target_at(p, p->pos + 1)) die_err(QE_ASSIGN);
-        P q = parse_query(p);
-        int is_by = qtok_sym_is(cur(p), "by"), is_from = qtok_sym_is(cur(p), "from");
-        if ((is_by && ctx != Q_SELECT && ctx != Q_WHERE) || (is_from && (ctx == Q_NONE || ctx == Q_FROM))) {
+        P q = parse_query(p, ctx);
+        if (qtok_sym_is(cur(p), "from") && (ctx == Q_NONE || ctx == Q_FROM)) {
             ray_release(q.v);
             q_die("qsql: unexpected token after query");
         }
         return q;
     }
-    if (ctx != Q_NONE && qtok_is_clause_kw(tk)) {
-        int is_by = qtok_sym_is(tk, "by"), is_from = qtok_sym_is(tk, "from"),
-            is_where = qtok_sym_is(tk, "where");
-        switch (ctx) {
-        /* Before `from`, `where` cannot be the CLAUSE: ref/select.md's syntax
-         * puts it last (`… from texp [where pw]`), so it is the monadic VERB
-         * and `seq where cond` is the juxtaposition `seq[where cond]`. */
-        case Q_SELECT: if (is_by || is_from) return EMPTY; if (is_where) break;
-                       q_die("qsql: unexpected keyword after select (expected by/from)");
-        case Q_BY:     if (is_from) return EMPTY; if (is_by || is_where) break;
-                       q_die("qsql: unexpected keyword in by phrase (expected from)");
-        case Q_FROM:   if (is_where) return EMPTY; if (is_from) break;
-                       q_die("qsql: unexpected keyword after from (expected where)");
-        case Q_WHERE:  if (is_by || is_from) return EMPTY; break;
-        default: break;
-        }
-    }
+    /* A clause word ends a phrase only where its clause can follow (ref/select.md: `select … by … from … where …`);
+     * anywhere else it is the name or verb it spells: `seq where cond` before from, `select a from by b` (q 5,
+     * q-lint refusals.cases:616, 1967). */
+    int is_by = qtok_sym_is(tk, "by"), is_from = qtok_sym_is(tk, "from"), is_where = qtok_sym_is(tk, "where");
+    if (ctx == Q_SELECT ? is_by || is_from : ctx == Q_BY ? is_from : ctx == Q_FROM ? is_where
+                                           : ctx == Q_WHERE && ((is_by && p->by_open) || is_from))
+        return EMPTY;
     if (ctx != Q_NONE && ctx != Q_FROM && qtok_is_join_comma(tk)) return EMPTY;
     return parse_base(p);
 }
@@ -1995,20 +1974,8 @@ static P parse_e_from_body(Parser *p, P t, QCtx ctx) {
  * it stands; a `sym literal is a VALUE so it is enlisted (,`s); numbers stay
  * as-is. */
 
-/* the glyphs whose LEFT operand is a parameter and RIGHT the data: an unnamed
- * phrase under one names by the data, so `update `g#sym`, `update `dom$col`
- * and `update 0^size` land on the column itself (kb/performance-tips.md:283,
- * learn/brief-introduction.md:381, core/kdb/taq/taq.q:65) */
-static int qsql_glyph_names_right(const q_op_t *row) {
-    return row->name[1] == 0 && strchr("#_^$@.", row->name[0]) != NULL;
-}
-
-/* The derived output name of an unnamed phrase as a sym id, or -1 (-> x).
- * The head's manifest row picks the naming ARGUMENT: a glyph (or the raw
- * paren list a table literal holds, select's `,`) its first
- * (qsql.md:234 "leftmost term"), a keyword or any other fn value its last
- * (xbar.md:33 `10 xbar time.minute` -> minute; tpcd.q:12 `q wsum x` read
- * back as x).  The virtual `i` never names a result (qsql.md:234). */
+/* The derived output name of an unnamed phrase as a sym id, or -1 (-> x): the name alias_arg's path ends on, by its
+ * last dotted part (xbar.md:33 `10 xbar time.minute` -> minute).  The virtual `i` never names a result (qsql.md:234). */
 static int64_t qsql_derive_alias(ray_t *expr) {
     if (!expr) return -1;
     if (expr->type == -RAY_SYM) {
@@ -2263,12 +2230,12 @@ static ray_t *qsql_normalize_phrases(ray_t *phrase_list, QCtx origin, int verb) 
  * bare adverb — no legitimate clause phrase does, and every silent-drop in the
  * class started here.  Refuse at the split, in the one home all six clause
  * positions ride (select/exec/update/delete phrases, by, where), rather than
- * letting the fragment reach a normalizer that discards it.  The one adverb-led
- * primary term, compose `'[f;g;…]`, stays a phrase. */
-static void phrase_head_guard(Parser *p) {
+ * letting the fragment reach a normalizer that discards it.  The adverb-led
+ * primary terms stay phrases: compose `'[f;g;…]` anywhere, and a leading `'` where no split made the
+ * fragment — the signal `select 'x from t` (q 5 parses it, q-lint refusals.cases:2364). */
+static void phrase_head_guard(Parser *p, int split) {
     Token *tk = cur(p);
-    if (tk->kind == T_ADVERB &&
-        !(tk->len == 1 && p->src[tk->start] == '\'' && peek(p) == T_LBRACK))
+    if (tk->kind == T_ADVERB && !(tk->len == 1 && p->src[tk->start] == '\'' && (!split || peek(p) == T_LBRACK)))
         q_die("qsql: clause phrase begins with an adverb");
 }
 
@@ -2287,13 +2254,13 @@ static ray_t *parse_phrase_list(Parser *p, QCtx ctx) {
     *lst = ray_list_new(0);
     ray_t **globals = p->globals;   /* a phrase's `n:` labels a column: no assignment for the global-as-local check */
     p->globals = NULL;
-    phrase_head_guard(p);
+    phrase_head_guard(p, 0);
     P first = parse_e(p, ctx);
     if (first.role != R_NONE) {
         *lst = ray_list_append(*lst, first.v); ray_release(first.v);
         while (qtok_is_join_comma(cur(p))) {
             adv(p);
-            phrase_head_guard(p);
+            phrase_head_guard(p, 1);
             P f = parse_e(p, ctx);
             if (f.role == R_NONE && !q_classic_on() && !qtok_is_join_comma(cur(p))) break;   /* friendly trailing comma */
             if (f.role == R_NONE) q_die("qsql: empty phrase after ','");
