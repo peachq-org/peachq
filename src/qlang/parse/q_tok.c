@@ -24,13 +24,7 @@ static size_t tok_dig_run_n(const char *s, size_t n, size_t i) {
     return k;
 }
 
-static int tok_dig_run(const char *s, int p) { return (int)tok_dig_run_n(s, SIZE_MAX, (size_t)p); }
-
 static int tok_all_digits(const char *p, size_t len) { return len && tok_dig_run_n(p, len, 0) == len; }
-
-static int tok_name_byte(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
 
 /* THE clock grammar: code literals and every `$` Tok clock read it here, and each caller adds only its policy.
  *     H…H[:MM[:SS[:f…]]][.f…]
@@ -79,201 +73,85 @@ static size_t tok_clock_scan(const char *s, size_t n, size_t i, tok_clock *c) {
     return i;
 }
 
-static int64_t tok_clock_ns(const tok_clock *c) { return c->secs * 1000000000LL + c->frac; }
+static int tok_clock_ns(int64_t secs, int64_t frac, int64_t *ns) {
+    return !__builtin_mul_overflow(secs, 1000000000LL, ns) && !__builtin_add_overflow(*ns, frac, ns);
+}
 
 /* 1..9 fraction digits when there is a fraction at all. */
 static int tok_clock_frac9(const tok_clock *c) { return !(c->dot && !c->fd) && c->fd <= 9; }
 
-/* The clock after a date-or-day separator — ONE policy for the p (`dateD…`), z (`dateT…`) and n (`intD…`) literals,
- * which differ only in what precedes the separator and in payload resolution:
- *     [HH[:MM[:SS[:f]]]][.f{1,9}]
+/* The clock after a date-or-day separator, ONE policy for the p (`dateD…`), z (`dateT…`) and n (`intD…`) literals,
+ * running to the word's end:
+ *     [H…H[:MM[:SS[:f]]]][.f{0,9}]
  * Every field defaults to zero, the bare separator included; the fraction is always the sub-second part, wherever it
- * appears (`0D08:30.5` is 08:30:00.5); HH is uncapped and normalises into the payload (`D99` is four days and three
- * hours), so no arm caps the hour.  The hour is 1 or 2 digits bare but EXACTLY 2 when a colon follows — `D8:30` dies.
- * Nothing derives that: it is a tokenizer disambiguation rule, implemented as observed (owner transcript 2026-09-10);
- * do not "fix" it.  Returns 1 with *e past the clock, 0 on a malformed clock (3+ hour digits, a colon not
- * followed by two digits, a field out of range, a dot after clock digits that brings no fraction digit, 10+ of them).
- * The byte after the clock is caller policy: a timestamp hands it to the literal builder (a type letter), a timespan
- * yields to a name byte (`1D45x` stays a juxtaposition) unless it is a type letter it takes, and a dot after a BARE separator is not a clock byte at all
- * (`0D.x` is a dotted name; the p/z arms die on it). */
-static int tok_clock_tail(const char *src, int *e, tok_clock *c) {
-    size_t q = tok_clock_scan(src, SIZE_MAX, (size_t)*e, c);
-    if (!c->ok || c->hd > 2 || (c->fields > 1 && c->hd != 2) || (c->fields && c->fields < 3 && !c->dot && src[q] == ':') ||
-        !tok_clock_frac9(c))
-        return 0;
-    *e = (int)q;
-    return 1;
+ * appears (`0D08:30.5` is 08:30:00.5), and a dot may bring no digit (q 5 reads `0D1.`).  A bare hour is any digit run
+ * and normalises into the payload (`0D100` is four days and four hours), but before a colon it is EXACTLY two digits:
+ * `D8:30` and `D123:45` are no literal (owner transcript 2026-09-10; q-lint grammar_tokens.json, every boundary
+ * here).  Nothing derives that; do not "fix" it. */
+static int tok_clock_tail(const char *s, size_t n, size_t i, tok_clock *c, int64_t *ns) {
+    return tok_clock_scan(s, n, i, c) == n && c->ok && !(c->fields > 1 && c->hd != 2) && c->fd <= 9 &&
+           tok_clock_ns(c->secs, c->frac, ns);
 }
 
-static int lit_temporal_letter(char c, const q_tok_el *last);
+static int64_t tok_int(const char *s, size_t a, size_t b) {
+    int64_t v = 0;
+    ray_parse_i64(s + a, b - a, &v);
+    return v;
+}
 
-/* ===== 1. literal magnitudes (the code parser's temporal arm) ===== */
-int q_tok_temporal(const char* src, int* p, q_tok_el* out) {
-    /* Date literal magnitude: yyyy.mm.dd (every published spelling is zero-padded), next byte neither digit nor dot.
-     * A three-digit day reads as its number in the D form only (`2000.01.010D` is day 10: owner kdb transcript
-     * 2026-11-07, TorQ's dataaccess testdata; a bare `2000.01.010` errs, owner ruling 2026-11-08).  Checked BEFORE the float peek, which would otherwise eat `2000.01` and strand `.01`;
-     * exactly ONE dot stays a float (kdb's bare `2000.01` IS the float — a month needs the `m` suffix).  A glued sign
-     * negates the day count (kdb `-2012.01.01` is 1988.01.01).  An invalid civil date (2000.13.01, 2000.02.30,
-     * 0000.01.01) dies rather than falling back to the float strand. */
-    {
-        int q = *p;
-        int neg = (src[q] == '-');
-        if (neg) q++;
-        int dd = 0, z = 0;
-        if (tok_dig_run(src, q) == 4 && src[q + 4] == '.' &&
-            tok_dig_run(src, q + 5) == 2 && src[q + 7] == '.' &&
-            (dd = tok_dig_run(src, q + 8)) >= 2 && dd <= 3 && src[z = q + 8 + dd] != '.') {
-            int64_t y = (src[q]     - '0') * 1000 + (src[q + 1] - '0') * 100
-                      + (src[q + 2] - '0') * 10   + (src[q + 3] - '0');
-            int64_t mo = (src[q + 5] - '0') * 10 + (src[q + 6] - '0');
-            int64_t d = 0;
-            for (int k = q + 8; k < z; k++) d = d * 10 + (src[k] - '0');
-            if ((dd == 3 && src[z] != 'D') || !q_calendar_date_valid(y, mo, d)) return -1;
-            if (src[z] == 'D') {
-                /* Timestamp literal: dateDclock (datatypes.md row 12; cast.md pins the full 2015.10.28D03:55:58 and
-                 * the 9-digit fraction, wp/iot-mqtt/index.md:753 passes the truncated `2021.03.05D0`).  A malformed
-                 * clock dies rather than half-matching a date and stranding the tail (the invalid-civil-date rule). */
-                int end = z + 1;
-                tok_clock c;
-                if (!tok_clock_tail(src, &end, &c) || src[end] == '.') return -1;
-                out->kind = Q_TOK_EL_TS;
-                out->i = q_calendar_ts_compose(q_calendar_days_from_civil(y, mo, d), tok_clock_ns(&c));
-                if (neg) out->i = -out->i;
-                out->clocked = c.fields || c.fd;
-                *p = end;
-                return 1;
-            }
-            if (src[z] == 'T') {
-                /* Datetime literal: dateTclock (datatypes.md row 15; cast.md:172 pins the full 2017.08.23T23:50:12,
-                 * tok.md:227 the .123 form).  The same clock as the D arm — an hour >= 24 rolls into the next day
-                 * (owner 2026-09-10) — on a MILLISECOND carrier: 1..3 fraction digits, and a fraction on a truncated
-                 * clock (`T12.5`) dies because its reading is ambiguous at ms resolution — the one sanctioned exception
-                 * to the shared grammar (owner 2026-09-10), not an oversight.  Payload = f64 days since 2000.01.01. */
-                int end = z + 1;
-                tok_clock c;
-                if (tok_clock_tail(src, &end, &c) && src[end] == 'p') {
-                    /* the p letter makes a T-spelt stamp a timestamp at full precision (qstudio-private
-                     * KdbHelperTest.testP, kdb 3.x: 2023.02.10T15:36:36.576232p) */
-                    out->kind = Q_TOK_EL_TS;
-                    out->i = q_calendar_ts_compose(q_calendar_days_from_civil(y, mo, d), tok_clock_ns(&c));
-                    if (neg) out->i = -out->i;
-                    out->clocked = c.fields || c.fd;
-                    *p = end;
-                    return 1;
-                }
-                end = z + 1;
-                if (!tok_clock_tail(src, &end, &c) || src[end] == '.' || c.fd > 3 || (c.fd && c.fields < 3))
-                    return -1;
-                out->kind = Q_TOK_EL_DT;
-                out->f = (double)q_calendar_days_from_civil(y, mo, d) + (double)(tok_clock_ns(&c) / 1000000) / 86400000.0;
-                if (neg) out->f = -out->f;   /* glued sign negates the payload (kdb date-literal rule; derived for T) */
-                out->clocked = c.fields || c.fd;
-                *p = end;
-                return 1;
-            }
-            out->kind = Q_TOK_EL_DATE;
-            out->i = q_calendar_days_from_civil(y, mo, d);
-            if (neg) out->i = -out->i;
-            *p = z;
-            return 1;
+/* ===== 1. literal magnitudes (the code parser's temporal shapes) =====
+ * Each is the WHOLE unsigned word s[0..n); the caller owns the sign.
+ *   yyyy.mm               month-SHAPED: also a float spelling (bare `2000.01` IS the float), so it carries both
+ *                         payloads and only the `m` letter reads the month
+ *   yyyy.mm.dd            date, zero-padded as every published spelling is; an invalid civil date is no literal
+ *   yyyy.mm.dd(D|T)clock  timestamp / datetime (datatypes.md rows 12, 15); a three-digit day only before D
+ *                         (`2000.01.010D` is day 10: owner kdb transcript 2026-11-07, TorQ's dataaccess testdata)
+ *   HH…:MM[:SS[.f]]       minute, second, time (a fraction of 0..3 digits) or timespan (4..9), basics/syntax.md:89-90;
+ *                         the hour is any run of two digits or more (q 5 reads `123:34`), a timespan's exactly two
+ *                         (q 5: '100:00:00.1234 beside `100:00:00.123`, q-lint refusals.cases:98, :104)
+ *   d…Dclock              timespan (`0D0`, learn/brief-introduction.md:38; the bare `1D` day count is derived) */
+static int tok_temporal(const char *s, size_t n, q_tok_el *out) {
+    tok_clock c;
+    int64_t ns;
+    if (n >= 7 && tok_dig_run_n(s, n, 0) == 4 && s[4] == '.' && tok_dig_run_n(s, n, 5) == 2) {
+        int64_t y = tok_int(s, 0, 4), mo = tok_int(s, 5, 7);
+        if (n == 7) {
+            if (y < 1 || mo < 1 || mo > 12) return 0;
+            out->kind = Q_TOK_EL_MONTH;
+            out->i = (y - 2000) * 12 + (mo - 1);
+            out->forces_float = 1;
+            return ray_parse_f64(s, n, &out->f) == n;
         }
+        size_t dd = tok_dig_run_n(s, n, 8), z = 8 + dd;
+        int64_t d = tok_int(s, 8, z);
+        char sep = z < n ? s[z] : 0;
+        if (s[7] != '.' || dd < 2 || dd > 3 || (dd == 3 && sep != 'D') || !q_calendar_date_valid(y, mo, d)) return 0;
+        out->i = q_calendar_days_from_civil(y, mo, d);
+        out->kind = Q_TOK_EL_DATE;
+        if (z == n) return 1;
+        if ((sep != 'D' && sep != 'T') || !tok_clock_tail(s, n, z + 1, &c, &ns)) return 0;
+        out->kind = sep == 'D' ? Q_TOK_EL_TS : Q_TOK_EL_DT;
+        double days = (double)out->i;
+        out->i = q_calendar_ts_compose(out->i, ns);
+        out->f = sep == 'D' ? ts_to_datetime(out->i) : days + (double)(ns / 1000000) / 86400000.0;
+        out->sep = 1;
+        out->clocked = c.fields > 1;
+        return 1;
     }
-
-    /* Month-SHAPED magnitude: yyyy.mm, terminator neither digit nor dot nor an exponent continuation.  UNLIKE date,
-     * the shape IS a valid float spelling (kdb bare `2000.01` is the float; only the `m` letter makes it a month), so
-     * this arm cannot commit: it records BOTH the month payload (.i = months since 2000.01) and the float twin (.f,
-     * forces_float=1) — the `m` context reads .i, every other reverts to the float via lit_float.  A glued sign
-     * negates the payload.  An invalid civil month (2000.13 / 2000.00) or year 0000 stays a float — EXCEPT
-     * 2000.13m, which can only be a malformed month literal and dies like the date arm's invalid-civil rule. */
-    {
-        int q = *p;
-        int neg = (src[q] == '-');
-        if (neg) q++;
-        if (tok_dig_run(src, q) == 4 && src[q + 4] == '.' &&
-            tok_dig_run(src, q + 5) == 2 &&
-            src[q + 7] != '.' &&
-            !((src[q + 7] == 'e' || src[q + 7] == 'E') &&
-              (src[q + 8] == '+' || src[q + 8] == '-' ||
-               (src[q + 8] >= '0' && src[q + 8] <= '9')))) {
-            int64_t y  = (src[q]     - '0') * 1000 + (src[q + 1] - '0') * 100
-                       + (src[q + 2] - '0') * 10   + (src[q + 3] - '0');
-            int64_t mo = (src[q + 5] - '0') * 10 + (src[q + 6] - '0');
-            int valid = (y >= 1 && mo >= 1 && mo <= 12);
-            if (!valid && src[q + 7] == 'm') return -1;
-            if (valid) {
-                double fv; size_t u = ray_parse_f64(src + *p, (size_t)(q + 7 - *p), &fv);
-                if (u == (size_t)(q + 7 - *p)) {   /* float twin spans yyyy.mm */
-                    out->kind = Q_TOK_EL_MONTH;
-                    out->i = (y - 2000) * 12 + (mo - 1);
-                    if (neg) out->i = -out->i;
-                    out->f = fv;
-                    out->forces_float = 1;
-                    *p = q + 7;
-                    return 1;
-                }
-            }
-        }
+    if (tok_clock_scan(s, n, 0, &c) == n && c.ok && c.hd >= 2 && c.fields >= 2 && tok_clock_ns(c.secs, c.frac, &ns)) {
+        int frac = c.dot || c.sub, span = c.fd > 3;
+        if (frac && (c.fields < 3 || c.fd > 9 || (span && c.hd != 2))) return 0;
+        out->kind = !frac ? (c.fields == 2 ? Q_TOK_EL_MINUTE : Q_TOK_EL_SECOND) : span ? Q_TOK_EL_TIMESPAN : Q_TOK_EL_TIME;
+        out->i = !frac ? c.secs / (c.fields == 2 ? 60 : 1) : span ? ns : ns / 1000000;
+        return 1;
     }
-
-    /* The bare clocks (basics/syntax.md:89-90), checked before the float peek for the same reason as date: a
-     * two-digit hour and at least HH:MM, typed by what follows the minutes.  HH:MM is the minute and HH:MM:SS the
-     * second; a sub-second part (`.f` or the fourth field) of 1..3 digits is the time, padded to ms (`.1`->100), and
-     * of 4..9 the bare-clock timespan (the pinned spelling is the 9-digit 12:00:00.000000000, datatypes.md:134).  Any
-     * other shape is no match; a field >= 60 dies rather than fall to the float strand; a glued sign negates. */
-    {
-        int q = *p;
-        int neg = (src[q] == '-');
-        if (neg) q++;
-        tok_clock c;
-        size_t e = tok_clock_scan(src, SIZE_MAX, (size_t)q, &c);
-        int whole = c.hd == 2 && !c.dot && !c.fd && src[e] != ':';
-        int hms = c.hd == 2 && c.fields == 3;
-        q_tok_el_kind k = Q_TOK_EL_INT;
-        int64_t v = 0;
-        if (whole && c.fields == 2) { k = Q_TOK_EL_MINUTE; v = c.secs / 60; }
-        else if (whole && c.fields == 3) { k = Q_TOK_EL_SECOND; v = c.secs; }
-        else if (hms && c.fd >= 1 && c.fd <= 3) { k = Q_TOK_EL_TIME; v = c.secs * 1000 + c.frac / 1000000; }
-        else if (hms && c.fd >= 4 && c.fd <= 9) { k = Q_TOK_EL_TIMESPAN; v = tok_clock_ns(&c); }
-        if (k != Q_TOK_EL_INT) {
-            if (!c.ok) return -1;
-            out->kind = k;
-            out->i = neg ? -v : v;
-            *p = (int)e;
-            return 1;
-        }
-    }
-
-    /* Timespan D-form: digits 'D' clock (interfaces usage 0D00:05 / 0D00:00:10; `0D0` is the one-digit spelling,
-     * learn/brief-introduction.md:38 `n?0D0`; the bare `1D` day count is derived).  The clock is the shared tail; what
-     * is arm policy is the byte after it: a name byte means this was a name after all — `1D45x`, `1D4x`, `1D123` and
-     * `0Dabc` stay `int` + name juxtapositions (the no-churn rule) — unless it is a lone type letter the timespan
-     * takes (`0D12:00n`, `0D01:30:00t`: the bare clock's #594 rules), and a bare `0D` also yields to '.' or ':' (`0D.x`
-     * is a dotted name).  Hour overflow normalises through the ns count (`123D45` -> 124D21:…).  The date arm ran
-     * first, so `2000.01.01D…` never reaches here. */
-    {
-        int q = *p;
-        int neg = (src[q] == '-');
-        if (neg) q++;
-        int dd = tok_dig_run(src, q);
-        if (dd >= 1 && src[q + dd] == 'D' && tok_dig_run(src, q + dd + 1) <= 2) {
-            int e = q + dd + 1;
-            tok_clock c;
-            if (!tok_clock_tail(src, &e, &c)) return -1;
-            int bare = !c.fields && !c.fd;
-            q_tok_el ts = { .kind = Q_TOK_EL_TIMESPAN };
-            int letter = lit_temporal_letter(src[e], &ts) && !tok_name_byte(src[e + 1]);
-            if ((letter || !tok_name_byte(src[e])) && !(bare && (src[e] == '.' || src[e] == ':'))) {
-                int64_t days = 0;
-                for (int k = 0; k < dd; k++) days = days * 10 + (src[q + k] - '0');
-                out->kind = Q_TOK_EL_TIMESPAN;
-                out->i = days * 86400000000000LL + tok_clock_ns(&c);
-                if (neg) out->i = -out->i;
-                *p = e;
-                return 1;
-            }
-        }
-    }
-    return 0;
+    size_t dg = tok_dig_run_n(s, n, 0);
+    int64_t days;
+    if (!dg || dg == n || s[dg] != 'D' || ray_parse_i64(s, dg, &days) != dg || !tok_clock_tail(s, n, dg + 1, &c, &ns)) return 0;
+    out->kind = Q_TOK_EL_TIMESPAN;
+    out->i = q_calendar_ts_compose(days, ns);
+    out->sep = 1;
+    return 1;
 }
 
 /* ---- whole-literal construction: a space-separated run of magnitudes plus at most one trailing type letter
@@ -286,7 +164,9 @@ static int lit_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-int q_tok_strand_gap(const char *src, int p) {
+/* Past the gap between two strand items at src[p]: blanks, and any whole comment LINE among them — a script's
+ * `a:1 2` / `/c` / ` 3` is one strand (learn/startingkdb/language.md:378) and the statement's text keeps the comment. */
+static int lit_strand_gap(const char *src, int p) {
     for (int at_line = 0;; p++) {
         if (src[p] == '\n') at_line = 1;
         else if (src[p] == '/' && at_line) {
@@ -296,65 +176,27 @@ int q_tok_strand_gap(const char *src, int p) {
     }
 }
 
-/* q Specials: 0N/0n (null), 0W/0w (+inf), -0W/-0w (-inf).  The case picks the type only without a type letter: lowercase
- * floats the literal (`0w 1 2`), while `0wp` is `0Wp` (Dkmajc).  Returns bytes consumed. */
-static int lit_special(const char *s, int p, q_tok_el *out) {
-    int neg = (s[p] == '-');
-    int q = p + (neg ? 1 : 0);
-    if (s[q] != '0') return 0;
-    char k = s[q + 1];
-    if (k != 'N' && k != 'W' && k != 'n' && k != 'w') return 0;
-    int is_null = (k == 'N' || k == 'n');
-    if (neg && k == 'N') return 0;            /* -0N is not a literal; -0n is 0n (owner ruling 2026-11-08) */
-    out->forces_float = (k == 'n' || k == 'w');
-    out->i = 0; out->f = 0.0;
-    out->kind = is_null ? Q_TOK_EL_NULL : (neg ? Q_TOK_EL_NINF : Q_TOK_EL_PINF);
-    return (q + 2) - p;
+/* q Specials: 0N/0n (null), 0W/0w (+inf).  The case picks the type only without a type letter: lowercase floats the
+ * literal (`0w 1 2`), while `0wp` is `0Wp` (Dkmajc). */
+static int lit_special(const char *s, size_t n, q_tok_el *out) {
+    if (n != 2 || s[0] != '0' || !strchr("NWnw", s[1])) return 0;
+    out->forces_float = s[1] == 'n' || s[1] == 'w';
+    out->kind = s[1] == 'N' || s[1] == 'n' ? Q_TOK_EL_NULL : Q_TOK_EL_PINF;
+    return 1;
 }
 
-/* Scan one magnitude at src[*p]: 1 on success, 0 on no match, -1 on a
- * malformed temporal shape (an invalid civil date never falls back to a float). */
-int q_tok_magnitude(const char *src, int *p, q_tok_el *out) {
-    out->forces_float = out->clocked = 0;
-    out->at = *p;
-    int used = lit_special(src, *p, out);
-    if (used) { *p += used; return 1; }
-
-    int tm = q_tok_temporal(src, p, out);
-    if (tm) return tm;
-
-    /* Float vs int: a float magnitude contains '.' or an exponent among its own bytes (before the next space / letter). */
-    int q = *p;
-    if (src[q] == '-') q++;
-    int is_float = 0, saw_digit = 0;
-    int r = q;
-    for (;; r++) {
-        char c = src[r];
-        if (c >= '0' && c <= '9') { saw_digit = 1; continue; }
-        if (c == '.') { is_float = 1; continue; }
-        if ((c == 'e' || c == 'E') && saw_digit &&
-            (src[r + 1] == '+' || src[r + 1] == '-' ||
-             (src[r + 1] >= '0' && src[r + 1] <= '9'))) {
-            is_float = 1;
-            r += src[r + 1] == '+' || src[r + 1] == '-';
-            continue;
-        }
-        break;
-    }
-    if (!saw_digit) return 0;
-
-    size_t rem = (size_t)(r - *p);   /* the magnitude's own extent: a whole-source strlen is quadratic in a strand */
-    if (is_float) {
-        double v; size_t u = ray_parse_f64(src + *p, rem, &v);
-        if (u == 0) return 0;
-        *p += (int)u; out->kind = Q_TOK_EL_FLOAT; out->f = v; out->forces_float = 1;
+/* A number: all digits is an int; anything else is whatever the float parser reads of the whole word, and floats its
+ * literal only by a `.` or an `e` of its own (`1E3` and an int past 64 bits are floats only in a float literal). */
+static int lit_number(const char *s, size_t n, q_tok_el *out) {
+    size_t neg = n && s[0] == '-';
+    if (n > neg && tok_dig_run_n(s, n, neg) == n - neg && ray_parse_i64(s, n, &out->i) == n) {
+        out->kind = Q_TOK_EL_INT;
+        out->f = copysign((double)out->i, neg ? -1.0 : 1.0);   /* `-0e` is negative zero (Dtxdfk) */
         return 1;
     }
-    int64_t v; size_t u = ray_parse_i64(src + *p, rem, &v);
-    if (u == 0) return 0;
-    *p += (int)u; out->kind = Q_TOK_EL_INT; out->i = v;
-    out->f = copysign((double)v, src[out->at] == '-' ? -1.0 : 1.0);   /* `-0e` is negative zero (Dtxdfk) */
-    return 1;
+    out->kind = Q_TOK_EL_FLOAT;
+    out->forces_float = memchr(s, '.', n) || memchr(s, 'e', n);
+    return n > neg && ray_parse_f64(s, n, &out->f) == n;
 }
 
 /* Widen the long sentinels/inf to a narrow int width (2 or 4 bytes). */
@@ -373,13 +215,13 @@ static int64_t lit_int(const q_tok_el *e, int width) {
 }
 
 /* Resolve one element to a double.  Q_TOK_EL_MONTH returns its float TWIN (.f), never the month payload (review C1);
- * Q_TOK_EL_DT keeps its f64 day count there too.  ±inf are LIVE values, never nulls (live-infinity model 2026-07-28). */
+ * a stamp keeps its f64 day count there too.  ±inf are LIVE values, never nulls (live-infinity model 2026-07-28). */
 static double lit_float(const q_tok_el *e) {
     if (e->kind == Q_TOK_EL_NULL) return NULL_F64;
     if (e->kind == Q_TOK_EL_PINF) return INFINITY;
     if (e->kind == Q_TOK_EL_NINF) return -INFINITY;
     if (e->kind == Q_TOK_EL_FLOAT || e->kind == Q_TOK_EL_MONTH ||
-        e->kind == Q_TOK_EL_DT || e->kind == Q_TOK_EL_INT) return e->f;
+        e->kind == Q_TOK_EL_DT || e->kind == Q_TOK_EL_TS || e->kind == Q_TOK_EL_INT) return e->f;
     return (double)e->i;
 }
 
@@ -442,40 +284,40 @@ static int lit_hours(const lit_ctx *c, const q_tok_el *e) {
  * same quantity — a calendar point or an amount of time, never one relabelled as the other (`"t"$2000.01.02` is
  * 00:00:00.001): a POINT takes only a finer point, since dropping precision moves the instant (`2000.01.01T06:00:00d`,
  * owner ruling 2026-09-04), while an AMOUNT takes any other amount, coarser included, because kdb is inconsistent
- * there and `$` rescales all four freely (`"u"$00:00:10` is 00:00, owner ruling 2026-09-04).  A point written with
- * a CLOCK also takes p z n t u v (owner ruling 2026-10-27); the bare `2000.01.01Dz` wrote none.  An UNSUFFIXED strand
+ * there and `$` rescales all four freely (`"u"$00:00:10` is 00:00, owner ruling 2026-09-04).  A magnitude written with
+ * a D or T separator is a count of ns, so its letter is n or p alone, which a T stamp takes once it writes a colon
+ * clock (q 5: `2024.01.02T12:34n` reads, `2024.01.02T12n` and `0D12:34t` do not; q-lint grammar_tokens.json), and a
+ * D stamp with a colon clock also takes z (q 4.1: `2043.05.12D12:00 0Nz`, q_ls q_oracle.q).  An UNSUFFIXED strand
  * only INFERS its type, the finest its elements name, so every element is a coarser-or-equal kind on the same axis. */
 static int lit_el_ok(const q_tok_el *e, const lit_ctx *c, int suffixed) {
     if (e->forces_float && !lit_el_special(e) && e->kind != c->kind) return 0;
     if (e->kind == Q_TOK_EL_INT) return suffixed;   /* `12:00 5` errs, `12:00 5u` reads 5u (owner ruling 2026-11-08) */
     if (e->kind == c->kind || lit_el_special(e)) return 1;
-    if (suffixed && e->clocked) return c->kind == Q_TOK_EL_TS || c->kind == Q_TOK_EL_DT || !c->point;
     const lit_ctx *s = lit_ctx_of_kind(e->kind);
-    return s && !RAY_IS_TEMPORALF(s->type) && s->unit && c->unit && s->point == c->point &&
-           ((suffixed && !s->point) || s->unit % c->unit == 0);
+    if (!s || !s->unit || !c->unit) return 0;
+    if (suffixed && e->sep) return c->unit == 1 ? s->unit == 1 || e->clocked : e->clocked && c->kind == Q_TOK_EL_DT;
+    return !RAY_IS_TEMPORALF(s->type) && s->point == c->point && ((suffixed && !s->point) || s->unit % c->unit == 0);
 }
 
-/* The date->timestamp arm keeps the saturating compose (a bare multiply overflows int64 for far dates); a clocked
- * point takes what `$` gives; every other conversion is the unit ratio — a 2-digit clock times 1e9 ns stays far
- * inside int64 — floored, since narrowing truncates toward -inf (cast.md:168: `"u"$-00:00:10` is -00:01). */
+/* The date->timestamp arm keeps the saturating compose (a bare multiply overflows int64 for far dates); a stamp read
+ * as n is its time of day and a T stamp read as p its ns twin; every other conversion is the unit ratio — a clock
+ * times 1e9 ns was checked at the scan — floored, since narrowing truncates toward -inf (cast.md:168:
+ * `"u"$-00:00:10` is -00:01). */
 static int64_t lit_payload(const lit_ctx *c, const q_tok_el *e, int hours) {
     if (hours && e->kind == Q_TOK_EL_INT) return e->i * (LIT_HOUR_NS / c->unit);
     if (c->kind == Q_TOK_EL_TS && e->kind == Q_TOK_EL_DATE)
         return q_calendar_ts_compose(e->i, 0);      /* days -> ns */
-    if (e->clocked && e->kind != c->kind) {         /* a point, else the time of day */
-        if (e->kind == Q_TOK_EL_TS) return ts_ns_in_day(e->i) / c->unit;
-        if (c->kind == Q_TOK_EL_TS) return datetime_to_ns(e->f);
-        int64_t day, tod;
-        datetime_to_day_ns(e->f, &day, &tod);
-        return tod / c->unit;
+    if (e->kind == Q_TOK_EL_TS && !c->point) return ts_ns_in_day(e->i);
+    if (e->kind == Q_TOK_EL_DT) {
+        int64_t day, tod = e->i;
+        if (!c->point) datetime_to_day_ns(e->f, &day, &tod);
+        return tod;
     }
     const lit_ctx *s = lit_ctx_of_kind(e->kind);
     if (!s || s == c) return lit_int(e, ray_type_sizes[c->type]);
     int64_t v = e->i * s->unit;
     return v / c->unit - (v % c->unit < 0);
 }
-
-static double lit_days(const q_tok_el *e) { return e->kind == Q_TOK_EL_TS ? ts_to_datetime(e->i) : lit_float(e); }
 
 /* THE fill: m elements into a vector of `type`, each read through its lane — f64/f32 as floats (a datetime's as
  * days), an integer lane at its width through the temporal context c when there is one. */
@@ -487,8 +329,7 @@ static ray_t *lit_vec(int8_t type, const lit_ctx *c, int hours, const q_tok_el *
     int w = ray_type_sizes[type];
     for (int i = 0; i < m; i++) {
         const q_tok_el *e = &buf[i];
-        if (type == RAY_DATETIME) ((double *)d)[i] = lit_days(e);
-        else if (type == RAY_F64) ((double *)d)[i] = lit_float(e);
+        if (type == RAY_DATETIME || type == RAY_F64) ((double *)d)[i] = lit_float(e);
         else if (type == RAY_F32) ((float *)d)[i] = (float)lit_float(e);
         else {
             ray_vec_set_i64(v, i, c ? lit_payload(c, e, hours) : lit_int(e, w));
@@ -500,15 +341,13 @@ static ray_t *lit_vec(int8_t type, const lit_ctx *c, int hours, const q_tok_el *
 static ray_t *lit_temporal(const lit_ctx *c, int hours, const q_tok_el *buf, int m) {
     if (m > 1) return lit_vec(c->type, c, hours, buf, m);
     if (RAY_IS_TEMPORALF(c->type))   /* a bare int (`0z`) has no datetime reading: the null */
-        return buf[0].kind != Q_TOK_EL_NULL && buf[0].kind != Q_TOK_EL_INT ? ray_datetime(lit_days(&buf[0]))
+        return buf[0].kind != Q_TOK_EL_NULL && buf[0].kind != Q_TOK_EL_INT ? ray_datetime(lit_float(&buf[0]))
                                                                           : ray_typed_null(-RAY_DATETIME);
     return buf[0].kind == Q_TOK_EL_NULL ? ray_typed_null((int8_t)-c->type) : c->atom(lit_payload(c, &buf[0], hours));
 }
 
-/* A TEMPORAL letter asks a narrower question than lit_el_ok — only p/u/v/t, or an hour count (lit_hours), let a plain
- * int CARRY the letter — so
- * `3d` / `3m` / `3z` keep parsing as `3` juxtaposed with the name (no parse-display churn) while `0p` / `1t` / `4n` /
- * `13:30 20:00t` are literals. */
+/* A TEMPORAL letter asks a narrower question than lit_el_ok: only p/u/v/t, or an hour count (lit_hours), let a plain
+ * int CARRY the letter, so `0p` / `1t` / `4n` / `13:30 20:00t` are literals and `3d` / `3m` / `3z` are not. */
 static int lit_temporal_letter(char c, const q_tok_el *last) {
     for (size_t k = 0; c && k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
         if (c == q_type_char(LIT_CTX[k].type))
@@ -517,61 +356,102 @@ static int lit_temporal_letter(char c, const q_tok_el *last) {
     return 0;
 }
 
-/* Read an optional trailing type letter at src[*p].  b/h/i/j/e/f are always available.  `g` (guid) and `c` (char)
- * are null-only — guid has no infinity and no other literal (basics/datatypes.md §Guid). */
+/* `b` is read here for the highlighter alone: q_tok_literal hands a boolean word to lit_bool. */
+static int lit_letter_ok(char c, const q_tok_el *last) {
+    return c && (strchr("bhijef", c) || ((c == 'g' || c == 'c') && last->kind == Q_TOK_EL_NULL) ||
+                 lit_temporal_letter(c, last));
+}
+
+/* A sign negates the payload (kdb `-2012.01.01` is 1988.01.01).  `-0n` is 0n (owner ruling 2026-11-08) and `-0N` is
+ * no literal (q 5: '-0N). */
+static int lit_negate(q_tok_el *e) {
+    if (e->kind == Q_TOK_EL_NULL) return e->forces_float;
+    if (e->kind == Q_TOK_EL_PINF) e->kind = Q_TOK_EL_NINF;
+    e->i = -e->i;
+    e->f = -e->f;
+    return 1;
+}
+
+static int lit_magnitude(const char *s, size_t n, q_tok_el *out) {
+    size_t neg = n && s[0] == '-';
+    *out = (q_tok_el){ .at = out->at };
+    if (lit_special(s + neg, n - neg, out) || tok_temporal(s + neg, n - neg, out)) return !neg || lit_negate(out);
+    return lit_number(s, n, out);
+}
+
+/* THE reader: one word read whole, as a magnitude or as a magnitude and the type letter it admits (b/h/i/j/e/f
+ * always; `g` and `c` on a null only, basics/datatypes.md §Guid), or refused. */
+static int lit_word(const char *s, size_t n, q_tok_el *out) {
+    if (lit_magnitude(s, n, out)) return 1;
+    if (n < 2 || !lit_magnitude(s, n - 1, out) || !lit_letter_ok(s[n - 1], out)) return 0;
+    out->letter = s[n - 1];
+    return 1;
+}
+
+/* A number-like word is character classes only: an optional sign, then digits, letters, `.` and `:` to the first
+ * other byte.  After an `e` the next byte is an exponent's: `-` joins the word, `+` and `.` join it before a digit,
+ * and `:` ends it (q 5: -4!"1e-y" is one token and `1e:2` parses, q-lint refusals.cases:873, :691; q 4.1: `1e+c`
+ * is 1e+c and `1e.h` is 1e then .h, q_ls q_oracle.q:4445, :4849). */
+int q_tok_word(const char *src, int p) {
+    for (int q = p + (src[p] == '-');; q++) {
+        char c = src[q], prev = q > p ? src[q - 1] : 0;
+        int joins = prev == 'e' ? c == '-' || ((c == '+' || c == '.') && tok_digit(src[q + 1])) : c == '.' || c == ':';
+        if (!isalnum((unsigned char)c) && !joins) return q;
+    }
+}
+
+int q_tok_magnitude(const char *src, int *p, q_tok_el *out) {
+    int w = q_tok_word(src, *p);
+    out->at = *p;
+    if (!lit_word(src + *p, (size_t)(w - *p), out)) return 0;
+    *p = w - (out->letter != 0);
+    return 1;
+}
+
 void q_tok_type_letter(const char *src, int *p, char *letter, const q_tok_el *last) {
-    char c = src[*p];
-    if (c && (strchr("bhijef", c) || ((c == 'g' || c == 'c') && last->kind == Q_TOK_EL_NULL) ||
-              lit_temporal_letter(c, last)))
-        *letter = src[(*p)++];
+    if (lit_letter_ok(src[*p], last)) *letter = src[(*p)++];
 }
 
-/* The text a malformed literal names (`'0Wd`, `'10f`, `'18.cs`): kdb reads a numeric token's last letter as its type
- * and signals the bad magnitude (SO 51200197, 57623039; owner kdb transcript 2026-11-07).  So: the element's run of
- * token bytes, less its final letter when that letter ends the literal (`ends`). */
+/* The text a refused literal names (`'0Wd`, `'10f`, `'18.cs`, `'3i5`, `'-0N`): kdb reads a numeric token's last
+ * letter as its type and signals the magnitude (SO 51200197, 57623039; owner kdb transcript 2026-11-07).  So: the word,
+ * less a final type letter when that letter ends the literal (`ends`); a byte has no suffix (q 5: '0N:x). */
 static int lit_bad_len(const char *src, int at, int ends) {
-    int q = at + (src[at] == '-');
-    while (isalnum((unsigned char)src[q]) || src[q] == '.' || src[q] == ':') q++;
-    return q - at - (ends && q > at && isalpha((unsigned char)src[q - 1]));
+    int w = q_tok_word(src, at);
+    int8_t t = ends && w > at ? q_type_of_char(src[w - 1]) : 0;
+    return w - at - (t && t != RAY_BYTE_ONLY);
 }
 
-/* ---- byte literals (q type 4, char x): glued `0x` consumes the maximal hex-digit run.  Doc pins (CLEAN ROOM,
+/* ---- byte literals (q type 4, char x): a word that starts `0x`, hex digits to its end.  Doc pins (CLEAN ROOM,
  * qdocs/): basics/datatypes.md row 4 (`0x00`); ref/sv.md `0x0 sv …` (single digit = atom); ref/read1.md `0#0x`
  * (bare `0x` = EMPTY byte vector); ref/sv.md `0x0102010201` (multi-digit = vector).  Derived (no doc pin): an odd
  * digit count left-pads one zero nibble (generalizes the pinned `0x0` -> 0x00); uppercase hex digits are accepted
- * (display is always lowercase); a run terminated by a letter / '_' / '.' (`0xzz`, `0x0az`, `0x1.5`) is a malformed
- * constant.  Bytes have NO null / infinity / type letter (datatypes.md blank columns). */
-static int lit_hex_digit(char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-           (c >= 'A' && c <= 'F');
-}
-static int lit_hex_val(char c) {
+ * (display is always lowercase); any other byte in the word (`0xzz`, `0x0az`, `0x1.5`) refuses it.  Bytes have NO
+ * null / infinity / type letter (datatypes.md blank columns). */
+static int tok_hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return c - 'A' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 int q_tok_byte_lit_starts(const char *src, int p) {
     return src[p] == '0' && src[p + 1] == 'x';
 }
-static ray_t *lit_byte(const char *src, int *p, int *bad) {
-    int q = *p + 2;                               /* past "0x" */
-    int d0 = q;
-    while (lit_hex_digit(src[q])) q++;
-    int nd = q - d0;
-    char t = src[q];                              /* run terminator */
-    if ((t >= 'a' && t <= 'z') || (t >= 'A' && t <= 'Z') || t == '_' || t == '.') {   /* 0xzz / 0x0az / 0x1.5 */
-        *bad = lit_bad_len(src, *p, 0);
-        return NULL;
-    }
+static ray_t *lit_byte(const char *src, int *p, int w, int *bad) {
+    int d0 = *p + 2, nd = w - d0;                 /* past "0x" */
+    for (int q = d0; q < w; q++)
+        if (tok_hexval(src[q]) < 0) {             /* 0xzz / 0x0az / 0x1.5 */
+            *bad = w - *p;
+            return NULL;
+        }
     int nb = (nd + 1) / 2, odd = nd & 1;
     ray_t *v = nb == 1 ? NULL : ray_vec_new(RAY_BYTE_ONLY, nb);   /* nb==0: empty byte vec */
     if (v && RAY_IS_ERR(v)) return v;
     uint8_t one, *bytes = v ? ray_data(v) : &one;
     for (int k = 0; k < nb; k++) {
         int i = d0 + 2 * k - odd;                 /* an odd count left-pads one nibble */
-        bytes[k] = (uint8_t)((i < d0 ? 0 : lit_hex_val(src[i]) << 4) | lit_hex_val(src[i + 1]));
+        bytes[k] = (uint8_t)((i < d0 ? 0 : tok_hexval(src[i]) << 4) | tok_hexval(src[i + 1]));
     }
-    *p = q;
+    *p = w;
     if (!v) return ray_u8(one);
     v->len = nb;
     return v;
@@ -590,27 +470,41 @@ static q_tok_el *lit_push(lit_els *b) {
     return &b->e[b->n++];
 }
 
-/* Booleans: every magnitude a 0/1 digit run, flattened (`1 01b` is 101b).  -1 = built; else the bad element. */
-static int lit_bool(const char *src, const q_tok_el *buf, int m, ray_t **out) {
-    int64_t nb = 0;
-    for (int i = 0; i < m; i++) {
-        int dr = tok_dig_run(src, buf[i].at);
-        if (dr != lit_bad_len(src, buf[i].at, i == m - 1) || (int)strspn(src + buf[i].at, "01") < dr) return i;
-        nb += dr;
+/* Booleans: a run of 0/1 digits of any length and the `b` (it never goes through the integer parser). */
+static ray_t *lit_bool(const char *src, int *p, int w, int *bad) {
+    int nb = w - 1 - *p;
+    if (!nb || (int)strspn(src + *p, "01") < nb) {
+        *bad = nb;
+        return NULL;
     }
-    ray_t *v = nb == 1 ? ray_bool(src[buf[0].at] == '1') : ray_vec_new(RAY_BOOL, nb);
+    ray_t *v = nb == 1 ? ray_bool(src[*p] == '1') : ray_vec_new(RAY_BOOL, nb);
     if (nb > 1 && v && !RAY_IS_ERR(v))
-        for (int i = 0; i < m; i++)
-            for (int k = 0, dr = tok_dig_run(src, buf[i].at); k < dr; k++)
-                ((uint8_t *)ray_data(v))[v->len++] = (uint8_t)(src[buf[i].at + k] - '0');
-    *out = v;
-    return -1;
+        for (int k = 0; k < nb; k++) ((uint8_t *)ray_data(v))[v->len++] = (uint8_t)(src[*p + k] - '0');
+    *p = w;
+    return v;
 }
 
-/* The value of m scanned magnitudes under `letter`, or NULL with *badi the element that does not fit. */
-static ray_t *lit_build(const char *src, const q_tok_el *buf, int m, char letter, int *badi) {
+/* The context a literal builds in: the one its letter NAMES (`13:30v` would otherwise reach the minute row first and
+ * drop the `v`), else, with no letter at all, the first a bare magnitude infers; NULL for a number. */
+static const lit_ctx *lit_ctx_for(const q_tok_el *buf, int m, char letter) {
+    for (size_t k = 0; k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
+        if (letter == q_type_char(LIT_CTX[k].type)) return &LIT_CTX[k];
+    for (size_t k = 0; !letter && k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
+        for (int i = 0; LIT_CTX[k].bare && i < m; i++)
+            if (buf[i].kind == LIT_CTX[k].kind) return &LIT_CTX[k];
+    return NULL;
+}
+
+/* The value of m read words, typed by the last one's letter, or NULL with *badi the element that does not fit.  q
+ * prints one trailing suffix for the whole vector (basics/datatypes.md:254-259), and an earlier word's letter is read
+ * only where the literal's type is that word's own shape: `12:00u 12:30` is 12:00 12:30, `3i 4j` is '3i and
+ * `12:30u 12:44:53` is refused (q-lint refusals.cases:830, :892; q_ls q_oracle.q). */
+static ray_t *lit_build(const q_tok_el *buf, int m, int *badi) {
+    char letter = buf[m - 1].letter;
+    const lit_ctx *c = lit_ctx_for(buf, m, letter);
     ray_t *v = NULL;
-    if (letter == 'b') { *badi = lit_bool(src, buf, m, &v); return v; }
+    for (int i = 0; i < m - 1; i++)
+        if (buf[i].letter && !(c && c->bare && buf[i].kind == c->kind)) { *badi = i; return NULL; }
 
     /* Guid: the null is guid's ONLY literal (basics/datatypes.md §Guid), so every element must be 0N; a multi-0N
      * run builds an all-null guid vector by the same strand-suffix rule as `1 2h` (derived).  `0Nc` is the char null,
@@ -627,18 +521,10 @@ static ray_t *lit_build(const char *src, const q_tok_el *buf, int m, char letter
         return v;
     }
 
-    /* A temporal letter NAMES its context (`13:30v` would otherwise reach the minute row first and drop the `v`);
-     * only a strand without one (`13:30:00h` is the time) infers it from a bare magnitude, on the second pass. */
-    for (int suffixed = 1; suffixed >= 0; suffixed--)
-    for (size_t k = 0; k < sizeof LIT_CTX / sizeof *LIT_CTX; k++) {
-        const lit_ctx *c = &LIT_CTX[k];
-        int hit = (letter == q_type_char(c->type));
-        for (int i = 0; !suffixed && i < m && !hit; i++)
-            if (c->bare && buf[i].kind == c->kind) hit = 1;
-        if (!hit) continue;
+    if (c) {
         int hours = -1;
         for (int i = 0; i < m; i++) {
-            if (!lit_el_ok(&buf[i], c, suffixed)) { *badi = i; return NULL; }
+            if (!lit_el_ok(&buf[i], c, letter != 0)) { *badi = i; return NULL; }
             if (buf[i].kind != Q_TOK_EL_INT) continue;
             if (hours >= 0 && hours != lit_hours(c, &buf[i])) { *badi = i; return NULL; }   /* `12 100 13t` */
             hours = lit_hours(c, &buf[i]);
@@ -646,69 +532,63 @@ static ray_t *lit_build(const char *src, const q_tok_el *buf, int m, char letter
         return lit_temporal(c, hours > 0, buf, m);
     }
 
-    /* The letter decides; only a letter-free literal is floated by a fraction or a lowercase special. */
+    /* The letter decides; only a letter-free literal is floated by a fraction or a lowercase special.  A number
+     * letter reads numbers alone (q 5: '12:00:00 for `12:00:00f`), a month-shaped one by its float twin. */
     int is_float = (letter == 'e' || letter == 'f');
     for (int i = 0; i < m && !letter; i++)
         if (buf[i].forces_float) is_float = 1;
+    for (int i = 0; i < m; i++) {
+        q_tok_el_kind k = buf[i].kind;
+        int number = !lit_ctx_of_kind(k);
+        if (is_float ? !number && k != Q_TOK_EL_MONTH : !number || k == Q_TOK_EL_FLOAT) { *badi = i; return NULL; }
+    }
     if (is_float) {
         if (m > 1) return lit_vec(letter == 'e' ? RAY_F32 : RAY_F64, NULL, 0, buf, m);
         return letter == 'e' ? ray_f32((float)lit_float(&buf[0])) : ray_f64(lit_float(&buf[0]));
     }
 
     /* Integer context: h=i16, i=i32, j/none=i64.  Without HAS_NULLS a reduction cannot tell 0Ni/0Nh from data. */
-    for (int i = 0; i < m; i++)
-        if (buf[i].forces_float && !lit_el_special(&buf[i])) { *badi = i; return NULL; }
     int8_t type = letter == 'h' ? RAY_I16 : letter == 'i' ? RAY_I32 : RAY_I64;
     if (m > 1) return lit_vec(type, NULL, 0, buf, m);
     int64_t x = lit_int(&buf[0], ray_type_sizes[type]);
     return type == RAY_I16 ? ray_i16((int16_t)x) : type == RAY_I32 ? ray_i32((int32_t)x) : ray_i64(x);
 }
 
+/* A byte or a boolean word is its own noun, never an item of a number vector (`1 0x0a`; q 5: `1 2 101b` is 1 2
+ * applied to 101b, q-lint refusals.cases:907). */
+static int lit_alone(const char *src, int at, int w) { return q_tok_byte_lit_starts(src, at) || src[w - 1] == 'b'; }
+
+int q_tok_word_starts(const char *src, int p) {
+    int q = p + (src[p] == '-');
+    return tok_digit(src[q + (src[q] == '.')]) && !(q > p && q_tok_byte_lit_starts(src, q));
+}
+
+/* The manifest's glyph wins: `0:` is a verb, never a vector item. */
+static int lit_glyph_starts(const char *src, int p) {
+    const q_op_t *verb = src[p] ? q_ops_find(src + p, 2) : NULL;
+    return verb && verb->lex == QLEX_GLYPH;
+}
+
+/* The words of one literal, a blank gap between each, every one read whole. */
 ray_t* q_tok_literal(const char *src, int *p, int *bad) {
-    if (q_tok_byte_lit_starts(src, *p)) return lit_byte(src, p, bad);
+    int at = *p, w = q_tok_word(src, at), badi = -1;
+    if (q_tok_byte_lit_starts(src, at)) return lit_byte(src, p, w, bad);
+    if (lit_alone(src, at, w)) return lit_bool(src, p, w, bad);
     lit_els els = { 0 };
-    char letter = 0;
-    int badi = -1, ends = 1;
-    q_tok_el *e = lit_push(&els);
-    if (!e) return q_err(QE_OOM);
-    /* A glued 0/1 run ending in 'b' never goes through the integer parser: `00000000000000000000b` is 20 digits,
-     * one past what an int64 holds, and it is a boolean vector of any length. */
-    int nb1 = (int)strspn(src + *p, "01"), glued = nb1 && src[*p + nb1] == 'b';
-    if (glued) {
-        *e = (q_tok_el){ .kind = Q_TOK_EL_INT, .at = *p };
-        *p += nb1 + 1;
-        letter = 'b';
-    } else if (q_tok_magnitude(src, p, e) != 1) {
-        badi = 0;
-    } else {
-        q_tok_type_letter(src, p, &letter, e);
+    for (;;) {
+        q_tok_el *e = lit_push(&els);
+        if (!e) { free(els.e); return q_err(QE_OOM); }
+        e->at = at;
+        if (!lit_word(src + at, (size_t)(w - at), e)) { badi = els.n - 1; break; }
+        *p = w;
+        at = lit_strand_gap(src, w);
+        if (at == w || !q_tok_word_starts(src, at) || lit_glyph_starts(src, at)) break;
+        if (lit_alone(src, at, w = q_tok_word(src, at))) break;
     }
-    while (badi < 0 && !glued) {
-        int sp = *p;
-        sp = q_tok_strand_gap(src, sp);
-        if (sp == *p) break;                     /* no space => run ended */
-        if (q_tok_byte_lit_starts(src, sp)) break;   /* byte literal: own noun */
-        const q_op_t *verb = src[sp] ? q_ops_find(src + sp, 2) : NULL;
-        if (verb && verb->lex == QLEX_GLYPH) break;   /* `0:` is a verb, never a strand digit */
-        q_tok_el el; int q = sp;
-        int got = q_tok_magnitude(src, &q, &el);
-        if (!got) break;                         /* not another magnitude */
-        /* q prints one trailing suffix for the whole vector (basics/datatypes.md:254-259): `1 2h`, never `1h 2h`
-         * (owner ruling 2026-07-30), and a special is no exception — `0N 0W 09:30u` (owner ruling 2026-09-23) — so
-         * the element that carries a letter mid-literal is the malformed one, letter and all (`'0Wd`). */
-        if (letter) { badi = els.n - 1; ends = 0; break; }
-        if (!(e = lit_push(&els))) { free(els.e); return q_err(QE_OOM); }
-        *e = el;
-        if (got < 0) { badi = els.n - 1; break; }
-        *p = q;
-        q_tok_type_letter(src, p, &letter, e);
-    }
-    /* a fraction glued to a name byte is one malformed token (`18.csv` is '18.cs); an int's stays a juxtaposition */
-    if (badi < 0 && els.e[els.n - 1].kind == Q_TOK_EL_FLOAT && isalpha((unsigned char)src[*p])) badi = els.n - 1;
-    ray_t *v = badi < 0 ? lit_build(src, els.e, els.n, letter, &badi) : NULL;
+    ray_t *v = badi < 0 ? lit_build(els.e, els.n, &badi) : NULL;
     if (!v) {
         *p = els.e[badi].at;
-        *bad = lit_bad_len(src, *p, ends && badi == els.n - 1);
+        *bad = lit_bad_len(src, *p, badi == els.n - 1);
     }
     free(els.e);
     return v;
@@ -765,13 +645,6 @@ int q_tok_date(const char* p, size_t len,
         return 1;
     }
     return 0;
-}
-
-static int tok_hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
 }
 
 /* Parse a CANONICAL 36-char UUID (8-4-4-4-12, hyphens at 8/13/18/23, hex
@@ -957,9 +830,7 @@ int q_tok_clock(const char* p, size_t len, int64_t* secs, int64_t* frac_ns) {
 
 int q_tok_clock_ns(const char* p, size_t len, int64_t* ns) {
     int64_t secs, frac;
-    return q_tok_clock(p, len, &secs, &frac) &&
-           !__builtin_mul_overflow(secs, 1000000000LL, ns) &&
-           !__builtin_add_overflow(*ns, frac, ns);
+    return q_tok_clock(p, len, &secs, &frac) && tok_clock_ns(secs, frac, ns);
 }
 
 /* "N"$ timespan scan: an optional `<days>D` prefix (1D02:03:04.005006007)
@@ -986,10 +857,8 @@ int q_tok_timespan_ns(const char* p, size_t len, int64_t* ns) {
  * packed date form is split off by the caller).  Returns 1/0. */
 static int tok_tod_ns(const char* p, size_t len, int64_t* ns) {
     tok_clock c;
-    if (tok_clock_scan(p, len, 0, &c) != len || !c.ok || c.hd != 2 || c.fields != 3 || !tok_clock_frac9(&c))
-        return 0;
-    *ns = tok_clock_ns(&c);
-    return 1;
+    return tok_clock_scan(p, len, 0, &c) == len && c.ok && c.hd == 2 && c.fields == 3 && tok_clock_frac9(&c) &&
+           tok_clock_ns(c.secs, c.frac, ns);
 }
 
 /* "P"$ timestamp-string scan (ref/tok.md Â§Timestamps).  Subset:

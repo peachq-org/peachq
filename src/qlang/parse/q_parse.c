@@ -24,7 +24,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"
 #include "qlang/base/q_classic.h"
-#include "qlang/parse/q_tok.h"    /* q_tok_literal, q_tok_byte_lit_starts, q_tok_strand_gap — the literal scanner */
+#include "qlang/parse/q_tok.h"    /* q_tok_literal, q_tok_word, q_tok_word_starts — the literal scanner */
 #include "qlang/q_registry.h" /* q_registry_lookup_name, q_registry_is_infix, Q_DYADIC */
 #include "qlang/q_ops.h"      /* q_ops_find — the static lexical manifest */
 #include "qlang/q_env.h"      /* q_env_ident_ok — a captured marker must be a q name */
@@ -297,6 +297,7 @@ static Tokens g_toks = { NULL, 0 };
 static int g_scan_open_str;   /* the last scan ran off the end inside a string literal */
 static int g_scan_open_lit;   /* … or inside a text literal: its fence length */
 static int g_scan_tok;        /* where the token being scanned starts: a scan die with no caret stopped there */
+static int g_scan_words;      /* q_parse_tokens is scanning: a number word is a span, read or not (kdb's -4!) */
 
 /* Whole literals (numeric / boolean / byte / guid / temporal) are scanned and
  * BUILT by q_tok.c — the single string->value home the `$` Tok scanners already
@@ -304,6 +305,7 @@ static int g_scan_tok;        /* where the token being scanned starts: a scan di
  * malformed one (`'0Wd`). */
 static ray_t *scan_num_literal(const char *src, int *p) {
     int bad = 0;
+    if (g_scan_words) { *p = q_tok_word(src, *p); return NULL; }
     ray_t *v = q_tok_literal(src, p, &bad);
     if (!v) die_signal(QE_NAME, src + *p, (size_t)bad);
     if (RAY_IS_ERR(v)) { ray_release(v); die_err(QE_WSFULL); }
@@ -395,29 +397,17 @@ static Tokens scan(const char *src) {
         ray_t *lit;
         int capture = 0;
 
-        /* kdb sign rule: '-' adjacent to a digit, or to a leading-dot magnitude (`-.5`, qtips/deriv.q:38), is a SIGN
-         * when preceded by whitespace or start-of-input (`neg -1` applies neg to -1; `x -1` indexes x at -1); it is
-         * the verb only when glued to a noun (a-1). */
-        int neg_sign = (c == '-' &&
-                        ((CLASS[(uint8_t)src[p+1]] & CL_DIGIT) ||
-                         (src[p+1] == '.' && (CLASS[(uint8_t)src[p+2]] & CL_DIGIT))) &&
-                        !q_tok_byte_lit_starts(src, p + 1) &&   /* -0x0a: '-' stays the verb (bytes are unsigned) */
-                        (!noun_pos || p == 0 || (CLASS[(uint8_t)src[p-1]] & CL_WS)));
-
-        /* Leading-dot float literal: '.' glued to a digit starts a number
-         * (`.2` -> 0.2, `2+.5` -> 2.5, `cos (.2;.3 .4)`) under the SAME gate
-         * as the sign rule — glued to a preceding noun (`x.2`, `.2.3` after
-         * `.2`) the '.' stays the apply/index verb (kdb's exact behaviour
-         * there is not doc-pinned; no-churn).  `.z`-style namespace names
-         * are untouched (gate requires a DIGIT after the dot); the strand
-         * continuation (`2 .3`) already accepted these via ray_parse_f64. */
-        int dot_float = (c == '.' && (CLASS[(uint8_t)src[p+1]] & CL_DIGIT) &&
-                         (!noun_pos || p == 0 || (CLASS[(uint8_t)src[p-1]] & CL_WS)));
+        /* kdb sign rule: a `-` or `.` that starts a number word (`-1`, `-.5` qtips/deriv.q:38, `.2`, `2+.5`) is part
+         * of it when preceded by whitespace or start-of-input (`neg -1` applies neg to -1; `x -1` indexes x at -1);
+         * glued to a noun it is the verb (`a-1`, `x.2`).  `.z`-style namespace names are untouched: the word needs a
+         * DIGIT after the dot. */
+        int lead = (c == '-' || c == '.') && q_tok_word_starts(src, p) &&
+                   (!noun_pos || p == 0 || (CLASS[(uint8_t)src[p-1]] & CL_WS));
 
         /* A glyph is the longest manifest spelling at p.  It may start with a digit (`0:` File Text, `1:` File
          * Binary, `2:` Dynamic Load), which can never start a clock literal: every clock needs two hour digits. */
         int name_start = ((cl & CL_ALPHA) && !q_parse_drop_lead(c)) || (c == '.' && (CLASS[(uint8_t)src[p+1]] & CL_ALPHA));
-        int g = neg_sign || dot_float || name_start ? 0 : glyph_len(src + p);
+        int g = lead || name_start ? 0 : glyph_len(src + p);
         if (g) {
             /* A trailing `:` is the MONADIC MARKER, kept in the token so the tree displays kdb-style (`+:` `0::`) and
              * the parser embeds the monadic row; `::` is also the generic null / global-assign verb, the same
@@ -429,7 +419,7 @@ static Tokens scan(const char *src) {
             EMIT(T_VERB, i_name(src + start, g + marked));
             noun_pos = 0;
         }
-        else if ((cl & CL_DIGIT) || neg_sign || dot_float) {
+        else if ((cl & CL_DIGIT) || lead) {
             EMIT(T_NOUN, scan_num_literal(src, &p));
             noun_pos = 1;
         }
@@ -2328,6 +2318,7 @@ static void parse_begin(void) {
     init_class();
     g_die_at = -1;
     g_die_msg = NULL;
+    g_scan_words = 0;
     g_toks.t = NULL;
     g_toks.n = 0;
 }
@@ -2606,22 +2597,14 @@ ray_t *q_parse_tokens(const char *src, int64_t n) {
     if (!q_registry_ready()) return q_err(QE_INIT);
     parse_begin();
     if (setjmp(q_err_jmp)) return die_answer();
+    g_scan_words = 1;
     Tokens ts = scan(src);
     ray_t *l = ray_list_new(ts.n > 1 ? ts.n * 2 : 1);
     int at = 0;
     for (int i = 0; i < ts.n - 1; i++) {
         l = tokens_gap(l, src, at, ts.t[i].start);
-        int a = ts.t[i].start, b = a + ts.t[i].len;
-        /* kdb tokenises a numeric strand item by item, its blanks between (Dbzjyl; kdb-q-ext-vscode lexing.json) */
-        int strand = ts.t[i].kind == T_NOUN && src[a] != '"' && src[a] != '`';
-        for (int e = a; strand && e < b; e++)
-            if (CLASS[(uint8_t)src[e]] & CL_WS) {
-                int w = q_tok_strand_gap(src, e);
-                l = tokens_gap(tokens_push(l, src, a, e), src, e, w);
-                a = e = w;
-            }
-        l = tokens_push(l, src, a, b);
-        at = b;
+        at = ts.t[i].start + ts.t[i].len;
+        l = tokens_push(l, src, ts.t[i].start, at);
     }
     l = tokens_gap(l, src, at, (int)n);
     drop_tokens();
