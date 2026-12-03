@@ -882,7 +882,7 @@ int q_wirefile_is_data(const char* path) {
 #define WF_PART_HMAX ((size_t)1 << 21)
 
 /* THE p# write gate: the cases whose trailer bytes follow from kdb's own files without a guess
- * (actionable-plans/2026-11-09-kdb-format-findings.md Q1).  Past 2^21 slots a 32-bit and
+ * (git show b3cb3bcae:actionable-plans/2026-11-09-kdb-format-findings.md Q1).  Past 2^21 slots a 32-bit and
  * a 64-bit product pick different slots, and outside 0..2^32 a value's high word may enter the hash; every sampled
  * value is small and non-negative.  kdb trusts the trailer, so an unproven one is not written.  Widening by element
  * type is this predicate alone. */

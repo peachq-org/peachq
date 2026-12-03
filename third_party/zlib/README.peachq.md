@@ -14,7 +14,7 @@
 
 `src/qlang/net/q_gz.c` is peachq's one DEFLATE seam: `.Q.gz`, HTTP gzip, and the kxzipped (algorithm 2) block
 codec. kdb writes kxzipped blocks through the host's `libz.so.1`, and stock zlib reproduces them byte-for-byte
-(`actionable-plans/2026-11-09-kdb-format-findings.md` § Q2: 21,155 of 21,155 blocks over 7 writers at levels 5/6/7,
+(`git show b3cb3bcae:actionable-plans/2026-11-09-kdb-format-findings.md` § Q2: 21,155 of 21,155 blocks over 7 writers at levels 5/6/7,
 identical at 1.2.11 and 1.3.1). It is vendored, not loaded from the host, so the bytes we write are the same on
 every platform (Linux, the Windows cross-compile, wasm). 1.3.1 rather than 1.2.11: CVE-2018-25032 is in 1.2.11's
 deflate. It replaced miniz, whose bitstream is valid DEFLATE but matched 0 of 177 kdb blocks.
