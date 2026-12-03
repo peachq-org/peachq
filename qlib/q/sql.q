@@ -86,11 +86,11 @@
 .sql.i.HEADS:(key .sql.i.INFIX),`and`or`not`in`between`cast,`$("is null";"is not null");
 .sql.i.BASE:`class`type`query_location`query_location_length;
 
-.sql.i.derived:{[src] (0h=.Q.c.lty src) and (7=count src) and `sql~first src};
+.sql.i.derived:{[src] (0h=type src) and (7=count src) and `sql~first src};
 .sql.i.no:{[what] '`$"sql: unsupported ",what};
 .sql.i.only:{[d;ks] if[count b:(key d) except ks; .sql.i.no string first b]};
 .sql.i.sym:{[s] $[s~string v:`$s; v; .sql.i.no "blanks around ",s]};
-.sql.i.app:{[e] $[0h=.Q.c.lty e; 1b; 11h=type e; 1<count e; 0b]};
+.sql.i.app:{[e] $[0h=type e; 1b; 11h=type e; 1<count e; 0b]};
 
 .sql.i.quote:{[s]
   $[(not (`$lower s) in .sql.i.RESERVED) and (all s in .Q.an) and (first s) in .Q.a,.Q.A,"_"; s; "\"",ssr[s;"\"";"\"\""],"\""]};
@@ -302,7 +302,7 @@
 / A time, minute or second column q wrote, an INTERVAL, against a value of its own type: DuckDB orders the INTERVALs q can
 / read (no months, days of 24 hours) as q orders their counts.  One q cannot read fails the pull, so no answer differs.
 .sql.i.loose:{[cls;fr;e]
-  if[(0h<>.Q.c.lty e) or 3<>count e; :(::)]; if[any 101h=type each 1_e; :(::)];
+  if[(0h<>type e) or 3<>count e; :(::)]; if[any 101h=type each 1_e; :(::)];
   if[null i:first where .sql.i.VERBS[`verb]~\:e 0; :(::)]; r:.sql.i.VERBS i; c:e 1; v:e 2; if[-11h<>type c; :(::)];
   if[`scalar=r`shape;
     if[not null t:(`time`minute`second!-19 -17 -18h) cls c;
@@ -361,7 +361,7 @@
 .sql.i.key:{[schema;n;e]
   t:.sql.i.cast[(schema`col)!schema`logical;e];
   if[not (::)~t; :$[`symbol=t[1]`class; (t 2;"VARCHAR";`symbol); (::)]];
-  xb:$[0h=.Q.c.lty e; (3=count e) and (xbar)~e 0; 0b];
+  xb:$[0h=type e; (3=count e) and (xbar)~e 0; 0b];
   c:$[xb; e 2; e]; if[not -11h=type c; :(::)]; if[(c=`i) or not c in schema`col; :(::)];
   row:schema (schema`col)?c; if[(::)~.sql.i.sortable[1b;row`logical]; :(::)];
   if[not xb; :(c;row`dtype;row`logical)];
@@ -406,7 +406,7 @@
 
 / one aggregate of the phrase as (expr;dtype;logical) under its .sql.i.AGGS row, or :: for none
 .sql.i.agg:{[ix;schema;e]
-  if[0h<>.Q.c.lty e; :(::)]; if[null i:first where .sql.i.AGGS[`verb]~\:e 0; :(::)]; r:.sql.i.AGGS i; a:1_e; f:r`result;
+  if[0h<>type e; :(::)]; if[null i:first where .sql.i.AGGS[`verb]~\:e 0; :(::)]; r:.sql.i.AGGS i; a:1_e; f:r`result;
   ct:.sql.i.cast[(schema`col)!schema`logical] each a; sy:{[ct] $[(::)~ct; 0b; `symbol=ct[1]`class]} each ct;
   a:{[a;ct;y] $[y; ct 0; a]}'[a;ct;sy];
   if[((count a)<>r`arity) or not all -11h=type each a; :(::)]; s:schema (schema`col)?a; L:@[s`logical;where sy;:;`symbol];
@@ -434,7 +434,7 @@
   if[g`ok; :`limit`order`inner`moved`clear!(::;g`order;();1b;0b)];
   pick:{[cls;tree]
     none:(::;()); n:tree 5; o:$[6<count tree; tree 6; ()];
-    if[(0h=.Q.c.lty o) and (1=count o) and 0h=.Q.c.lty first o; o:first o];
+    if[(0h=type o) and (1=count o) and 0h=type first o; o:first o];
     if[count o; if[(2<>count o) or -11h<>type c:o 1; :none]; d:((<:);(>:))?o 0;
       if[(d=2) or (::)~k:.sql.i.sortable[0b;cls c]; :none];
       o:enlist ((`$("<:";">:") d);c),$[k`nullable; enlist `$("nulls first";"nulls last") d; ()]];
@@ -481,7 +481,7 @@
 .sql.i.number:{[tree]
   place:{[acc;e]
     if[99h=type e; r:.z.s[acc;value e]; :(r 0;key[e]!r 1)];
-    if[0h<>.Q.c.lty e; :(acc;e)];
+    if[0h<>type e; :(acc;e)];
     if[(1<count e) and (::)~first e; k:$[3=count e; (acc~\:e)?1b; count acc]; :($[k=count acc; acc,enlist e; acc];`$"$pq",string k+1)];
     {[f;x;i] y:f[x 0;x[1] i]; (y 0;@[x 1;i;:;y 1])}[.z.s]/[(acc;e);o where (type each e o:$[.sql.i.derived e; 4 1 2 3 6; til count e]) in 0 99h]};
   r:place[();tree]; (r 1;(`$"pq",/:string 1+til count r 0)!$[count r 0; r[0][;1]; ()])};
@@ -529,14 +529,14 @@
 / the names a tree fragment refers to: a bare symbol, or a symbol vector outside an application (inside one it is
 / a literal, as parse enlists a symbol constant); a projection's elided argument (101h) is skipped, never applied
 .sql.i.names:{[inapp;node]
-  $[99h=type node; raze .z.s[0b] each value node; 0h=.Q.c.lty node; raze .z.s[1b] each node where 101h<>type each node;
+  $[99h=type node; raze .z.s[0b] each value node; 0h=type node; raze .z.s[1b] each node where 101h<>type each node;
     -11h=type node; enlist node; (11h=type node) and not inapp; node; `$()]};
 
 / the literal a term compares with, as q evaluates the node: a one-item list is its constant, a symbol rides
 / enlisted, a bare symbol is a name; list asks for a vector of the class, else an atom
 .sql.i.operand:{[k;list;v]
   if[`string=k`class; :$[list; .sql.i.strings v; (::)]];
-  if[(0h=.Q.c.lty v) and 1=count v; v:first v];
+  if[(0h=type v) and 1=count v; v:first v];
   if[-11h=type v; :(::)];
   if[list; :$[(type v) in k`literal; v; (::)]];
   if[(11h=type v) and 1=count v; v:first v];
@@ -545,7 +545,7 @@
 / the strings a node holds as a literal list, :: for anything else: enlist of string constants, as parse writes
 / ("ab";"cd"), or a constant list of strings
 .sql.i.strings:{[v]
-  w:$[0h<>.Q.c.lty v; (::); (1<count v) and (enlist)~first v; 1_v; 1=count v; first v; (::)];
+  w:$[0h<>type v; (::); (1<count v) and (enlist)~first v; 1_v; 1=count v; first v; (::)];
   $[(0h=type w) and 0<count w; $[all 10h=type each w; w; (::)]; (::)]};
 
 / the pattern of a like that GLOB answers exactly as q, :: for any other: literal bytes under at most one leading and one
@@ -560,7 +560,7 @@
 / `symbol$c and string c of a symbol column are the column.  `$ of a symbol is 'type, and string of a string column the
 / strings of its chars: neither is such a cast.
 .sql.i.cast:{[cls;e]
-  if[(0h<>.Q.c.lty e) or not (count e) in 2 3; :(::)]; c:last e; if[-11h<>type c; :(::)]; k:.sql.i.class[cls c]`class;
+  if[(0h<>type e) or not (count e) in 2 3; :(::)]; c:last e; if[-11h<>type c; :(::)]; k:.sql.i.class[cls c]`class;
   if[2=count e; :$[((string)~e 0) and `symbol=k; (c;@[.sql.i.class `utf8;`nullable;:;0b];c); (::)]];
   if[not (($)~e 0) and any e[1]~/:enlist each ``symbol; :(::)];
   s:.sql.i.class `symbol;
@@ -573,8 +573,8 @@
 / other vector with the rows by position; a name there reads a whole column.  $ casts row by row only by a type name:
 / ` and `symbol, or a char (tok), turn a char column into ONE value, so they, and string, are pure only as a .sql.i.cast
 .sql.i.pure:{[cls;lit;e]
-  t:.Q.c.lty e; if[-11h=t; :not lit]; if[t<0; :1b]; if[t within 1 19h; :lit or 1=count e]; if[0h<>t; :0b];
-  if[1=count e; :$[0h=.Q.c.lty first e; lit; .z.s[cls;lit] first e]];
+  t:type e; if[-11h=t; :not lit]; if[t<0; :1b]; if[t within 1 19h; :lit or 1=count e]; if[0h<>t; :0b];
+  if[1=count e; :$[0h=type first e; lit; .z.s[cls;lit] first e]];
   if[not any (e 0)~/:.sql.i.VERBS[`verb],((+);(-);(*);(neg);(abs);($);(enlist);(string)); :0b];
   if[(string)~e 0; if[(::)~.sql.i.cast[cls;e]; :0b]];
   if[($)~e 0; if[not $[(11h=type e 1) and 1=count e 1; (not (first e 1) in `,`symbol) or not (::)~.sql.i.cast[cls;e]; 0b]; :0b]];
@@ -604,7 +604,7 @@
 
 / one where term as SQL, or :: for a term the map cannot push
 .sql.i.term:{[cls;fr;strict;e]
-  if[0h<>.Q.c.lty e; :(::)]; if[(any 101h=type each 1_e) or not (type e 0) within 100 112h; :(::)];
+  if[0h<>type e; :(::)]; if[(any 101h=type each 1_e) or not (type e 0) within 100 112h; :(::)];
   if[null i:first where .sql.i.VERBS[`verb]~\:e 0; :(::)]; r:.sql.i.VERBS i; a:1_e;
   if[r[`shape]=`logic; if[2<>count a; :(::)]; l:.z.s[cls;fr;strict] each a; :$[any (::)~/:l; (::); (r`sql),l]];
   if[r[`shape]=`not; :$[(::)~t:.z.s[cls;fr;1b;a 0]; (::); (r`sql;t)]];
@@ -617,7 +617,7 @@
 / orders where q orders the null, so the term is exact for every literal above it and stays with q for one at or below.
 .sql.i.compare:{[cls;fr;strict;r;a]
   c:a 0; v:a 1;
-  side:{[cls;x] (-11h=type x) or (not (::)~.sql.i.cast[cls;x]) or (0h=.Q.c.lty x) and any (first x)~/:.sql.i.ARITH}[cls];
+  side:{[cls;x] (-11h=type x) or (not (::)~.sql.i.cast[cls;x]) or (0h=type x) and any (first x)~/:.sql.i.ARITH}[cls];
   if[(not side c) and (side v) and not null r`mirror; c:v; v:a 0; r:.sql.i.VERBS first where .sql.i.VERBS[`sql]=r`mirror];
   t:.sql.i.cast[cls;c]; ar:(-11h<>type c) and t~(::);
   x:$[-11h=type c; (c;.sql.i.class cls c); ar; $[`scalar=r`shape; .sql.i.arith[cls;c]; (::)]; t 2 1];
@@ -680,7 +680,7 @@
 / literal inside the type's range (q nulls sort lowest), but not under a further operation, so one operation only; an
 / overflow DuckDB refuses where q wraps is answered by q (.duckdb.i.push).
 .sql.i.arith:{[cls;e]
-  if[0h<>.Q.c.lty e; :(::)]; i:.sql.i.ARITH?e 0; if[(i=4) or (count e)<>3-i=3; :(::)];
+  if[0h<>type e; :(::)]; i:.sql.i.ARITH?e 0; if[(i=4) or (count e)<>3-i=3; :(::)];
   a:1_e; col:-11h=type each a; ints:`int16`int32`int64;
   ok:{[ints;cls;x] $[-11h=type x; cls[x] in ints; (type x) in -5 -6 -7h; not null x; 0b]}[ints;cls];
   if[(not any col) or not all ok each a; :(::)];
@@ -694,7 +694,7 @@
 / its names resolved (.pq.i.resolve); a rewritten compare is in over strings, which q runs and .sql.i.compare pushes.
 .sql.i.either:{[sc;rt]
   f:{[sc;e]
-    if[(0h<>.Q.c.lty e) or 2>count e; :e];
+    if[(0h<>type e) or 2>count e; :e];
     e:@[e;where 101h<>type each e;.z.s[sc]]; h:e 0; a:1_e; col:{[sc;x] $[-11h=type x; x in sc; 0b]}[sc];
     if[(1=count a) and (string)~h; :$[col a 0; a 0; e]];
     if[2<>count a; :e];
