@@ -44,7 +44,7 @@ void q_tok_type_letter(const char* src, int* p, char* letter, const q_tok_el* la
  * it; or NULL with *p at the refused word and *bad the length of the text the caller signals (`'0Wd`). */
 ray_t* q_tok_literal(const char* src, int* p, int* bad);
 
-/* True iff src[p] starts a byte literal ("0x…" glued).  The scanner's sign-glue
+/* True iff src[p] starts a byte word (a digit then `x`; only "0x…" reads as one).  The scanner's sign-glue
  * and strand rules use it to keep byte literals out of numeric strands
  * (`1 0x0a` is noun-noun juxtaposition, never a vector). */
 int q_tok_byte_lit_starts(const char* src, int p);
