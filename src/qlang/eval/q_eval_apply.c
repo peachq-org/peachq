@@ -95,11 +95,11 @@ static ray_t* car_put(ray_t* c, int64_t i, ray_t* child) {
 }
 
 /* lambda carrier: [params symvec, body list, src string, defining `\d` context,
- * declared types i64vec (NULL = undecorated), n name charv, f file sym, l line
+ * n name charv, f file sym, l line
  * i64, locals symvec (q_eval_lambda_locals, params excluded), caret table i64vec
- * (the parser's node -> head-token offset pairs, NULL when none), slot patterns list (a destructured slot's pattern
- * tree, the generic null on a plain slot; NULL when no slot destructures), boot mark (non-NULL: parsed by the
- * always-on bootstrap), statement spans, the frame's name -> slot table (q_env_frame_slots_new)] — 5..7 are the
+ * (the parser's node -> head-token offset pairs, NULL when none), slot patterns list (the pattern tree of a slot
+ * that is more than a name, the generic null on a plain slot; NULL when every slot is plain), boot mark (non-NULL:
+ * parsed by the always-on bootstrap), statement spans, the frame's name -> slot table (q_env_frame_slots_new)] — 4..6 are the
  * ref/value.md provenance slots, NULL until stamped: f/l by the parser
  * (q_eval_apply_lambda_origin), n by the first global assignment
  * (q_eval_apply_lambda_name).
@@ -107,15 +107,19 @@ static ray_t* car_put(ray_t* c, int64_t i, ray_t* child) {
  * globals belong to the namespace it was written in, not the one it is called
  * from (ref/value.md: the globals list of `.test.f` reads `` `test`d`e ``).
  * NULL slot = root. */
-enum { LAM_NAME = 5, LAM_FILE = 6, LAM_LINE = 7, LAM_LOCALS = 8, LAM_POS = 9, LAM_PATS = 10, LAM_BOOT = 11, LAM_SPANS = 12, LAM_SLOT_TABLE = 13, LAM_SLOTS = 14 };
+enum { LAM_NAME = 4, LAM_FILE = 5, LAM_LINE = 6, LAM_LOCALS = 7, LAM_POS = 8, LAM_PATS = 9, LAM_BOOT = 10, LAM_SPANS = 11, LAM_SLOT_TABLE = 12, LAM_SLOTS = 13 };
 
+typedef struct { ray_t *params, *locals; } lam_names_t;
+
+/* a slot pattern's names are locals, but for the one its own slot is known by (`a:`j`) */
 static void lam_local_add(int64_t sym, void* ctx) {
-    ray_t** locals = ctx;
-    if (*locals && !RAY_IS_ERR(*locals) && !q_eval_symvec_has(*locals, sym)) *locals = ray_vec_append(*locals, &sym);
+    lam_names_t* s = ctx;
+    if (!s->locals || RAY_IS_ERR(s->locals) || q_eval_symvec_has(s->locals, sym) || q_eval_symvec_has(s->params, sym)) return;
+    s->locals = ray_vec_append(s->locals, &sym);
 }
 
 ray_t* q_eval_apply_lambda_new(ray_t* params, ray_t** body, int64_t nbody,
-                               ray_t* src, ray_t* types, ray_t* pats, ray_t* pos, ray_t* spans) {
+                               ray_t* src, ray_t* pats, ray_t* pos, ray_t* spans) {
     ray_t* b = ray_list_new(nbody > 0 ? nbody : 1);
     for (int64_t i = 0; i < nbody; i++)
         b = ray_list_append(b, body[i]);
@@ -128,10 +132,6 @@ ray_t* q_eval_apply_lambda_new(ray_t* params, ray_t** body, int64_t nbody,
     s[1] = b;
     if (src) ray_retain(src);
     s[2] = src;
-    if (types) {
-        ray_retain(types);
-        s[4] = types;
-    }
     if (pos) {
         ray_retain(pos);
         s[LAM_POS] = pos;
@@ -147,11 +147,11 @@ ray_t* q_eval_apply_lambda_new(ray_t* params, ray_t** body, int64_t nbody,
     int64_t ctx = q_env_scope_ctx();
     if (ctx) c = car_put(c, 3, ray_sym(ctx));
     if (RAY_IS_ERR(c)) return c;
-    ray_t* locals = q_eval_lambda_locals(params, b);
+    lam_names_t names = { params, q_eval_lambda_locals(params, b) };
     for (int64_t i = 0, n = pats ? q_count(pats) : 0; i < n; i++)
-        q_pattern_names(ray_list_get(pats, i), lam_local_add, &locals);
-    c = car_put(c, LAM_LOCALS, locals);
-    return RAY_IS_ERR(c) ? c : car_put(c, LAM_SLOT_TABLE, q_env_frame_slots_new(params, locals));
+        q_pattern_names(ray_list_get(pats, i), lam_local_add, &names);
+    c = car_put(c, LAM_LOCALS, names.locals);
+    return RAY_IS_ERR(c) ? c : car_put(c, LAM_SLOT_TABLE, q_env_frame_slots_new(params, names.locals));
 }
 
 static void owned_drop(ray_t* x) {
@@ -1344,6 +1344,27 @@ int q_eval_apply_lambda_parts(ray_t* v, ray_t** params, ray_t** body,
     return 1;
 }
 
+/* The slots that are more than a name (basics/pattern.md:32) match whole, then bind.  It runs in the callee's frame
+ * and namespace, so a filter's names resolve as the body's do.  The generic null, or the owned error. */
+static ray_t* lam_match(ray_t* pats, ray_t** args, int64_t n) {
+    ray_t* binds = ray_list_new(4);
+    if (!binds || RAY_IS_ERR(binds)) return binds ? binds : q_err(QE_OOM);
+    ray_t* r = RAY_NULL_OBJ;
+    for (int64_t i = 0, np = q_count(pats); i < n && i < np && !RAY_IS_ERR(r); i++) {
+        ray_t* pat = ray_list_get(pats, i);
+        if (RAY_IS_NULL(pat)) continue;
+        r = q_pattern_collect(pat, args[i], &binds);
+        if (RAY_IS_ERR(r)) break;
+        ray_release(r);
+        r = RAY_NULL_OBJ;
+    }
+    ray_t** b = (ray_t**)ray_data(binds);
+    for (int64_t i = 0, nb = q_count(binds); i < nb && !RAY_IS_ERR(r); i += 2)
+        if (q_env_local_set(b[i]->i64, b[i + 1]) != RAY_OK) r = q_err(QE_WSFULL);
+    ray_release(binds);
+    return r;
+}
+
 /* own: args[0] is the call's, so the frame's reference to the first parameter is the only one this call adds.  A
  * call that fails hands back what the frame still holds of it, or `::` once the body has let it go.  Inlined per
  * caller so the borrowed call carries none of it. */
@@ -1351,38 +1372,12 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
     ray_t** c = car_slots(lam);
     ray_t* params = c[0];
     ray_t* body = c[1];
-    /* declared-type check on ENTRY, the one check site (owner ruling
-     * 2026-08-12): exact against q `type`, no widening; a projection binds
-     * unchecked and fails HERE when finally applied */
-    if (ray_block_len(lam) > 4 && c[4]) {
-        const int64_t* tn = (const int64_t*)ray_data(c[4]);
-        int64_t nt = q_count(c[4]);
-        for (int64_t i = 0; i < n && i < nt; i++)
-            if (tn[i] && !q_pattern_type_ok(args[i], tn[i]))
-                return q_err(QE_TYPE);
-    }
-    /* a destructured slot matches whole before the frame exists; its names are locals, bound once it does */
-    ray_t* binds = NULL;
-    if (c[LAM_PATS]) {
-        binds = ray_list_new(4);
-        if (!binds || RAY_IS_ERR(binds)) return binds ? binds : q_err(QE_OOM);
-        for (int64_t i = 0, np = q_count(c[LAM_PATS]); i < n && i < np; i++) {
-            ray_t* pat = ray_list_get(c[LAM_PATS], i);
-            ray_t* err = RAY_IS_NULL(pat) ? NULL : q_pattern_collect(pat, args[i], &binds);
-            if (err) { ray_release(binds); return err; }
-        }
-    }
     /* barrier frame: strictly-local resolution (function-notation.md) —
      * the body sees its params/locals and globals, never a caller frame */
-    if (RAY_UNLIKELY(q_eval_stack_low())) { ray_release(binds); return q_err(QE_STACK); }
+    if (RAY_UNLIKELY(q_eval_stack_low())) return q_err(QE_STACK);
     /* every local starts as () (function-notation.md:155) or the call fails: one left unseeded would read the global */
     ray_err_t pe = q_env_frame_push_slots(c[LAM_SLOT_TABLE], args, n);
-    if (pe != RAY_OK) { ray_release(binds); return q_err(pe == RAY_ERR_LIMIT ? QE_STACK : QE_WSFULL); }
-    for (int64_t i = 0, nb = binds ? q_count(binds) : 0; i < nb; i += 2) {
-        ray_t** b = (ray_t**)ray_data(binds);
-        if (q_env_local_set(b[i]->i64, b[i + 1]) != RAY_OK) { q_env_frame_pop(); ray_release(binds); return q_err(QE_WSFULL); }
-    }
-    if (binds) ray_release(binds);
+    if (pe != RAY_OK) return q_err(pe == RAY_ERR_LIMIT ? QE_STACK : QE_WSFULL);
     int64_t first = own ? ray_read_sym(ray_data(params), 0, RAY_SYM, params->attrs) : 0;
     if (own) ray_release(args[0]);
     g_frame_depth++;
@@ -1390,13 +1385,13 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
     /* the body resolves in the namespace the lambda was DEFINED in (q_eval_apply_lambda_new); the session `\d`
      * is untouched, so an explicit `\d` in the body is a session directive that outlives the call */
     int64_t caller_scope = q_env_scope(c[3] ? c[3]->i64 : 0);
-    ray_t* r = RAY_NULL_OBJ;
+    ray_t* r = c[LAM_PATS] ? lam_match(c[LAM_PATS], args, n) : RAY_NULL_OBJ;
     int64_t nb = q_count(body);
     ray_t** bs = (ray_t**)ray_data(body);
     q_profile_call_t call;
     bool profiling = RAY_UNLIKELY(q_profile_active != NULL);
     if (profiling) q_profile_call_begin(&call, lam, nb);
-    for (int64_t i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb && !RAY_IS_ERR(r); i++) {
         if (profiling) q_profile_stmt_begin(&call);
         ray_t* nr = q_eval(bs[i]);
         if (profiling) q_profile_stmt_end(&call, i);
@@ -1405,7 +1400,6 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
         if (RAY_IS_ERR(nr)) nr = q_dbg_lambda_filter(nr);
         ray_release(r);
         r = nr;
-        if (RAY_IS_ERR(r)) break;
     }
     /* explicit return `:x`: the QE_RETURN sentinel unwinds to HERE, the
      * lambda boundary, and becomes the ordinary successful result */
