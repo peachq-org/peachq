@@ -358,8 +358,7 @@ static int lit_temporal_letter(char c, const q_tok_el *last) {
 
 /* `b` is read here for the highlighter alone: q_tok_literal hands a boolean word to lit_bool. */
 static int lit_letter_ok(char c, const q_tok_el *last) {
-    return c && (strchr("bhijef", c) || ((c == 'g' || c == 'c') && last->kind == Q_TOK_EL_NULL) ||
-                 lit_temporal_letter(c, last));
+    return c && (strchr("bhijef", c) || (c == 'g' && last->kind == Q_TOK_EL_NULL) || lit_temporal_letter(c, last));
 }
 
 /* A sign negates the payload (kdb `-2012.01.01` is 1988.01.01).  `-0n` is 0n (owner ruling 2026-11-08) and `-0N` is
@@ -380,7 +379,7 @@ static int lit_magnitude(const char *s, size_t n, q_tok_el *out) {
 }
 
 /* THE reader: one word read whole, as a magnitude or as a magnitude and the type letter it admits (b/h/i/j/e/f
- * always; `g` and `c` on a null only, basics/datatypes.md §Guid), or refused. */
+ * always; `g` on a null only, basics/datatypes.md §Guid), or refused. */
 static int lit_word(const char *s, size_t n, q_tok_el *out) {
     if (lit_magnitude(s, n, out)) return 1;
     if (n < 2 || !lit_magnitude(s, n - 1, out) || !lit_letter_ok(s[n - 1], out)) return 0;
@@ -421,12 +420,13 @@ static int lit_bad_len(const char *src, int at, int ends) {
     return w - at - (t && t != RAY_BYTE_ONLY);
 }
 
-/* ---- byte literals (q type 4, char x): a word that starts `0x`, hex digits to its end.  Doc pins (CLEAN ROOM,
- * qdocs/): basics/datatypes.md row 4 (`0x00`); ref/sv.md `0x0 sv …` (single digit = atom); ref/read1.md `0#0x`
- * (bare `0x` = EMPTY byte vector); ref/sv.md `0x0102010201` (multi-digit = vector).  Derived (no doc pin): an odd
- * digit count left-pads one zero nibble (generalizes the pinned `0x0` -> 0x00); uppercase hex digits are accepted
- * (display is always lowercase); any other byte in the word (`0xzz`, `0x0az`, `0x1.5`) refuses it.  Bytes have NO
- * null / infinity / type letter (datatypes.md blank columns). */
+/* ---- byte literals (q type 4, char x): a word whose second byte is `x` after a digit, which reads only as `0x` and
+ * hex digits to its end (q 4.1: `1xc` and `1 2xc` are refused where `12xc` and `0Xc` are chars, q_ls
+ * q_oracle.q:3873-3880, :3917).  Doc pins (CLEAN ROOM, qdocs/): basics/datatypes.md row 4 (`0x00`); ref/sv.md `0x0 sv …`
+ * (single digit = atom); ref/read1.md `0#0x` (bare `0x` = EMPTY byte vector); ref/sv.md `0x0102010201` (multi-digit).
+ * Derived (no doc pin): an odd digit count left-pads one zero nibble (generalizes the pinned `0x0` -> 0x00);
+ * uppercase hex digits are accepted (display is always lowercase); any other byte in the word (`0xzz`, `0x0az`,
+ * `0x1.5`) refuses it.  Bytes have NO null / infinity / type letter (datatypes.md blank columns). */
 static int tok_hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -434,15 +434,16 @@ static int tok_hexval(char c) {
     return -1;
 }
 int q_tok_byte_lit_starts(const char *src, int p) {
-    return src[p] == '0' && src[p + 1] == 'x';
+    return tok_digit(src[p]) && src[p + 1] == 'x';
 }
 static ray_t *lit_byte(const char *src, int *p, int w, int *bad) {
     int d0 = *p + 2, nd = w - d0;                 /* past "0x" */
-    for (int q = d0; q < w; q++)
-        if (tok_hexval(src[q]) < 0) {             /* 0xzz / 0x0az / 0x1.5 */
-            *bad = w - *p;
-            return NULL;
-        }
+    int ok = src[*p] == '0';
+    for (int q = d0; ok && q < w; q++) ok = tok_hexval(src[q]) >= 0;
+    if (!ok) {                                    /* 1x / 0xzz / 0x0az / 0x1.5 */
+        *bad = w - *p;
+        return NULL;
+    }
     int nb = (nd + 1) / 2, odd = nd & 1;
     ray_t *v = nb == 1 ? NULL : ray_vec_new(RAY_BYTE_ONLY, nb);   /* nb==0: empty byte vec */
     if (v && RAY_IS_ERR(v)) return v;
@@ -474,7 +475,7 @@ static q_tok_el *lit_push(lit_els *b) {
 static ray_t *lit_bool(const char *src, int *p, int w, int *bad) {
     int nb = w - 1 - *p;
     if (!nb || (int)strspn(src + *p, "01") < nb) {
-        *bad = nb;
+        *bad = w - *p;   /* q 5: '2b, '0Nb (q-lint refusals.cases:861, :955, :1082) */
         return NULL;
     }
     ray_t *v = nb == 1 ? ray_bool(src[*p] == '1') : ray_vec_new(RAY_BOOL, nb);
@@ -507,16 +508,15 @@ static ray_t *lit_build(const q_tok_el *buf, int m, int *badi) {
         if (buf[i].letter && !(c && c->bare && buf[i].kind == c->kind)) { *badi = i; return NULL; }
 
     /* Guid: the null is guid's ONLY literal (basics/datatypes.md §Guid), so every element must be 0N; a multi-0N
-     * run builds an all-null guid vector by the same strand-suffix rule as `1 2h` (derived).  `0Nc` is the char null,
-     * a blank — qstudio-private KdbTypeTest.testSpecialNulls (kdb 3.x). */
-    if (letter == 'g' || letter == 'c') {
+     * run builds an all-null guid vector by the same strand-suffix rule as `1 2h` (derived). */
+    if (letter == 'g') {
         for (int i = 0; i < m; i++)
             if (buf[i].kind != Q_TOK_EL_NULL) { *badi = i; return NULL; }
-        if (m == 1) return letter == 'g' ? ray_typed_null(-RAY_GUID) : ray_char(' ');
-        v = ray_vec_new(letter == 'g' ? RAY_GUID : RAY_CHARV, m);
+        if (m == 1) return ray_typed_null(-RAY_GUID);
+        v = ray_vec_new(RAY_GUID, m);
         if (v && !RAY_IS_ERR(v)) {
             v->len = m;
-            memset(ray_data(v), letter == 'g' ? 0 : ' ', (size_t)m * ray_type_sizes[v->type]);
+            memset(ray_data(v), 0, (size_t)m * ray_type_sizes[RAY_GUID]);
         }
         return v;
     }
@@ -554,6 +554,17 @@ static ray_t *lit_build(const q_tok_el *buf, int m, int *badi) {
     return type == RAY_I16 ? ray_i16((int16_t)x) : type == RAY_I32 ? ray_i32((int32_t)x) : ray_i64(x);
 }
 
+/* The `c` reader reads each word's TEXT, the run's own letter aside: one character is that character, any other
+ * text the char null, so the run keeps its item count (q 5: `1 2c` is "12", `1 2147483648 1c` "1 1", `1h 2c` " 2",
+ * q-lint refusals.cases:850; `0Nc` is the blank, qstudio-private KdbTypeTest.testSpecialNulls). */
+static char lit_char(const char *src, int at, int letter) { return q_tok_word(src, at) - at - letter == 1 ? src[at] : ' '; }
+static ray_t *lit_chars(const char *src, const lit_els *b) {
+    ray_t *v = b->n == 1 ? ray_char((uint8_t)lit_char(src, b->e[0].at, 1)) : ray_vec_new(RAY_CHARV, b->n);
+    for (int i = 0; b->n > 1 && v && !RAY_IS_ERR(v) && i < b->n; i++)
+        ((char *)ray_data(v))[v->len++] = lit_char(src, b->e[i].at, i == b->n - 1);
+    return v ? v : q_err(QE_OOM);
+}
+
 /* A byte or a boolean word is its own noun, never an item of a number vector (`1 0x0a`; q 5: `1 2 101b` is 1 2
  * applied to 101b, q-lint refusals.cases:907). */
 static int lit_alone(const char *src, int at, int w) { return q_tok_byte_lit_starts(src, at) || src[w - 1] == 'b'; }
@@ -569,7 +580,7 @@ static int lit_glyph_starts(const char *src, int p) {
     return verb && verb->lex == QLEX_GLYPH;
 }
 
-/* The words of one literal, a blank gap between each, every one read whole. */
+/* The words of one literal, a blank gap between each, every one read whole, or as text under the last one's `c`. */
 ray_t* q_tok_literal(const char *src, int *p, int *bad) {
     int at = *p, w = q_tok_word(src, at), badi = -1;
     if (q_tok_byte_lit_starts(src, at)) return lit_byte(src, p, w, bad);
@@ -579,13 +590,13 @@ ray_t* q_tok_literal(const char *src, int *p, int *bad) {
         q_tok_el *e = lit_push(&els);
         if (!e) { free(els.e); return q_err(QE_OOM); }
         e->at = at;
-        if (!lit_word(src + at, (size_t)(w - at), e)) { badi = els.n - 1; break; }
+        if (!lit_word(src + at, (size_t)(w - at), e) && badi < 0) badi = els.n - 1;
         *p = w;
         at = lit_strand_gap(src, w);
         if (at == w || !q_tok_word_starts(src, at) || lit_glyph_starts(src, at)) break;
         if (lit_alone(src, at, w = q_tok_word(src, at))) break;
     }
-    ray_t *v = badi < 0 ? lit_build(els.e, els.n, &badi) : NULL;
+    ray_t *v = src[*p - 1] == 'c' ? lit_chars(src, &els) : badi < 0 ? lit_build(els.e, els.n, &badi) : NULL;
     if (!v) {
         *p = els.e[badi].at;
         *bad = lit_bad_len(src, *p, badi == els.n - 1);
