@@ -227,7 +227,7 @@
 / function, because it is a constant - which pins help.q after dotq.q for .Q.t,
 / and the bootstrap order already guarantees that.
 / literal/pinf/ninf hold the VALUES, so a cell can never drift from what the
-/ display prints - 0Wh shows 32767h, doc-true - and `::` marks a type that has
+/ display prints - 0Wh shows 0Wh, as kdb 5 does - and `::` marks a type that has
 / no such value, rendering blank, which is the right display for none.  `nul` is
 / the one RENDERING column: q prints a typed null as a blank cell, and the typed
 / null is anyway reconstructible from `n` by cast where its rendering is not.
