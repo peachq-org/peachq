@@ -164,7 +164,7 @@ static ray_t* z_X(void) { return strings_list(0, g_argc, false); }
 /* ---- system / host / process producers (kdb .z.o/.z.i/.z.h/.z.u/.z.a) -------
  * Read-only, minted fresh per reference like the other computed producers.  POSIX-first
  * (this file is already POSIX for the clock family); Windows fidelity is
- * deferred with the clock family (see dotz-status.md). */
+ * deferred with the clock family (git show ed7a27283:docs/dotz-status.md). */
 
 static ray_t* z_o(void) {   /* .z.o — OS/build symbol (l64/m64/w64 …), kdb-token set */
     const char* os;

@@ -2,7 +2,7 @@
  *
  * Replaces the frozen ~60-line stub `src/core/iocp.c` (whose Windows object is
  * filtered out of the link in the Makefile; the stub file itself stays
- * byte-identical).  Design: docs/superpowers/plans/2026-07-10-win-iocp-event-loop.md.
+ * byte-identical).  Design: git show ed7a27283:docs/superpowers/plans/2026-07-10-win-iocp-event-loop.md.
  *
  * The ray_poll_* contract is a READINESS/REACTOR contract (the backend says
  * "go read now"; `recv_fn` does the actual recv()), so IOCP is presented as a

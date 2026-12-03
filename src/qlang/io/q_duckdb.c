@@ -1,6 +1,6 @@
 /* q_duckdb — peachq's `.duckdb` namespace: the DuckDB bridge.  Contract, type
  * mapping and every decision: docs/duckdb-api.md (sidecar design:
- * docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).
+ * git show ed7a27283:docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).
  *
  * DuckDB is reached ONLY via dlopen + a dlsym'd fn table of its v2 C API
  * (q_duckdb_api.h), lazily on first use: PEACHQ_DUCKDB_LIB set = EXCLUSIVE,

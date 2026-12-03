@@ -504,7 +504,7 @@ ray_t* q_json_deserialize(ray_t* x) {
 }
 
 /* ======================================================================== *
- *  .j.read / .j.info — the reader.  WHY it is not .j.k: docs/superpowers/adr/0006.
+ *  .j.read / .j.info — the reader.  WHY it is not .j.k: docs/adr/0006.
  * ======================================================================== */
 
 #define J_DEF_SAMPLE 20480            /* sniff RECORDS, the .csv.read default */

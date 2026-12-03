@@ -1,5 +1,5 @@
 /* q_duckdb_types — hub logical-type vocabulary (spec:
- * docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).
+ * git show ed7a27283:docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).
  * CONTRACT surface, APPEND-ONLY: never rename/re-mean/re-carrier a row; add a
  * new one.  The wire-tier rows (int128/timestamptz/timetz/timeus) return with
  * the wire arm — this port carries the v1 storage vocabulary only. */
