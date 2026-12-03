@@ -47,13 +47,11 @@ static pat_kind_t pat_kind(ray_t* p, ray_t** ab) {
     }
     if (!ab[1]) {
         if (h == verb("flip", Q_MONADIC)) return PAT_FLIP;
-        /* a leading `:` is the `::` head, and inside a lambda the node an early return has; `p:` is p with an empty
-         * filter (q 5 parses `{[a:] a}`, q-lint names.cases:1480), a function alone staying a reserved name (D554a) */
-        q_assign_head_t ah = q_parse_assign_head(h, NULL, NULL);
-        int lead = ah == Q_HEAD_GLOBAL || (h->type == -RAY_CHARV && h->u8 == ':');
-        if (!lead && (ah != Q_HEAD_ASSIGN || q_eval_apply_is_fn(ab[0]))) return PAT_NONE;
-        ab[1] = lead ? ab[0] : Q_HOLE_OBJ;
-        if (lead) ab[0] = Q_HOLE_OBJ;
+        /* a leading `:` is the `::` head, and inside a lambda the node an early return has */
+        int lead = q_parse_assign_head(h, NULL, NULL) == Q_HEAD_GLOBAL || (h->type == -RAY_CHARV && h->u8 == ':');
+        if (!lead) return PAT_NONE;
+        ab[1] = ab[0];
+        ab[0] = Q_HOLE_OBJ;
         return PAT_FILTER;
     }
     if (n != 3) return PAT_NONE;
@@ -141,9 +139,8 @@ static int8_t pat_type_num(ray_t* f) {
 }
 
 /* `p:f`: f applied to the value, then p matched to the result; a type check is the filter whose f names a type,
- * exact against q `type` (owner ruling 2026-08-12), and an empty filter checks nothing */
+ * exact against q `type` (owner ruling 2026-08-12) */
 static ray_t* pat_filter(ray_t* p, ray_t* fexpr, ray_t* v, ray_t** binds) {
-    if (Q_IS_HOLE(fexpr)) return q_pattern_collect(p, v, binds);
     ray_t* f = q_eval(fexpr);
     if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_OOM);
     int8_t tnum = pat_type_num(f);
