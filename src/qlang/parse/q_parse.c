@@ -1620,18 +1620,20 @@ static P parse_query(Parser *p) {
     if (tp.role == R_NONE) q_die("qsql: expected table after from");
     *t = tp.v;
 
-    /* optional where-phrase list: runs to the statement end */
+    /* optional where-phrase list: runs to the statement end, or to a by/from that
+     * parse_base_q hands to an enclosing query */
     if (qtok_sym_is(cur(p), "where")) {
         adv(p);
         *c = parse_phrase_list(p, Q_WHERE);
         if (q_count(*c) == 0) q_die("qsql: empty where phrase");
     }
 
-    /* terminator: only a statement boundary may follow a complete query */
+    /* terminator: a statement boundary, or a by/from parse_base_q checks against the enclosing clause */
     {
         Token *end = cur(p);
         if (end->kind != T_EOF && end->kind != T_SEMI && end->kind != T_RBRACK &&
-            end->kind != T_RPAREN && end->kind != T_RBRACE)
+            end->kind != T_RPAREN && end->kind != T_RBRACE &&
+            !qtok_sym_is(end, "by") && !qtok_sym_is(end, "from"))
             q_die("qsql: unexpected token after query");
     }
 
@@ -1700,14 +1702,21 @@ static P parse_query(Parser *p) {
 }
 
 /* Query-aware wrapper around parse_base.  Returns EMPTY (without consuming) at
- * a clause boundary / separator so the enclosing parse_e halts.  With
+ * a clause boundary / separator so the enclosing parse_e halts, and dies on a
+ * by/from a nested query leaves where no enclosing query can take it.  With
  * ctx == Q_NONE only a query verb is intercepted. */
 static P parse_base_q(Parser *p, QCtx ctx) {
     Token *tk = cur(p);
     if (qtok_query_verb(tk) >= 0) {
         /* reserved in every context (`.Q.res`, ref/dotq.md:1911-1916; owner ruling 2026-11-08), unlike `from:` */
         if (assign_target_at(p, p->pos + 1)) die_err(QE_ASSIGN);
-        return parse_query(p);
+        P q = parse_query(p);
+        int is_by = qtok_sym_is(cur(p), "by"), is_from = qtok_sym_is(cur(p), "from");
+        if ((is_by && ctx != Q_SELECT && ctx != Q_WHERE) || (is_from && (ctx == Q_NONE || ctx == Q_FROM))) {
+            ray_release(q.v);
+            q_die("qsql: unexpected token after query");
+        }
+        return q;
     }
     if (ctx != Q_NONE && qtok_is_clause_kw(tk)) {
         int is_by = qtok_sym_is(tk, "by"), is_from = qtok_sym_is(tk, "from"),
@@ -1722,8 +1731,7 @@ static P parse_base_q(Parser *p, QCtx ctx) {
                        q_die("qsql: unexpected keyword in by phrase (expected from)");
         case Q_FROM:   if (is_where) return EMPTY; if (is_from) break;
                        q_die("qsql: unexpected keyword after from (expected where)");
-        case Q_WHERE:  if (is_where) break;
-                       q_die("qsql: unexpected keyword in where phrase");
+        case Q_WHERE:  if (is_by || is_from) return EMPTY; break;
         default: break;
         }
     }
