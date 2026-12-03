@@ -311,7 +311,7 @@ void q_eval_depth_restore(q_eval_reserve_t r) {
  * hand the next runtime stale ids and control forms would degrade to 'name. */
 typedef struct {
     int64_t adv[6];
-    int64_t semi, dollar, kif, kwhile, kdo;
+    int64_t semi, dollar, kif, kwhile, kdo, self;
     int     ready;
 } eval_syms_t;
 static eval_syms_t g_syms;
@@ -326,6 +326,7 @@ static const eval_syms_t* syms(void) {
         g_syms.kif    = ray_sym_intern_runtime("if", 2);
         g_syms.kwhile = ray_sym_intern_runtime("while", 5);
         g_syms.kdo    = ray_sym_intern_runtime("do", 2);
+        g_syms.self   = ray_sym_intern_runtime(".z.s", 4);
         g_syms.ready  = 1;
     }
     return &g_syms;
@@ -676,13 +677,13 @@ static ray_t* assign_eval(ray_t* target, ray_t* rhs, int global) {
  * loader carries a file.  Scope follows function-notation.md "Name scope": a
  * `:` target is local for the WHOLE body (the CARRIER-BORNE locals slot,
  * q_eval_lambda_locals — the same set lambda_call seeds), a `::` target is
- * global unless the name is a local, compound targets and every other name are
- * global references.  Verbs are fn
+ * global unless the name is a parameter or a local, compound targets and every
+ * other name are global references.  Verbs are fn
  * VALUES after parse so they never read as names; a 100h one (a nested lambda
  * or a keyword lambda alike) is a constant, opaque: its names are its own. */
 
 typedef struct {
-    ray_t *loc, *glb, *ref, *con;
+    ray_t *loc, *glb, *con;
     int    oom;
 } lam_scan_t;
 
@@ -733,6 +734,8 @@ static void lam_scan_con(ray_t* n, lam_scan_t* s) {
     s->con = c;
 }
 
+/* Names are met in kdb's compile order: an operator's two operands as written, any other application's arguments
+ * last to first and then its head, statements in source order (kdb-q-ext-vscode truth.json, scoping.json 33/57/63) */
 static void lam_scan(ray_t* n, lam_scan_t* s) {
     if (!n || s->oom) return;
     if (q_eval_fn_value(n)) {
@@ -741,9 +744,9 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
     }
     if (nameref(n)) {
         /* a keyword head is a verb, not a free global: the registry owns the
-         * name (assignment to it is 'assign), so it can never be a user's */
-        if (!q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64))
-            sym_add(&s->ref, n->i64, &s->oom);
+         * name (assignment to it is 'assign), so it can never be a user's; `.z.s` is the lambda itself */
+        if (!q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64) && n->i64 != syms()->self)
+            sym_add(&s->glb, n->i64, &s->oom);
         return;
     }
     if (n->type != RAY_LIST) {
@@ -753,41 +756,63 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
     int64_t k = q_count(n);
     ray_t** e = (ray_t**)ray_data(n);
     if (k == 0) return;
-    q_assign_head_t asg = k == 3 ? q_parse_assign_head(e[0], NULL, NULL) : Q_HEAD_NONE;
-    if (asg == Q_HEAD_ASSIGN || asg == Q_HEAD_GLOBAL) {
-        if (nameref(e[1])) {
-            int global = asg == Q_HEAD_GLOBAL || ray_sym_has_dot(e[1]->i64);
-            sym_add(global ? &s->glb : &s->loc, e[1]->i64, &s->oom);
-        } else if (q_parse_assign_target(e[1]) == Q_TARGET_PATTERN) {
-            q_pattern_names(e[1], asg == Q_HEAD_ASSIGN ? lam_scan_local : lam_scan_global, s);
-            q_pattern_filters(e[1], lam_scan_filter, s);
-        } else {
-            lam_scan(e[1], s);
-        }
-        lam_scan(e[2], s);
+    /* an enlisted node is a constant, as q_eval reads it: a qSQL phrase is data, its from-expression code.  A `:`
+     * in it still binds a frame local, because the phrase is evaluated in the lambda's frame */
+    if (k == 1) {
+        lam_scan_t in = { s->loc, NULL, NULL, s->oom };
+        lam_scan(e[0], &in);
+        s->loc = in.loc;
+        s->oom = in.oom;
+        lam_scan_con(n, s);
         return;
     }
-    if (k > 3 && q_parse_assign_head(e[0], NULL, NULL) == Q_HEAD_ASSIGN)   /* the pattern conditional binds locals */
-        for (int64_t i = 2; i + 1 < k; i += 2) q_pattern_names(e[i], lam_scan_local, s);
-    if (asg == Q_HEAD_THROUGH) {   /* `x op:y` reads x; a marked `<>:` head is no name */
-        lam_scan(e[1], s);
-        lam_scan(e[2], s);
+    if (q_parse_is_seq_head(e[0])) {
+        for (int64_t i = 1; i < k; i++) lam_scan(e[i], s);
         return;
     }
     /* the signal/return char-atom heads are syntax, not constants */
-    if (k == 2 && e[0] && e[0]->type == -RAY_CHARV &&
-        (e[0]->u8 == '\'' || e[0]->u8 == ':')) {
+    if (k == 2 && e[0] && e[0]->type == -RAY_CHARV && (e[0]->u8 == '\'' || e[0]->u8 == ':')) {
         lam_scan(e[1], s);
         return;
     }
-    for (int64_t i = 0; i < k; i++) lam_scan(e[i], s);
+    if (nameref(e[0]) && q_eval_ctl_sym(e[0]->i64)) {   /* a control word's body is statements, then its test */
+        for (int64_t i = 2; i < k; i++) lam_scan(e[i], s);
+        lam_scan(e[1], s);
+        return;
+    }
+    q_assign_head_t asg = q_parse_assign_head(e[0], NULL, NULL);
+    if (k > 3 && asg == Q_HEAD_ASSIGN)   /* the pattern conditional binds locals */
+        for (int64_t i = 2; i + 1 < k; i += 2) q_pattern_names(e[i], lam_scan_local, s);
+    /* an operator is a primitive of two operands (102h) or an assignment head: a keyword one counts (`in`, truth.json
+     * 619, 867), a keyword lambda (`each`) and a composition (284) are applications */
+    int op = asg != Q_HEAD_NONE || (q_builtins_type_num(e[0]) == 102 && q_registry_row_of(e[0], Q_DYADIC));
+    if (k != 3 || !op) {
+        for (int64_t i = k - 1; i >= 0; i--) lam_scan(e[i], s);
+        return;
+    }
+    int binds = asg == Q_HEAD_ASSIGN || asg == Q_HEAD_GLOBAL;   /* `x op:y` reads x */
+    if (binds && nameref(e[1])) {
+        int global = asg == Q_HEAD_GLOBAL || ray_sym_has_dot(e[1]->i64);
+        sym_add(global ? &s->glb : &s->loc, e[1]->i64, &s->oom);
+    } else if (binds && q_parse_assign_target(e[1]) == Q_TARGET_PATTERN) {
+        q_pattern_names(e[1], asg == Q_HEAD_ASSIGN ? lam_scan_local : lam_scan_global, s);
+        q_pattern_filters(e[1], lam_scan_filter, s);
+    } else {
+        lam_scan(e[1], s);
+    }
+    lam_scan(e[2], s);
+}
+
+/* a body is its statements in source order */
+static void lam_scan_body(ray_t* body, lam_scan_t* s) {
+    for (int64_t i = 0, n = q_count(body); i < n; i++) lam_scan(ray_list_get(body, i), s);
 }
 
 /* the `:` targets over the WHOLE body (function-notation.md:155 "identified on parsing"), params excluded */
 ray_t* q_eval_lambda_locals(ray_t* params, ray_t* body) {
-    lam_scan_t s = { ray_sym_vec_new(RAY_SYM_W64, 4), NULL, NULL, NULL, 0 };
+    lam_scan_t s = { ray_sym_vec_new(RAY_SYM_W64, 4), NULL, NULL, 0 };
     if (!s.loc) return NULL;
-    lam_scan(body, &s);
+    lam_scan_body(body, &s);
     ray_t* out = s.oom ? NULL : ray_sym_vec_new(RAY_SYM_W64, 4);
     for (int64_t i = 0, n = out ? q_count(s.loc) : 0; i < n && out; i++) {
         int64_t id = ray_read_sym(ray_data(s.loc), i, RAY_SYM, s.loc->attrs);
@@ -871,29 +896,18 @@ static ray_t* lambda_structure(ray_t* v) {
     if (!q_eval_apply_lambda_parts(v, &params, &body, &ctx)) return NULL;
     ray_t* locals = q_eval_apply_lambda_locals(v);                          /* borrowed */
 
-    lam_scan_t s = { NULL, ray_sym_vec_new(RAY_SYM_W64, 4), ray_sym_vec_new(RAY_SYM_W64, 4),
-                     ray_list_new(1), 0 };
-    if (!s.glb || !s.ref || !s.con) s.oom = 1;
-    lam_scan(body, &s);
+    lam_scan_t s = { NULL, ray_sym_vec_new(RAY_SYM_W64, 4), ray_list_new(1), 0 };
+    if (!s.glb || !s.con) s.oom = 1;
+    lam_scan_body(body, &s);
 
-    /* a referenced name is global unless it is a parameter or a body local */
-    for (int64_t i = 0, n = s.ref ? q_count(s.ref) : 0; i < n && !s.oom; i++) {
-        int64_t id = ray_read_sym(ray_data(s.ref), i, RAY_SYM, s.ref->attrs);
-        if (q_eval_symvec_has(params, id) || q_eval_symvec_has(locals, id)) continue;
-        sym_add(&s.glb, id, &s.oom);
-    }
-    ray_t* nsg = ray_sym_vec_new(RAY_SYM_W64,
-                                 1 + (s.glb ? q_count(s.glb) : 0));
+    /* one list, the namespace first: a name read or `::`-written is global unless it is a parameter or a body local,
+     * and one spelled as the namespace is its first item (truth.json 424: `timer` in .timer) */
+    ray_t* nsg = ray_sym_vec_new(RAY_SYM_W64, 1 + (s.glb ? q_count(s.glb) : 0));
     if (!nsg) s.oom = 1;
-    else {
-        int64_t id = ns_bare(ctx);
-        nsg = ray_vec_append(nsg, &id);
-        for (int64_t i = 0, n = s.glb ? q_count(s.glb) : 0; i < n && nsg; i++) {
-            int64_t g = ray_read_sym(ray_data(s.glb), i, RAY_SYM, s.glb->attrs);
-            if (q_eval_symvec_has(locals, g)) continue;     /* `w::9` on a body local writes the local */
-            nsg = ray_vec_append(nsg, &g);
-        }
-        if (!nsg) s.oom = 1;
+    sym_add(&nsg, ns_bare(ctx), &s.oom);
+    for (int64_t i = 0, n = s.glb ? q_count(s.glb) : 0; i < n; i++) {
+        int64_t g = ray_read_sym(ray_data(s.glb), i, RAY_SYM, s.glb->attrs);
+        if (!q_eval_symvec_has(params, g) && !q_eval_symvec_has(locals, g)) sym_add(&nsg, g, &s.oom);
     }
 
     ray_t* out = s.oom ? NULL : ray_list_new(10);
@@ -931,7 +945,7 @@ static ray_t* lambda_structure(ray_t* v) {
     ray_t* src = q_eval_apply_lambda_src(v);
     out = list_put(out, src ? q_str_charv_of_str(src) : ray_vec_new(RAY_CHARV, 1));
 
-    ray_release(s.glb); ray_release(s.ref); ray_release(s.con); ray_release(nsg);
+    ray_release(s.glb); ray_release(s.con); ray_release(nsg);
     return out ? out : q_err(QE_WSFULL);
 }
 
