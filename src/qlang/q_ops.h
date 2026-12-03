@@ -111,7 +111,7 @@ typedef struct {
  * Classification rosters + border rulings live in q_ops.c (the deterministic/
  * sideeffect AUDIT and FAMILY AUDIT blocks); the `family` vocabulary is
  * atomic|map|aggregate|index|rowid|structural|irregular|none (defs:
- * actionable-plans/2026-07-15-uniform-structure-dispatch.md).  Per-verb help
+ * git show b3cb3bcae:actionable-plans/2026-07-15-uniform-structure-dispatch.md).  Per-verb help
  * strings live OUTSIDE the binary (help-builtins.tsv). */
 /* Rank-2 sub-law of an `aggregate` row — what the L3 lift does with a NESTED
  * argument (a dict's rank-2 values, or a plain nested list).  Zero-default is

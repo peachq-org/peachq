@@ -14,7 +14,7 @@ DuckDB's fmt is **patched**, and the patches are exactly what `.str.printf` is b
 - **printf thousands-separator flags.** `%,d` `%'d` `%_d` group the integer part, the flag char BEING the
   separator, and `%.d` groups with `.`. Upstream fmt has none of this. It is also why `%'d` groups with an
   APOSTROPHE here where kdb-x's printf module always means a comma — a recorded divergence, resolved in
-  DuckDB's favour (`actionable-plans/2026-08-25-str-printf-format.md`, ruling 3).
+  DuckDB's favour (`git show b3cb3bcae:actionable-plans/2026-08-25-str-printf-format.md`, ruling 3).
 - **128-bit integer lanes** (`duckdb::hugeint_t`/`uhugeint_t`), and the namespace rename to `duckdb_fmt`.
 
 Taking their copy also keeps `.str.format` and DuckDB SQL's `format()` meaning the same thing — the same
