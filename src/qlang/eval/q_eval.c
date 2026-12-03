@@ -601,26 +601,52 @@ static ray_err_t name_set(int64_t sym, ray_t* v) {
     return write_is_local(sym) ? q_env_local_set(sym, v) : q_env_set(sym, v);
 }
 
-/* A pattern target (basics/pattern.md): the whole match is collected before the first write, so a failed one
- * assigns nothing; the value is the whole right side. */
-static ray_t* pattern_assign(ray_t* target, ray_t* rhs) {
-    ray_t* v = q_eval_apply_concrete(q_eval(rhs));
-    if (RAY_IS_ERR(v)) return v;
+/* Match v to a pattern (basics/pattern.md): the whole match is collected before the first write, so a failed one
+ * assigns nothing; `::` takes the same locality law a name does.  The owned matched value, or the owned error. */
+static ray_t* pattern_bind(ray_t* pat, ray_t* v) {
     ray_t* binds = ray_list_new(4);
-    if (!binds || RAY_IS_ERR(binds)) { ray_release(v); return binds ? binds : q_err(QE_OOM); }
-    ray_t* err = q_pattern_collect(target, v, &binds);
+    if (!binds || RAY_IS_ERR(binds)) return binds ? binds : q_err(QE_OOM);
+    ray_t* out = q_pattern_collect(pat, v, &binds);
     ray_t** b = (ray_t**)ray_data(binds);
     int64_t n = q_count(binds);
-    for (int64_t i = 0; !err && i < n; i += 2)
+    ray_t* err = NULL;
+    for (int64_t i = 0; !RAY_IS_ERR(out) && !err && i < n; i += 2)
         if (q_eval_assign_locked(b[i]->i64)) err = q_err(QE_ASSIGN);
-    for (int64_t i = 0; !err && i < n; i += 2) {
+    for (int64_t i = 0; !RAY_IS_ERR(out) && !err && i < n; i += 2) {
         ray_err_t e = name_set(b[i]->i64, b[i + 1]);
         if (e != RAY_OK) err = q_env_err(e);
     }
     ray_release(binds);
-    if (!err) return v;
-    ray_release(v);
+    if (!err) return out;
+    ray_release(out);
     return err;
+}
+
+static ray_t* pattern_assign(ray_t* target, ray_t* rhs) {
+    ray_t* v = q_eval_apply_concrete(q_eval(rhs));
+    if (RAY_IS_ERR(v)) return v;
+    ray_t* out = pattern_bind(target, v);
+    ray_release(v);
+    return out;
+}
+
+/* The pattern conditional `:[v;p1;r1;…;rd]` (basics/pattern.md:42): the result beside the first pattern v matches,
+ * else rd; with no rd, the last failed match's own error. */
+static ray_t* pattern_cond(ray_t** e, int64_t n) {
+    ray_t* v = q_eval_apply_concrete(q_eval(e[0]));
+    if (RAY_IS_ERR(v)) return v;
+    ray_t* r = NULL;
+    int64_t i = 1;
+    for (; i + 1 < n && (!r || RAY_IS_ERR(r)); i += 2) {
+        if (r) { ray_error_free(r); q_err_drop(); }
+        r = pattern_bind(e[i], v);
+    }
+    ray_release(v);
+    int matched = !RAY_IS_ERR(r);
+    if (!matched && n % 2) return r;
+    if (matched) ray_release(r);
+    else { ray_error_free(r); q_err_drop(); }
+    return q_eval(e[matched ? i - 1 : n - 1]);
 }
 
 /* `:`/`::` assignment — both take THE locality law: a `:` target is in the frame by construction (a parse-time
@@ -629,8 +655,7 @@ static ray_t* pattern_assign(ray_t* target, ray_t* rhs) {
 static ray_t* assign_eval(ray_t* target, ray_t* rhs, int global) {
     q_assign_target_t k = q_parse_assign_target(target);
     if (k == Q_TARGET_NONE) return q_err(QE_ASSIGN);
-    /* the patterns outside the list slice, and `::` onto one, stay refused */
-    if (k == Q_TARGET_PATTERN) return !global && q_pattern_supported(target) ? pattern_assign(target, rhs) : q_err(QE_NYI);
+    if (k == Q_TARGET_PATTERN) return pattern_assign(target, rhs);
     if (k == Q_TARGET_INDEX) return indexed_assign(target, NULL, rhs);
     /* locality is the name's in the running lambda, so it is read once: nothing the right side does moves it */
     int local = write_is_local(target->i64);
@@ -693,6 +718,14 @@ static void lam_scan_local(int64_t sym, void* ctx) {
     if (!ray_sym_has_dot(sym)) sym_add(&s->loc, sym, &s->oom);
 }
 
+static void lam_scan_global(int64_t sym, void* ctx) {
+    lam_scan_t* s = ctx;
+    sym_add(&s->glb, sym, &s->oom);
+}
+
+static void lam_scan(ray_t* n, lam_scan_t* s);
+static void lam_scan_filter(ray_t* expr, void* ctx) { lam_scan(expr, ctx); }
+
 static void lam_scan_con(ray_t* n, lam_scan_t* s) {
     if (!s->con) return;
     ray_t* c = ray_list_append(s->con, n);
@@ -725,14 +758,17 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
         if (nameref(e[1])) {
             int global = asg == Q_HEAD_GLOBAL || ray_sym_has_dot(e[1]->i64);
             sym_add(global ? &s->glb : &s->loc, e[1]->i64, &s->oom);
-        } else if (asg == Q_HEAD_ASSIGN && q_pattern_supported(e[1])) {
-            q_pattern_names(e[1], lam_scan_local, s);
+        } else if (q_parse_assign_target(e[1]) == Q_TARGET_PATTERN) {
+            q_pattern_names(e[1], asg == Q_HEAD_ASSIGN ? lam_scan_local : lam_scan_global, s);
+            q_pattern_filters(e[1], lam_scan_filter, s);
         } else {
             lam_scan(e[1], s);
         }
         lam_scan(e[2], s);
         return;
     }
+    if (k > 3 && q_parse_assign_head(e[0], NULL, NULL) == Q_HEAD_ASSIGN)   /* the pattern conditional binds locals */
+        for (int64_t i = 2; i + 1 < k; i += 2) q_pattern_names(e[i], lam_scan_local, s);
     if (asg == Q_HEAD_THROUGH) {   /* `x op:y` reads x; a marked `<>:` head is no name */
         lam_scan(e[1], s);
         lam_scan(e[2], s);
@@ -1415,6 +1451,10 @@ ray_t* q_eval(ray_t* node) {
          * `op:[x;y]`); over anything that is no target the head applies as the value it is.  A binary builtin's
          * dyadic row answers both questions a three-item node asks of its head: whether it is Assign (kdb op 0),
          * and the family the application below lifts by */
+        if (n > 3 && h && h->type == RAY_BINARY && q_parse_assign_head(h, NULL, NULL) == Q_HEAD_ASSIGN) {
+            ret = pattern_cond(e + 1, n - 1);
+            goto out;
+        }
         const q_op_t* hrow = n == 3 && h && h->type == RAY_BINARY ? q_registry_row_of(h, Q_DYADIC) : NULL;
         if (n == 3 && !(hrow && q_ops_kdb_op(hrow))) {
             ray_t* opv = NULL;

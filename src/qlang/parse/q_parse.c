@@ -754,27 +754,15 @@ static ray_t *seq_of(ray_t *e) {
     return w;
 }
 
-/* A sym atom in a tree is a name (parsetrees.md:80); a constant, `n included, is a pattern (owner ruling 2026-11-08). */
+/* A sym atom in a tree is a name (parsetrees.md:80); a constant, `n included, is a pattern (owner ruling 2026-11-08),
+ * and so is all the matcher reads as one (q_pattern.h) but a function alone, which is a reserved name (D0830a). */
 q_assign_target_t q_parse_assign_target(const ray_t *lhs) {
     if (!lhs || Q_IS_HOLE(lhs)) return Q_TARGET_NONE;   /* `neg[;1]` projects */
     if (lhs->type == -RAY_SYM) return Q_TARGET_NAME;
-    if (lhs->type != RAY_LIST) return q_eval_apply_is_fn((ray_t *)lhs) ? Q_TARGET_NONE : Q_TARGET_PATTERN;
-    const ray_t *h = q_count(lhs) > 1 ? ((ray_t **)ray_data((ray_t *)lhs))[0] : NULL;
-    if (!h) return Q_TARGET_PATTERN;   /* () or an enclosed constant, ,`a`b */
-    /* `p:`c` is the type-check pattern; `:` is no variable's name, so any other `p:e` (a filter) is no target */
-    if (q_parse_assign_head(h, NULL, NULL) == Q_HEAD_ASSIGN)
-        return q_count(lhs) == 3 && q_pattern_type_check(((ray_t **)ray_data((ray_t *)lhs))[2]) ? Q_TARGET_PATTERN : Q_TARGET_NONE;
-    if (h->type == -RAY_SYM) return Q_TARGET_INDEX;
-    /* the heads the parser gives a pattern: a list, a dictionary (and keyed table), a table, and the type check
-     * `(:`f)` (basics/pattern.md) */
-    ray_t *bang = q_registry_lookup_name("!", 1, Q_DYADIC);
-    if (h == q_registry_list_value() || h == bang ||
-        h == q_registry_lookup_name("+", 1, Q_MONADIC) || RAY_IS_NULL(h)) return Q_TARGET_PATTERN;
-    /* a dictionary literal with null patterns, `([one:;four:d])`, parses to (';(!;keys);…) (basics/pattern.md:180) */
-    const ray_t *f = q_count(lhs) == 3 ? ((ray_t **)ray_data((ray_t *)lhs))[1] : NULL;
-    if (h == q_registry_compose_value() && f && f->type == RAY_LIST && q_count(f) == 2 &&
-        ((ray_t **)ray_data((ray_t *)f))[0] == bang) return Q_TARGET_PATTERN;
-    return Q_TARGET_NONE;
+    if (q_eval_apply_is_fn((ray_t *)lhs)) return Q_TARGET_NONE;
+    const ray_t *h = lhs->type == RAY_LIST && q_count(lhs) > 1 ? ((ray_t **)ray_data((ray_t *)lhs))[0] : NULL;
+    if (h && h->type == -RAY_SYM) return Q_TARGET_INDEX;
+    return q_pattern_supported((ray_t *)lhs) ? Q_TARGET_PATTERN : Q_TARGET_NONE;
 }
 
 /* the head test app code run on kdb trees applies, qchk.q:83 `$[101=type e0;20>value e0;e0~(:)]` */
@@ -1257,87 +1245,45 @@ static void sig_name_check(int64_t id, void *ctx) {
     if (q_registry_is_reserved(id) || q_registry_dotq_ext(id)) die_err(QE_ASSIGN);
 }
 
-/* a general list parallel to the signature's slots so far, the generic null on each */
-static ray_t *sig_pats_new(int64_t nslots) {
-    ray_t *pats = ray_list_new(nslots + 1);
-    for (int64_t i = 0; i < nslots; i++) pats = ray_list_append(pats, RAY_NULL_OBJ);
-    return pats;
-}
-
-/* A parenthesised slot, the cursor on its `(`: the same tree an assignment target parses to, appended to *pats.
- * It reads no implicit x/y/z and declares nothing in the enclosing lambda. */
-static void sig_pattern(Parser *p, ray_t **pats, int64_t nslots) {
-    int *xyz = p->xyz;
-    ray_t **globals = p->globals;
+/* A lambda signature `[a;b:`j;(c;d);;…]`, the cursor on its `[`: each slot is a pattern (basics/pattern.md:32), the
+ * tree an assignment target parses to (an indexed name is no slot), an elided slot the null pattern.  Into the parked
+ * *params go the names the arguments are known by, the null symbol on a slot with none (as `{[]}` has), and into
+ * *pats the pattern of every slot that is more than a name (the generic null on the others; NULL while there is
+ * none).  A slot reads no implicit x/y/z, declares nothing in the enclosing lambda, and its leading `:` is a filter,
+ * not a return. */
+static void parse_signature(Parser *p, ray_t **params, ray_t **pats) {
+    int *xyz = p->xyz, depth = p->lambda_depth;
+    ray_t **globals = p->globals, **sig = pend_push();
     p->xyz = NULL;
     p->globals = NULL;
+    p->lambda_depth = 0;
     adv(p);
-    ray_t *pat = parse_paren(p);
+    *sig = parse_E_closed(p, T_RBRACK, "expected ']' after lambda signature");
     p->xyz = xyz;
     p->globals = globals;
-    if (!*pats) *pats = sig_pats_new(nslots);
-    *pats = ray_list_append(*pats, pat);
-    ray_release(pat);
-    pat = ray_list_get(*pats, q_count(*pats) - 1);   /* borrowed from the parked list, so a die below leaks nothing */
-    if (!q_pattern_supported(pat)) q_die("expected parameter name in lambda signature");
-    q_pattern_names(pat, sig_name_check, NULL);
-}
-
-/* A lambda signature `[a;b:`j;(c;d);;…]`, the cursor on its `[`, into the parked *params (a RAY_SYM vector),
- * *ptypes (i64 kdb type nums, 0 = untyped slot; NULL while no slot is typed) and *pats (a slot's list pattern,
- * the generic null on a plain slot; NULL while no slot destructures).  An elided slot is the null pattern and a
- * destructured one binds only its pattern's names: both are named by the null symbol, as `{[]}` is. */
-static void parse_signature(Parser *p, ray_t **params, ray_t **ptypes, ray_t **pats) {
-    adv(p);
+    p->lambda_depth = depth;
+    int64_t n = q_count(*sig), nul = ray_sym_intern_runtime("", 0), plain = 0;
+    if (n > 8) die_err(QE_PARAMS);   /* basics/errors.md: "Too many parameters (8 max)" */
     *params = ray_sym_vec_new(RAY_SYM_W64, 4);
-    int64_t nul = ray_sym_intern_runtime("", 0);
-    if (!at(p, T_RBRACK)) for (;;) {
-        Token *nt = cur(p);
-        int64_t id = nul, nslots = q_count(*params);
-        int typed = nt->kind == T_VERB && sym_name_is(nt->k, ":");
-        int destructured = nt->kind == T_LPAREN;
-        if (destructured) sig_pattern(p, pats, nslots);
-        if (!destructured && !typed && !at(p, T_SEMI) && !at(p, T_RBRACK)) {
-            if (nt->kind != T_NOUN || !sym_is_nameref(nt->k))
-                q_die("expected parameter name in lambda signature");
-            id = nt->k->i64;
-            sig_name_check(id, NULL);
-            adv(p);
-        }
-        if (!destructured && *pats) *pats = ray_list_append(*pats, RAY_NULL_OBJ);
-        *params = ray_vec_append(*params, &id);
-        /* `slot:`c` type annotation (kx type-check pattern, 4.1+): ONE quoted
-         * one-char sym; lowercase = atom (negative kdb type num), uppercase =
-         * list.  Every other spelling — bare identifier (kx's filter slot,
-         * reserved), sym-vector union `j`J, long name `long, unknown char —
-         * dies at DEFINITION so its grammar stays reachable later. */
-        int64_t tnum = 0;
-        if (cur(p)->kind == T_VERB && sym_name_is(cur(p)->k, ":")) {
-            adv(p);
-            Token *tt = cur(p);
-            if (tt->kind == T_NOUN && tt->k && tt->k->type == -RAY_SYM && (tt->k->attrs & Q_ATTR_QUOTED))
-                tnum = q_pattern_type_num(tt->k->i64);
-            if (!tnum) q_die("expected `<typechar> in lambda signature");
-            adv(p);
-        }
-        if (tnum && !*ptypes) {
-            *ptypes = ray_vec_new(RAY_I64, 4);
-            for (int64_t z = 0; z < nslots; z++) {
-                int64_t zero = 0;
-                *ptypes = ray_vec_append(*ptypes, &zero);
-            }
-        }
-        if (*ptypes) *ptypes = ray_vec_append(*ptypes, &tnum);
-        if (!at(p, T_SEMI)) break;
-        adv(p);
+    *pats = ray_list_new(n);
+    for (int64_t i = 0; i < n; i++) {
+        ray_t *slot = ((ray_t **)ray_data(*sig))[i], *pat = slot ? slot : Q_HOLE_OBJ;
+        q_assign_target_t k = slot ? q_parse_assign_target(slot) : Q_TARGET_PATTERN;
+        /* a reserved word binds nowhere (D554a); any other slot that is no pattern is q 5's own 'nyi */
+        if (k != Q_TARGET_NAME && k != Q_TARGET_PATTERN) die_err(q_eval_apply_is_fn(slot) ? QE_ASSIGN : QE_NYI);
+        q_pattern_names(pat, sig_name_check, NULL);
+        ray_t *name = q_pattern_slot_name(pat);
+        int simple = !slot || k == Q_TARGET_NAME;
+        plain += simple;
+        *params = ray_vec_append(*params, name ? &name->i64 : &nul);
+        *pats = ray_list_append(*pats, simple ? RAY_NULL_OBJ : pat);
     }
-    expect(p, T_RBRACK, "expected ']' after lambda signature");
-    if (q_count(*params) > 8) die_err(QE_PARAMS);   /* basics/errors.md: "Too many parameters (8 max)" */
-    /* `{[] ...}` is RANK 1 with an UNNAMEABLE slot: the null symbol is no
-     * variable's name, so a spare argument lands where no body can read it
-     * and `x` stays GLOBAL — default names come with OMITTING the signature
-     * (function-notation.md "Signature").  Owner ruling 2026-08-12. */
-    if (!q_count(*params)) *params = ray_vec_append(*params, &nul);
+    if (plain == n) { ray_release(*pats); *pats = NULL; }
+    /* `{[] ...}` is RANK 1 with an UNNAMEABLE slot: the null symbol is no variable's name, so `x` stays GLOBAL —
+     * default names come with OMITTING the signature (function-notation.md "Signature").  Owner ruling 2026-08-12. */
+    if (!n) *params = ray_vec_append(*params, &nul);
+    ray_release(*sig);
+    pend_pop();
 }
 
 /* a destructured slot's names are locals before the first statement, as a parameter is: `a::` writes the local */
@@ -1356,8 +1302,8 @@ static void sig_local(int64_t id, void *ctx) {
 static ray_t *parse_lambda(Parser *p) {
     int lb_start = cur(p)->start, mark = g_pos.n;
     adv(p);
-    ray_t **params = pend_push(), **ptypes = pend_push(), **pats = pend_push(), **body = pend_push();
-    if (at(p, T_LBRACK)) parse_signature(p, params, ptypes, pats);
+    ray_t **params = pend_push(), **pats = pend_push(), **body = pend_push();
+    if (at(p, T_LBRACK)) parse_signature(p, params, pats);
     int mine[3] = { 0, 0, 0 };
     int *saved = p->xyz;
     ray_t **saved_globals = p->globals, *saved_params = p->params, **globals = pend_push();
@@ -1398,7 +1344,7 @@ static ray_t *parse_lambda(Parser *p) {
     int64_t *span = (int64_t *)ray_data(*spans);
     for (int64_t i = 1; i < q_count(*spans); i++) span[i] -= lb_start;
     ray_t *pos = pos_take(mark, lb_start);
-    ray_t *fn = q_eval_apply_lambda_new(*params, bs, bn, src, *ptypes, *pats, pos, *spans);
+    ray_t *fn = q_eval_apply_lambda_new(*params, bs, bn, src, *pats, pos, *spans);
     ray_release(pos);
     /* ref/value.md `f`/`l`: the lambda's origin is where it is PARSED — the loading script's
      * file, and the line its `{` sits on (a multi-line statement's inner lambda has its own) */
@@ -1414,9 +1360,8 @@ static ray_t *parse_lambda(Parser *p) {
     ray_release(*globals);
     ray_release(*body);
     ray_release(*pats);
-    ray_release(*ptypes);
     ray_release(*params);
-    pend_pop(); pend_pop(); pend_pop(); pend_pop(); pend_pop();
+    pend_pop(); pend_pop(); pend_pop(); pend_pop();
     return fn;
 }
 
@@ -1815,14 +1760,11 @@ static P parse_e_body(Parser *p, QCtx ctx) {
      * reaches here with a leading `:` (its lhs noun is consumed first), and
      * `::` is len 2.  Emits (":";expr): kdb display shows lambdas verbatim, so
      * no parse row pins it.  A LONE `:` (next token closes the expression) is
-     * the assign-verb OPERAND (`{@[x;1;:;"Z"]}`, ref/amend.md). */
+     * the assign-verb OPERAND (`{@[x;1;:;"Z"]}`, ref/amend.md), and `:[v;p1;r1;…;rd]` applies it: the pattern
+     * conditional (basics/pattern.md:42). */
     if (p->lambda_depth > 0 && st->kind == T_VERB && st->len == 1 && p->src[st->start] == ':' &&
-        nk != T_SEMI && nk != T_RBRACK && nk != T_RPAREN && nk != T_RBRACE) {
-        /* `:[v;p1;r1;…;rd]` is the pattern conditional (basics/pattern.md:42), deferred by owner ruling
-         * 2026-11-07: refused, never read as a return of the expression block `[…]`, which answers its last item */
-        if (nk == T_LBRACK) die_err(QE_NYI);
+        nk != T_SEMI && nk != T_RBRACK && nk != T_RPAREN && nk != T_RBRACE && nk != T_LBRACK)
         return char_head_node(p, ctx, ':');
-    }
     /* Signal `'expr` (ref/signal.md): a bare `'` adverb at expression start
      * that is NOT the compose form `'[f;g]`.  Emits ("'";expr) — a char-atom
      * head distinct from the each-adverb value (f' -> (';`f)); Signal "is
@@ -1914,7 +1856,7 @@ static void assign_check(Parser *p, ray_t *lhs, ray_t *verb, int at) {
         (k == Q_TARGET_NAME && colon && p->lambda_depth > 0 && q_registry_is_reserved(lhs->i64)))
         die_err(QE_ASSIGN);
     if (k == Q_TARGET_NAME) global_local_check(p, lhs->i64, verb, at);
-    else if (sym_name_is(verb, ":") && q_pattern_supported(lhs))
+    else if (sym_name_is(verb, ":"))
         q_pattern_names(lhs, pattern_local_check, &(pattern_check_t){ p, verb, at });
 }
 
@@ -2734,9 +2676,8 @@ int q_parse_is_assign(const ray_t *cast) {
     }
     ray_t *h = e[0];
     q_assign_head_t asg = q_count(ast) == 3 ? q_parse_assign_head(h, NULL, NULL) : Q_HEAD_NONE;
-    /* every target is silent, an indexed `name[i;…]:v` and a `:` pattern too — kdb console (basics/pattern.md:14-20) */
-    q_assign_target_t k = asg ? q_parse_assign_target(e[1]) : Q_TARGET_NONE;
-    return k == Q_TARGET_NAME || k == Q_TARGET_INDEX || (k == Q_TARGET_PATTERN && asg != Q_HEAD_GLOBAL);
+    /* every target is silent, an indexed `name[i;…]:v` and a pattern too — kdb console (basics/pattern.md:14-20) */
+    return asg && q_parse_assign_target(e[1]) != Q_TARGET_NONE;
 }
 
 const char *q_parse_die_msg(void) { return g_die_msg; }
