@@ -101,20 +101,18 @@ qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
 process:{[r] sum not r[`status] in `pass`kfail`skip};
 
 / Child q processes, plain q over kx's `\q`: .pkg.start runs a script in a child of this q, .pkg.stop ends it.
-waitMs:10000; / the budget, in milliseconds, for a child to write its port and to be gone once stopped
+waitMs:10000; / the budget, in milliseconds, for a child to write its port, and for one that failed to start to exit
 
 / The child's bootstrap, written into its temp dir by start: a file under q/ would run in every project load.  It
 / writes its port before loading the script, so the parent's hopen blocks until the child serves; the last line
-/ marks the port file whole, as plain q has no rename.  The script's .z.po/.z.pc/.z.exit are wrapped once it has
-/ loaded: the first connection is the parent's, and only its close ends the child, so a server's clients come and go.
+/ marks the port file whole, as plain q has no rename.  The script's .z.po/.z.pc are wrapped once it has loaded:
+/ the first connection is the parent's, and only its close ends the child, so a server's clients come and go.
 i.boot:("{[dir;script] f:{hsym `$x,\"/\",y}[dir];";
     " system \"1 \",1_string f\"out.txt\"; system \"2 \",1_string f\"err.txt\";";
-    " .z.exit:{[m;c] m 0: enlist string c}[f\"exited.txt\"];";
     " if[0=system \"p\"; system \"p 0W\"];";
     " f[\"port.txt\"] 0: (string system \"p\"; string .z.i; \"ready\");";
     " if[count script; @[system; \"l \",script; {-2 \"'\",x; exit 1}]];";
     " g:{@[value; x; {[e] {[h]}}]};";
-    " .z.exit:{[e;m;c] e c; m 0: enlist string c}[g`.z.exit; f\"exited.txt\"];";
     " .z.po:{[po;pc;p] .z.po:po; .z.pc:{[pc;p;h] if[h=p; exit 0]; pc h}[pc;p]; po p}[g`.z.po; g`.z.pc];}");
 
 / the children started and not yet stopped; a reload of this file keeps them
@@ -129,12 +127,10 @@ i.waitFor:{[f;args] t:.z.p+"n"$1e6*.pkg.waitMs;
 
 i.file:{[dir;name] hsym `$(1_string dir),"/",name};
 
-i.exited:{[dir] -11h=type key .pkg.i.file[dir;"exited.txt"]};
-
-/ Wait until a child has run its .z.exit.  Only past the budget is its port probed, for a child that died without
-/ one: a probe of a live child would show its .z.po and .z.pc a connection of the parent's.
-i.ended:{[dir;port] if[not .[.pkg.i.waitFor; (.pkg.i.exited; enlist dir); 0b];
-    if[@[{hclose hopen x; 1b}; port; 0b]; '"pkg: the child on port ",string[port]," has not exited"]]};
+/ Wait until a child that failed to start has gone: its port refuses.  A child writes nothing into its temp dir as
+/ it exits, since stop removes that dir without waiting and a late write would recreate it.
+i.ended:{[port] if[not .[.pkg.i.waitFor; ({[p] @[{hclose hopen (hsym `$"::",string x; 100); 0b}; p; 1b]}; enlist port); 0b];
+    '"pkg: the child on port ",string[port]," has not exited"]};
 
 / a Windows child still holds its files a moment after it exits, so the remove is retried
 i.rm:{[dir] .pkg.i.waitFor[{.fs.rmtree x; 1b}; enlist dir]};
@@ -175,24 +171,24 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
     h:@[hopen; port; 0Ni];
-    if[null h; .pkg.i.ended[dir;port]; e:{x where "'"=first each x} read0 .pkg.i.file[dir;"err.txt"];
+    if[null h; .pkg.i.ended port; e:{x where "'"=first each x} read0 .pkg.i.file[dir;"err.txt"];
         .pkg.i.rm dir; '"start: ",$[count e; 1_first e; "the child exited"]];
     / a row holding this handle is a child whose handle was closed by hand, so it has exited
     if[h in exec handle from .pkg.i.handles; .pkg.i.rm .pkg.i.handles[h;`dir]];
     `.pkg.i.handles upsert (h; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
     h};
 
-/ Stop a child: send it exit, close its handle and remove its temp dir, without waiting for it to exit (test tooling:
-/ a child that lingers dies with its parent's handle).  A child whose
-/ handle was closed by hand has exited, and its handle number may name another connection by now, so it is left alone.
+/ Stop a child: send it exit, close its handle and remove its temp dir, without waiting (test tooling).  Closing the
+/ handle is what ends a Windows child reliably.  A handle closed by hand and reused by another connection before the
+/ stop would be closed too: accepted, as tests do not do that.
 / @param h (int or ::) a handle .pkg.start answered, or :: for every child still running
 / @return the handles stopped
 stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     if[not h in exec handle from .pkg.i.handles; '"stop: not a child: ",string h];
     c:.pkg.i.handles h;
     delete from `.pkg.i.handles where handle=h;
-    / exit goes first, for a child whose .z.pc was replaced; only to its own pid, as the handle number may be reused
-    if[not .pkg.i.exited c`dir; @[{[h;p] neg[h]({if[.z.i=x; exit 0]}; p); neg[h][]}[;c`pid]; h; ::]; @[hclose; h; ::]];
+    @[{[h;p] neg[h]({if[.z.i=x; exit 0]}; p); neg[h][]}[;c`pid]; h; ::];
+    @[hclose; h; ::];
     .pkg.i.rm c`dir;
     h};
 
