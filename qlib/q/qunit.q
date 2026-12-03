@@ -104,6 +104,7 @@ assertEquals:{ [actual; expected; msg]
 eq:{[actual; expected] assertEquals[actual; expected; ""]};
 true:{[actual] assertTrue[actual; ""]};
 err:{[f; x] assertError[f; x; ""]};
+throws:{[f; x; e] assertThrows[f; x; e; ""]};
 
 // Assert that actual and expected values are almost equal i.e. that floating types 8/9h are within a small specified difference.
 // @param actual An object representing the actual result value
