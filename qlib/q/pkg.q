@@ -102,9 +102,12 @@ process:{[r] sum not r[`status] in `pass`kfail`skip};
 
 / Child q processes, plain q over kx's `\q`: .pkg.start runs a script in a child of this q, .pkg.stop ends it.
 waitMs:10000; / the budget, in milliseconds, for a child to write its port, and for one that failed to start to exit
+/ the budget, in milliseconds, for a started child to load its script and answer its parent's hopen: a load can take
+/ seconds (a TorQ boot), and a hopen given no timeout gives up after 5s
+startMs:60000;
 
 / The child's bootstrap, written into its temp dir by start: a file under q/ would run in every project load.  It
-/ writes its port before loading the script, so the parent's hopen blocks until the child serves; the last line
+/ writes its port before loading the script, so the parent's hopen waits, up to startMs, until it serves; the last line
 / marks the port file whole, as plain q has no rename.  The script's .z.po/.z.pc are wrapped once it has loaded:
 / the first connection is the parent's, and only its close ends the child, so a server's clients come and go.
 i.boot:("{[dir;script] f:{hsym `$x,\"/\",y}[dir];";
@@ -159,7 +162,8 @@ i.mode:{[a] a,$[@[{99h=type value x}; `.pq; 0b]; $[1b~@[system; "classic"; 0b]; 
 / @param args (string list) the child's .z.x and flags, one string each and none holding a space; or a dict of
 /   args and env, env a dict of environment variable to string, set for the child only
 / @return the handle, a key of .pkg.i.handles: port, pid, the temp dir and the out and err files
-/ @throws start: <error> when the script fails to load, the error the child wrote to its err file
+/ @throws start: <error> when the script fails to load, the error the child wrote to its err file; else that the child
+/   exited, or did not answer within startMs, with its last 3 stderr and stdout lines and its temp dir, kept
 start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`args]!enlist args];
     dir:hsym `$.fs.mkdtemp[];
     / `\1` and `\2` take one token, and sh and cmd read the rest even inside quotes
@@ -170,9 +174,12 @@ start:{[script;args] o:(`args`env!(();()!())),$[99h=type args; args; enlist[`arg
         {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
-    h:@[hopen; port; 0Ni];
-    if[null h; .pkg.i.ended port; e:{x where "'"=first each x} read0 .pkg.i.file[dir;"err.txt"];
-        .pkg.i.rm dir; '"start: ",$[count e; 1_first e; "the child exited"]];
+    t:.z.p; h:@[hopen; (hsym `$"::",string port; .pkg.startMs); 0Ni];
+    if[null h; late:.pkg.startMs<=(`long$.z.p-t)%1e6; if[not late; .pkg.i.ended port];
+        o:{read0 .pkg.i.file[x;y]}[dir] each ("err.txt";"out.txt"); e:{x where "'"=first each x} o 0;
+        if[count e; .pkg.i.rm dir; '"start: ",1_first e];
+        '"start: ",$[late; "the child (pid ",r[1],") did not answer in ",string[.pkg.startMs],"ms"; "the child exited"],
+            "; its last stderr, then stdout: ",(" | " sv raze {neg[3&count x]#x} each o),"; its files: ",1_string dir];
     / a row holding this handle is a child whose handle was closed by hand, so it has exited
     if[h in exec handle from .pkg.i.handles; .pkg.i.rm .pkg.i.handles[h;`dir]];
     `.pkg.i.handles upsert (h; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
