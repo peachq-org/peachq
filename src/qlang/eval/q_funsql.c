@@ -35,6 +35,11 @@ static int is_empty_gen(ray_t* v) {
     return v && ((v->type == RAY_LIST && q_count(v) == 0) || RAY_IS_NULL(v));
 }
 
+/* no Where: any empty list, of any type (q 5, q-lint correctness.cases:1134) */
+static int no_where(ray_t* c) {
+    return !c || RAY_IS_NULL(c) || (q_type_is_iter(c) && c->type != RAY_TABLE && q_count(c) == 0);
+}
+
 static int is_bool_atom(ray_t* v, int truth) {
     return v && q_type_is_bool(v) && (v->b8 != 0) == truth;
 }
@@ -396,6 +401,7 @@ static ray_t* phrase_eval(ray_t* tree, ray_t* t, ray_t* idx) {
 
 /* idx[where r] — the one refinement step every constraint ends in.  Consumes r. */
 static ray_t* where_refine(ray_t* idx, ray_t* r) {
+    if (r && q_type_is_bool(r)) r = conform_col(r, q_count(idx));   /* a boolean atom keeps every row or none (q 5) */
     ray_t* w = (r && !RAY_IS_ERR(r)) ? q_where_wrap(r) : r;
     if (r && w != r) ray_release(r);
     ray_t* nidx = (w && !RAY_IS_ERR(w)) ? gather(idx, w) : w;
@@ -606,8 +612,7 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
  * enlist) is that many bare-column constraints. NULL idx is the whole
  * source, materialized only if a predicate or the result needs it. */
 static ray_t* where_fold(ray_t* c, ray_t* t) {
-    if (!c || is_empty_gen(c) || (ray_is_vec(c) && q_count(c) == 0))
-        return til_count(t);
+    if (no_where(c)) return til_count(t);
     if (c->type != RAY_LIST && c->type != RAY_SYM) return q_err(QE_TYPE);
     ray_t* idx = NULL;
     int64_t n = q_count(c);
@@ -1369,9 +1374,9 @@ static ray_t* by_exec_vec(ray_t* a, ray_t* t, ray_t* idx) {
 static ray_t* sort_idx(ray_t* spec, ray_t* t, ray_t* idx) {
     ray_t** e = (spec && spec->type == RAY_LIST && q_count(spec) == 2)
                     ? (ray_t**)ray_data(spec) : NULL;
-    if (!e || !e[0] || !e[1]) {
+    if (!e || !e[0] || !e[1]) {                 /* no (g;cn) pair: q 5 'length (q-lint refusals.cases:2609) */
         ray_release(idx);
-        return q_err(QE_TYPE);
+        return q_err(QE_LENGTH);
     }
     ray_t* col = phrase_eval(e[1], t, idx);
     if (!col || RAY_IS_ERR(col)) { ray_release(idx); return col ? col : q_err(QE_TYPE); }
@@ -2182,7 +2187,7 @@ static ray_t* update_table(ray_t* a, ray_t* b, ray_t* t, ray_t* idx) {
  * dict-join right-override d,a-evaluated (ref/update.md; by -> 'type 4.1) */
 static ray_t* update_dict(ray_t* a, ray_t* b, ray_t* c, ray_t* d) {
     if (!(is_bool_atom(b, 0) || is_empty_gen(b))) return q_err(QE_TYPE);
-    if (!is_empty_gen(c)) return q_err(QE_NYI);
+    if (!no_where(c)) return q_err(QE_NYI);
     ray_t* idx = til_count(d);
     if (RAY_IS_ERR(idx)) return idx;
     ray_t* vals = sel_cols(ray_dict_vals(a), d, idx, 0);
@@ -2237,7 +2242,7 @@ static ray_t* bang_qsql(ray_t** args) {
     if (tslot && tslot->type == -RAY_SYM) {
         name = tslot->i64;
         if (q_env_writable(name) != RAY_OK) return q_env_err(RAY_ERR_NOUPDATE);
-        if ((is_symvec(a) || is_empty_gen(a)) && is_empty_gen(c) && q_env_ns_exists(name)) {
+        if ((is_symvec(a) || is_empty_gen(a)) && no_where(c) && q_env_ns_exists(name)) {
             ray_t* names = q_count(a) > 0 ? a : q_key_name(name);   /* no names: every member (ref/delete.md:122) */
             if (RAY_IS_ERR(names)) return names;
             ray_t* e = expunge_ns(name, names);
@@ -2282,7 +2287,7 @@ static ray_t* bang_qsql(ray_t** args) {
     int64_t nk = 0;                 /* keyed source: re-key the result */
     if (q_type_is_dict(src) && !q_type_is_keyed(src)) {
         if (q_type_is_dict(a))      r = update_dict(a, b, c, src);
-        else if ((is_symvec(a) || is_empty_gen(a)) && is_empty_gen(c)) r = dict_drop_keys(a, src);
+        else if ((is_symvec(a) || is_empty_gen(a)) && no_where(c)) r = dict_drop_keys(a, src);
         else                        r = q_err(QE_NYI);
     } else {
         ray_t* t = src;
@@ -2296,7 +2301,7 @@ static ray_t* bang_qsql(ray_t** args) {
             ray_release(src);
             return q_err(QE_TYPE);
         }
-        if (is_symvec(a) && q_count(a) > 0 && is_empty_gen(c)) {
+        if (is_symvec(a) && q_count(a) > 0 && no_where(c)) {
             r = entries_verb(a, t, 1);              /* law 18: cols ≡ a _ t */
             /* a table stripped of EVERY column has no domain (an emptied dict does) */
             if (r && !RAY_IS_ERR(r) && ray_table_ncols(r) == 0) {
