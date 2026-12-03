@@ -7,7 +7,7 @@
  * The lifecycle rule (ARCHITECTURE.md 2026-09-16): a u/g/p letter exists only
  * with its index on the same block — attr_build mints one, and a kx p# column file's
  * waits for its own (q_attr_parted_pending); `s` needs no index, so a caller may vouch for it.
- * Design: docs/attributes-status.md. */
+ * Design: git show ed7a27283:docs/attributes-status.md. */
 #define _POSIX_C_SOURCE 200809L
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h" /* the split's shared surface — brings qlang/q_registry.h + qlang/q_ops.h */
@@ -191,7 +191,7 @@ static bool u_nulls_ok(ray_t* r, int64_t nx) {
     return true;
 }
 
-/* THE append-retention law (set-attribute.md:31-32, :94; the table in docs/attributes-status.md): s kept iff the
+/* THE append-retention law (set-attribute.md:31-32, :94; the lifecycle rule in docs/attributes-architecture.md): s kept iff the
  * tail from x's LAST item is non-descending; u/g kept iff the index EXTENDS over the new rows (a u repeat drops
  * the letter, no error); p dropped.  Stated over x's letter, length and DETACHED block (idx, owned, consumed —
  * NULL when nothing could be kept), not x itself, so an append that grew x IN PLACE applies it too (x's own
