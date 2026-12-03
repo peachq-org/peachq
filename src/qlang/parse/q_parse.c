@@ -704,7 +704,8 @@ static int qtok_is_join_comma(const Token *tk);              /* dyadic bare `,` 
 
 static ray_t *parse_E(Parser *p, ray_t **spans);
 static P       parse_e(Parser *p, QCtx ctx);
-static P       parse_e_body(Parser *p, QCtx ctx);
+static P       parse_e_at(Parser *p, QCtx ctx, int head);
+static P       parse_e_body(Parser *p, QCtx ctx, int head);
 static P       parse_e_from(Parser *p, P t, QCtx ctx);
 static P       parse_e_from_body(Parser *p, P t, QCtx ctx);
 static P       parse_term(Parser *p, QCtx ctx);
@@ -825,14 +826,15 @@ static int qtok_is_join_comma(const Token *tk) {
  * A table literal and a qSQL clause name a column the same two ways: written
  * `name:expr`, or a bare name-ref lending its own spelling (syntax.md:218). */
 
-/* The (:;name;expr) node.  Rejects `::`, `+:` (an assign-through head) and a QUOTED
- * lhs, so ``(`a:1)`` is not a binding. */
+/* The (:;name;expr) node, or (:;name) binding nothing (`([one:;four:d])`, basics/pattern.md:183).  Rejects `::`,
+ * `+:` (an assign-through head) and a QUOTED lhs, so ``(`a:1)`` is not a binding. */
 static int binding_node(ray_t *x, ray_t **name, ray_t **val) {
-    if (!x || x->type != RAY_LIST || q_count(x) != 3) return 0;
+    int64_t n = x && x->type == RAY_LIST ? q_count(x) : 0;
+    if (n != 2 && n != 3) return 0;
     ray_t **e = (ray_t **)ray_data(x);
     if (q_parse_assign_head(e[0], NULL, NULL) != Q_HEAD_ASSIGN || !sym_is_nameref(e[1])) return 0;
     if (name) *name = e[1];
-    if (val)  *val  = e[2];
+    if (val)  *val  = n == 3 ? e[2] : Q_HOLE_OBJ;
     return 1;
 }
 
@@ -1076,8 +1078,8 @@ static ray_t *keyword_constant(ray_t *v) {
     return noun_tree_value(v);
 }
 
-/* what follows token i makes the name before it the TARGET of an assignment (`k:`, `k+:`, `k[i]:`, `k::y`); a
- * `k::` with nothing after is a train tail, spaced or glued */
+/* what follows token i makes the name before it the TARGET of an assignment (`k:y`, `k+:y`, `k[i]:y`, `k::y`);
+ * with nothing after, the verb is applied to k instead (parse_infix) */
 static int assign_target_at(Parser *p, int i) {
     while (i < p->t.n && p->t.t[i].kind == T_LBRACK)
         for (int depth = 0; i < p->t.n; ) {
@@ -1087,11 +1089,9 @@ static int assign_target_at(Parser *p, int i) {
         }
     if (i >= p->t.n || p->t.t[i].kind != T_VERB) return 0;
     Token *t = &p->t.t[i];
-    if (sym_name_is(t->k, "::")) {
-        TKind after = i + 1 < p->t.n ? p->t.t[i + 1].kind : T_EOF;
-        return after != T_EOF && after != T_SEMI && after != T_RPAREN && after != T_RBRACK && after != T_RBRACE;
-    }
-    return sym_name_is(t->k, ":") || verb_marked(t->k);
+    if (!sym_name_is(t->k, "::") && !sym_name_is(t->k, ":") && !verb_marked(t->k)) return 0;
+    TKind after = i + 1 < p->t.n ? p->t.t[i + 1].kind : T_EOF;
+    return after != T_EOF && after != T_SEMI && after != T_RPAREN && after != T_RBRACK && after != T_RBRACE;
 }
 
 /* `k::y` with no index is a global write, which binds a keyword's root slot (owner ruling 2026-11-08) */
@@ -1712,14 +1712,19 @@ static P parse_term(Parser *p, QCtx ctx) {
 }
 
 /* The two charged wrappers: every recursion cycle in the descent crosses
- * parse_E, parse_e or parse_e_from, so charging these three bounds them all.
+ * parse_E, parse_e_at or parse_e_from, so charging these three bounds them all.
  * die_err longjmps to the entry point's setjmp, which abandons the whole Parser —
  * an unwound-past decrement is unreachable, so no cleanup handler is needed. */
-static P parse_e(Parser *p, QCtx ctx) {
+static P parse_e_at(Parser *p, QCtx ctx, int head) {
     if (++p->depth > Q_PARSE_MAX_DEPTH) die_err(QE_LIMIT);
-    P r = parse_e_body(p, ctx);
+    P r = parse_e_body(p, ctx, head);
     p->depth--;
     return r;
+}
+
+/* an expression from its head: a statement, a paren, a bracket slot, a qSQL phrase */
+static P parse_e(Parser *p, QCtx ctx) {
+    return parse_e_at(p, ctx, 1);
 }
 
 /* t stays parked until parse_e_from_body has parsed what stands right of it */
@@ -1731,30 +1736,28 @@ static P parse_e_from(Parser *p, P t, QCtx ctx) {
     return r;
 }
 
-/* (c; expr) for the syntax word c at expression start — a char-atom head, NOT a verb or `.q` entry */
-static P char_head_node(Parser *p, QCtx ctx, char c) {
+/* (head; expr) for a syntax word at expression start: the char atom c, no verb and no `.q` entry, or with no c the
+ * identity */
+static P head_node(Parser *p, QCtx ctx, char c) {
     int start = cur(p)->start;
     adv(p);
     P e = parse_e(p, ctx);
-    ray_t *xs[2] = { ray_char(c), (e.role != R_NONE && e.v) ? e.v : RAY_NULL_OBJ };
+    ray_t *xs[2] = { c ? ray_char(c) : RAY_NULL_OBJ, (e.role != R_NONE && e.v) ? e.v : RAY_NULL_OBJ };
     ray_t *node = q_list(xs, 2);
     pos_note(node, start);
     return (P){ R_NOUN, node, 0, 0, start };
 }
 
-static P parse_e_body(Parser *p, QCtx ctx) {
+/* `:expr` at the head of an expression is the return (basics/function-notation.md § Explicit return), the one place
+ * `:` is not the assign verb: (":";expr) in a lambda, kdb showing lambdas verbatim, and (::;expr) outside one
+ * (test/q/parse/cases.tsv:99).  With nothing to return (`{@[x;1;:;"Z"]}`), with brackets (`:[a;b]`,
+ * ref/assign.md:103) or under an iterator (`:/`) it is the verb, and right of a verb a glyph as any other is. */
+static P parse_e_body(Parser *p, QCtx ctx, int head) {
     Token *st = cur(p);
     TKind nk = peek(p);
-    /* Lambda-body early return `:expr` (basics/function-notation.md): a bare
-     * `:` at expression START inside a lambda body.  Infix assignment never
-     * reaches here with a leading `:` (its lhs noun is consumed first), and
-     * `::` is len 2.  Emits (":";expr): kdb display shows lambdas verbatim, so
-     * no parse row pins it.  A LONE `:` (next token closes the expression) is
-     * the assign-verb OPERAND (`{@[x;1;:;"Z"]}`, ref/amend.md), and `:[v;p1;r1;…;rd]` applies it: the pattern
-     * conditional (basics/pattern.md:42). */
-    if (p->lambda_depth > 0 && st->kind == T_VERB && st->len == 1 && p->src[st->start] == ':' &&
-        nk != T_SEMI && nk != T_RBRACK && nk != T_RPAREN && nk != T_RBRACE && nk != T_LBRACK)
-        return char_head_node(p, ctx, ':');
+    if (head && st->kind == T_VERB && st->len == 1 && p->src[st->start] == ':' && nk != T_SEMI && nk != T_RBRACK &&
+        nk != T_RPAREN && nk != T_RBRACE && nk != T_LBRACK && nk != T_ADVERB && nk != T_EOF)
+        return head_node(p, ctx, p->lambda_depth > 0 ? ':' : 0);
     /* Signal `'expr` (ref/signal.md): a bare `'` adverb at expression start
      * that is NOT the compose form `'[f;g]`.  Emits ("'";expr) — a char-atom
      * head distinct from the each-adverb value (f' -> (';`f)); Signal "is
@@ -1763,21 +1766,20 @@ static P parse_e_body(Parser *p, QCtx ctx) {
     if (st->kind == T_ADVERB && st->len == 1 && p->src[st->start] == '\'' &&
         nk != T_LBRACK && nk != T_SEMI && nk != T_RPAREN &&
         nk != T_RBRACK && nk != T_RBRACE && nk != T_EOF)
-        return char_head_node(p, ctx, '\'');
+        return head_node(p, ctx, '\'');
     /* A k-unary glyph applied to a juxtaposed operand is k, NOT q — q spells
      * the monadic with its keyword (first, flip, count, …), the glyph wrapped
      * ((,)2, (,/)x) or bracketed (,/[x]).  Owner rulings 2026-07-30 (the colon
      * form `*:1 2 3`) and 2026-08-11 (the bare form `,2`, the derived `,/x`,
      * and verb operands `+ -`): reject at PARSE, so no tree ever exists.  The
      * SHAPE test covers every glyph — the leak was uniform, inherited from the
-     * kparser port — never a glyph list.  Excluded by shape: `:`-first
-     * spellings (assignment / early return / `::`), digit-colon verbs (`0:`),
+     * kparser port — never a glyph list.  Excluded by shape: `::`, digit-colon verbs (`0:`),
      * two-glyph comparisons (`<=`), and every non-operand next token past the
      * adverb run, which keeps `+:` alone, `f:+/`, `,/[x]`, slots, postfix and
      * the parenthesised values intact. */
-    if (st->kind == T_VERB && p->src[st->start] != ':') {
+    if (st->kind == T_VERB) {
         int gf = glyph_form(p->src + st->start, (size_t)st->len);
-        if (gf == GF_ONE || gf == GF_MARKED) {
+        if (gf == GF_ONE || (gf == GF_MARKED && p->src[st->start] != ':')) {
             int j = p->pos + 1;
             while (j < p->t.n && p->t.t[j].kind == T_ADVERB) j++;
             TKind ak = (j < p->t.n) ? p->t.t[j].kind : T_EOF;
@@ -1854,17 +1856,19 @@ static void assign_check(Parser *p, ray_t *lhs, ray_t *verb, int at) {
  * (parse_e_from); u, then e, are parked beside it until the assignment checks have passed. */
 static P parse_infix(Parser *p, P t, P u, QCtx ctx) {
     park(u.v);
-    P e = parse_e(p, ctx);
+    P e = parse_e_at(p, ctx, 0);
     park(e.v);
     int assign = verb_marked(u.v) || sym_name_is(u.v, ":") || sym_name_is(u.v, "::");
-    if (assign && (e.v || !sym_name_is(u.v, "::"))) assign_check(p, t.v, u.v, t.at);
+    if (assign && e.v) assign_check(p, t.v, u.v, t.at);
     pend_pop();
     pend_pop();
     pend_pop();
     /* postfix form (`1+`, `-15!`): the missing rhs is the projection HOLE, as a bracket elision's is — an
-     * explicit `::` operand is the identity VALUE.  A `g ::` with nothing to assign, spaced or glued, is the train
-     * tail (::;g) (funq/ml.q `hdist:sum (<>)::`), a composition keeping g's rank (ref/compose.md:23). */
-    if (!e.v && sym_name_is(u.v, "::")) {
+     * explicit `::` operand is the identity VALUE.  An assign verb with nothing to assign is applied to what stands
+     * left of it, (::;g) (,:;g) (:;g), spaced or glued (q 4.1 `parse "count:"`, q_ls q_oracle.q:302; q 5 defines
+     * `{count,:;1}`, q-lint names.cases:354): a train tail (funq/ml.q `hdist:sum (<>)::`) keeping g's rank
+     * (ref/compose.md:23). */
+    if (!e.v && assign) {
         ray_t *xs[2] = { embed_sym(u.v, Q_DYADIC), embed_sym(embed_sym(t.v, Q_MONADIC), Q_DYADIC) };
         ray_t *r = q_list(xs, 2);
         if (r && !RAY_IS_ERR(r)) r->attrs |= Q_ATTR_POSTFIX;
@@ -1885,22 +1889,16 @@ static P parse_infix(Parser *p, P t, P u, QCtx ctx) {
 
 /* `t e`: t applied to the expression e right of it (juxtaposition) */
 static P parse_juxt(P t, P e) {
-    /* `:` at prefix position respells to the generic `::` ((::;5) for ":5") —
-     * assignment syntax, not a manifest verb, so the k-unary law does not
-     * govern it.  Any OTHER bare glyph reaching here bypassed the
-     * expression-start check (`count - 5` — the `-` never stands at expression
-     * start): same law, same refusal. */
+    /* a bare glyph reaching here bypassed the expression-start check (`count - 5`, `x+ :y` — neither glyph stands
+     * at expression start): same law, same refusal */
     ray_t *s = t.role == R_VERB ? nameref_str(t.v) : NULL;
     if (s && glyph_form(ray_str_ptr(s), ray_str_len(s)) == GF_ONE) {
         char g = ray_str_ptr(s)[0];
         ray_release(t.v);
-        if (g != ':') {
-            ray_release(s);
-            ray_release(e.v);
-            g_die_at = t.at;
-            die_signal(QE_NAME, &g, 1);
-        }
-        t.v = RAY_NULL_OBJ;
+        ray_release(s);
+        ray_release(e.v);
+        g_die_at = t.at;
+        die_signal(QE_NAME, &g, 1);
     }
     ray_release(s);
     /* A derived FUNCTION has no prefix-juxtaposed form in q, whatever its
@@ -1958,14 +1956,13 @@ static P parse_e_from_body(Parser *p, P t, QCtx ctx) {
     if (u.role == R_NONE) {
         pend_pop();
         /* a LONE glyph is the bare-verb VALUE: the dyadic row, a suffixed-colon marker (`#:`) selecting the monad, a
-         * bare `:` the assign verb (`@[x;i;:;y]`; the assignment syntax sym never stands alone) and `::` the identity
-         * value.  Every expression end — `(+)`, slots, statements, lambda bodies, an assignment rhs — arrives here, so
-         * this is the ONE site beside the bracket head and adverb root.  Written as a verb, the value is a train tail
+         * bare `:` the assign verb (`@[x;i;:;y]`) and `::` the identity value.  Every expression end — `(+)`, slots,
+         * statements, lambda bodies, an assignment rhs — arrives here, so this is the ONE site beside the bracket
+         * head and adverb root.  Written as a verb, the value is a train tail
          * (`0|+`, `-2_(1_)\`); a lambda or a prefix keyword there is a noun. */
         if (t.role == R_VERB && sym_glyph_form(t.v) != GF_NONE) {
-            int assign = sym_name_is(t.v, ":");
             ray_t *v = embed_sym(t.v, Q_DYADIC);
-            return (P){ R_NOUN, v, !assign && v->type != -RAY_SYM && v != RAY_NULL_OBJ, 0, t.at };
+            return (P){ R_NOUN, v, v->type != -RAY_SYM && v != RAY_NULL_OBJ, 0, t.at };
         }
         if (t.role == R_VERB && t.v && t.v->type == RAY_LIST) t.train = 1;
         /* an infix name standing last is written as a verb too, so `-8!union` composes as `-8!~` does */
