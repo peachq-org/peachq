@@ -305,13 +305,13 @@
 / one expression; a projection's elided argument is no expression
 / @ignore
 .pq.i.rs:{[cl;dep;env;x]
-  t:.Q.c.lty x;
+  t:type x;
   if[-11h=t; :.pq.i.rname[cl;dep;env;x]];
   if[(not t in 0 11h) or 2>count x; :x];
   if[any (x 0)~/:(:;::); '`unpush];
   if[.pq.i.sel x; :.pq.i.rsub[cl;dep;env;x]];
   n:$[11h=t;.z.s[cl;dep;env] each x;@[x;where 101h<>type each x;.z.s[cl;dep;env]]];
-  if[not (.Q.c.lty n) in 0 11h; '`unpush];
+  if[not (type n) in 0 11h; '`unpush];
   n};
 
 / A nested select's table is read first, once, so its names are resolved against its own columns.
@@ -327,7 +327,7 @@
 / where q runs them, so they count as reading one.
 / @ignore
 .pq.i.free:{[x]
-  t:.Q.c.lty x; if[-11h=t; :null x]; if[(not t in 0 11h) or 2>count x; :1b]; if[.pq.i.sel x; :1b];
+  t:type x; if[-11h=t; :null x]; if[(not t in 0 11h) or 2>count x; :1b]; if[.pq.i.sel x; :1b];
   a:x 1; a:$[(0h=type a) and 1=count a;first a;a];
   $[(any (x 0)~/:(value;eval;get;parse)) and (type a) in -11 -10 0 10 11h;0b;all .z.s each x]};
 
@@ -336,10 +336,10 @@
 / only with the whole of it.
 / @ignore
 .pq.i.rfold:{[x]
-  if[(0h<>.Q.c.lty x) or 2>count x; :x]; if[.pq.i.sel[x] or (($)~x 0) and 3<count x; :x];
+  if[(0h<>type x) or 2>count x; :x]; if[.pq.i.sel[x] or (($)~x 0) and 3<count x; :x];
   x:@[x;where 101h<>type each x;.z.s]; f:.pq.i.free each x;
   if[all f; :x];
-  @[x;where f and {[y] ((.Q.c.lty y) in 0 11h) and 1<count y} each x;{[y] @[{[y] .pq.i.lit eval y};y;{[y;e] y}[y]]}]};
+  @[x;where f and {[y] ((type y) in 0 11h) and 1<count y} each x;{[y] @[{[y] .pq.i.lit eval y};y;{[y;e] y}[y]]}]};
 
 / @ignore
 .pq.i.resolve:{[cl;env;tree]
@@ -451,7 +451,7 @@
 / The wrapper's triple, or a raw value from a server that answers by deferred reply (a TorQ gateway) rather than
 / evaluating the wrapper: anything but a 3-list of (boolean atom; ...; string) IS the value, made the triple here.
 .pq.i.remote_as_triple:{[reply]
-  triple:$[(0h=.Q.c.lty reply) and 3=count reply; (-1h=type reply 0) and 10h=type reply 2; 0b];
+  triple:$[(0h=type reply) and 3=count reply; (-1h=type reply 0) and 10h=type reply 2; 0b];
   $[triple; reply; (1b;((1b;`);reply);"")]};
 
 .pq.i.remote_unwrap:{[reply]

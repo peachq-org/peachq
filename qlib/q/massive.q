@@ -39,13 +39,14 @@
 .massive.set_key:{[apikey] .massive.apikey::apikey;};
 
 / @ignore
-.massive.i.fmt:{[v] t:.Q.c.lty v;
+.massive.i.fmt:{[v] t:type v;
   $[10h=t;  v;
     -11h=t; string v;
     -1h=t;  $[v;"true";"false"];
     -14h=t; ssr[string v;".";"-"];
     11h=t;  "," sv string v;
-    0h=t;   "," sv .massive.i.fmt each v;
+    0>t;    string v;
+    98h>t;  "," sv .massive.i.fmt each v;
     string v]};
 
 / @ignore
@@ -80,7 +81,7 @@
 / @ignore
 .massive.i.pay:{[resp;k]
   v:resp[1] k;
-  $[(98h=type v) or (0h=.Q.c.lty v) and count[v] and all 99h=type each v;
+  $[(98h=type v) or (0h=type v) and count[v] and all 99h=type each v;
     .j.read[resp 0;::;::;(enlist `path)!enlist k]; v]};
 
 / @ignore
