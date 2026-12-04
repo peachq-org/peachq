@@ -1,6 +1,6 @@
 /* ops/q_table.c — the table primitives (flatten / row-at / map-cols / the
  * q_table.h family seam) and the shape verbs built on them:
- * flip, keys, xkey, xgroup, group, ungroup, cols, meta, fkeys.
+ * flip, keys, xkey, group, ungroup, cols, meta, fkeys.
  *
  * The rest of the family lives alongside: q_insert.c (insert/upsert),
  * q_setops.c (distinct/union/inter/except/cross), q_join.c (`,`), and the
@@ -303,8 +303,8 @@ ray_t* q_table_cols_from_accs(const int64_t* names, ray_t** accs, int64_t nc, ra
  * each row's group id, rep[ng] with each group's first row; returns the group
  * count, -1 on failure.  Dense-hashed through the one group core
  * (agg_group_keys) when every compared column qualifies, else each row's group is
- * its first occurrence, the key columns' self-Find — THE grouping home for `group`,
- * `xgroup` and row dedup alike. */
+ * its first occurrence, the key columns' self-Find — THE grouping home for `group`
+ * and row dedup alike. */
 /* A boxed key column as each row's first equal row, under the cell law the self-Find below applies to it, so the
  * dense core groups it as that Find would.  NULL (the Find answers) for a hole, or a cell that misses itself. */
 static ray_t* boxed_first_rows(ray_t* col) {
@@ -992,84 +992,6 @@ ray_t* q_xkey_wrap(ray_t* x, ray_t* y) {
         if (!keyed || RAY_IS_ERR(keyed)) return keyed;
     }
     return q_table_operand_set(y, sym, keyed);
-}
-
-/* q `x xgroup y` — key by x, remaining columns become per-group nested lists
- * (first-occurrence group order, ref/xgroup.md). */
-ray_t* q_xgroup_wrap(ray_t* x, ray_t* y) {
-    int64_t names[64];
-    int64_t nk = sym_ids(x, names, 64);
-    if (nk <= 0) return q_err(QE_TYPE);
-    int64_t sym;
-    ray_t* t = q_table_operand(y, &sym);
-    if (!t) return q_err(QE_TYPE);
-    ray_t* flat = q_table_flatten(t);
-    if (!flat || RAY_IS_ERR(flat)) return flat;
-    ray_t* reord = table_reorder(flat, names, nk);      /* key cols first */
-    ray_release(flat);
-    if (!reord || RAY_IS_ERR(reord)) return reord;
-    int64_t nc = ray_table_ncols(reord);
-    int64_t nr = q_count(reord);
-    int64_t* gid = malloc(sizeof(int64_t) * (size_t)(nr > 0 ? nr : 1));
-    int64_t* rep = malloc(sizeof(int64_t) * (size_t)(nr > 0 ? nr : 1));
-    if (!gid || !rep) { free(gid); free(rep); ray_release(reord); return q_err(QE_WSFULL); }
-    int64_t ng = q_table_row_groups(reord, nk, gid, rep);
-    if (ng < 0) { free(gid); free(rep); ray_release(reord); return q_err(QE_WSFULL); }
-    /* key table: the first-occurrence rows of the key columns */
-    ray_t* keycols = ray_table_new(nk);
-    for (int64_t c = 0; c < nk && !RAY_IS_ERR(keycols); c++)
-        keycols = ray_table_add_col(keycols, ray_table_col_name(reord, c),
-                                    ray_table_get_col_idx(reord, c));
-    ray_t* kt = RAY_IS_ERR(keycols) ? keycols : qj_table_gather_idx(keycols, rep, ng);
-    if (!RAY_IS_ERR(keycols)) ray_release(keycols);
-    /* the per-group row-index vectors, built ONCE — not per value column.
-     * Sized from a single counting pass: `nr` slots per group would be
-     * O(nr*ng), i.e. quadratic on unique keys. */
-    int64_t* cnt = rep;                       /* rep is done — reuse as counts */
-    memset(cnt, 0, sizeof(int64_t) * (size_t)(ng > 0 ? ng : 1));
-    for (int64_t r = 0; r < nr; r++) cnt[gid[r]]++;
-    ray_t* gidx = ray_list_new(ng > 0 ? ng : 1);
-    for (int64_t j = 0; j < ng && !RAY_IS_ERR(gidx); j++) {
-        ray_t* iv = ray_vec_new(RAY_I64, cnt[j] > 0 ? cnt[j] : 1);
-        if (RAY_IS_ERR(iv)) { ray_release(gidx); gidx = iv; break; }
-        iv->len = 0;
-        gidx = ray_list_append(gidx, iv);
-        ray_release(iv);
-    }
-    if (!RAY_IS_ERR(gidx)) {
-        ray_t** ivs = (ray_t**)ray_data(gidx);
-        for (int64_t r = 0; r < nr; r++) {
-            ray_t* iv = ivs[gid[r]];
-            ((int64_t*)ray_data(iv))[iv->len++] = r;
-        }
-    }
-    /* value table: each remaining column gathered per group into nested cells */
-    ray_t* vt = RAY_IS_ERR(gidx) ? gidx : ray_table_new(nc - nk > 0 ? nc - nk : 1);
-    for (int64_t c = nk; c < nc && !RAY_IS_ERR(vt); c++) {
-        ray_t* acc = ray_list_new(ng > 0 ? ng : 1);
-        ray_t** ivs = (ray_t**)ray_data(gidx);
-        for (int64_t j = 0; j < ng && !RAY_IS_ERR(acc); j++) {
-            ray_t* grp = q_index_at(ray_table_get_col_idx(reord, c), &ivs[j], 1);
-            if (!grp || RAY_IS_ERR(grp)) { ray_release(acc); acc = grp ? grp : q_err(QE_OOM); break; }
-            if (grp->type == RAY_LIST) {
-                ray_t* gc = q_list_collapse(grp);
-                ray_release(grp);
-                grp = gc;
-                if (!grp || RAY_IS_ERR(grp)) { ray_release(acc); acc = grp ? grp : q_err(QE_OOM); break; }
-            }
-            acc = ray_list_append(acc, grp);
-            ray_release(grp);
-        }
-        if (RAY_IS_ERR(acc)) { ray_release(vt); vt = acc; break; }
-        vt = ray_table_add_col(vt, ray_table_col_name(reord, c), acc);
-        ray_release(acc);
-    }
-    if (!RAY_IS_ERR(gidx)) ray_release(gidx);
-    free(gid); free(rep);
-    ray_release(reord);
-    if (RAY_IS_ERR(kt)) { if (vt && !RAY_IS_ERR(vt)) ray_release(vt); return kt; }
-    if (RAY_IS_ERR(vt)) { ray_release(kt); return vt; }
-    return ray_dict_new(kt, vt);                          /* consumes both */
 }
 
 /* keys (consumed) and each of the nr items' group in gid: the dict of ascending index lists; cnt is ng scratch */

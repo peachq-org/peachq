@@ -101,6 +101,8 @@
 / a dictionary's keys stand for the columns (TorQ dataaccess/queryorder.q:41; owner 2026-11-09)
 .q.xcols:{[x;y] $[(99h=type y)&not .Q.qt y;{[x;d] k:key d; n:x,k except x; n!d n inter k}[x;y];.Q.ft[{[x;t] flip .q.xcols[x;.Q.V t]}[x;];y]]}
 
+/ ref/xgroup.md: a select ... by on y, every remaining column grouped
+.q.xgroup:{[x;y] x:(),x; y:$[-11h=type y;get y;y]; c:cols[y] except x; ?[y;();x!x;c!c]}
 / ---- wave 4: verbs with no kernel to lose ----
 / [] lists the current \d, as \a does (owner 2026-11-16; basics/syscmds.md); f[] binds x to :: .
 .q.tables:{system"a ",$[(::)~x;"";string x]}

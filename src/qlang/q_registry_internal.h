@@ -144,7 +144,6 @@ ray_t* q_reciprocal_wrap(ray_t* x);
 ray_t* q_keys_wrap(ray_t* x);
 ray_t* q_fkeys_wrap(ray_t* x);
 ray_t* q_xkey_wrap(ray_t* x, ray_t* y);
-ray_t* q_xgroup_wrap(ray_t* x, ray_t* y);
 ray_t* q_group_wrap(ray_t* x);
 ray_t* q_ungroup_wrap(ray_t* x);
 
