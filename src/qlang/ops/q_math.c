@@ -31,30 +31,6 @@ ray_t* q_floor_wrap(ray_t* x) {
     return ray_i64((int64_t)floor(as_f64(x)));
 }
 
-/* ---- atomic unary math (feat/q-math-atomic) — implement-via-libm ----
- * rayfall has exp/log/sqrt but no trig/signum, so these are q-layer wrappers,
- * one libm call per atom.  All are registered RAY_FN_ATOMIC, so the evaluator
- * (atomic_map_unary) broadcasts them over vectors and nested lists; each
- * wrapper handles the ATOM case only (mirroring ray_sqrt_fn/q_floor_wrap).
- * Float results go through make_f64 (internal.h), which canonicalizes every
- * non-finite (NaN OR ±Inf) to the single float null 0n — so `sin 1%0` -> 0n
- * (kdb's 0w is unrepresentable under this model, a deferred cell).  Null in
- * -> typed float null out (kdb: sin/cos/asin/... of a null is null). */
-#define Q_LIBM_UNARY(NAME, FN, GLYPH)                                          \
-    ray_t* NAME(ray_t* x) {                                                    \
-        if (!x) return q_err(QE_TYPE);                       \
-        if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);              \
-        if (is_numeric(x)) return make_f64(FN(as_f64(x)));                     \
-        return q_err(QE_TYPE);                              \
-    }
-Q_LIBM_UNARY(q_sin_wrap,  sin,  "sin")
-Q_LIBM_UNARY(q_cos_wrap,  cos,  "cos")
-Q_LIBM_UNARY(q_tan_wrap,  tan,  "tan")
-Q_LIBM_UNARY(q_asin_wrap, asin, "asin")
-Q_LIBM_UNARY(q_acos_wrap, acos, "acos")
-Q_LIBM_UNARY(q_atan_wrap, atan, "atan")
-#undef Q_LIBM_UNARY
-
 /* q `signum x` — sign as INT (i32): null or negative -> -1i, zero -> 0i,
  * positive -> 1i (ref/signum.md).  Kdb ALWAYS returns int, whatever the input
  * width.  A float null (0n) tests as null -> -1i (kdb treats null as negative).
@@ -116,6 +92,26 @@ static ray_t* row_cast(char r, ray_t* p) {
     return out;
 }
 
+/* sqrt and the trig verbs print one row (ref/sqrt.md:70-71, sin.md:58-59, cos.md:44-45, tan.md:61-62): the libm
+ * call on the lane, a temporal read as its count; a datetime answers a datetime.  A null argument or NaN result is
+ * the range type's null. */
+static const char LIBM_ROW[] = "f.fffffff.fffzffff";
+
+#define Q_LIBM_UNARY(NAME, FN)                                                                         \
+    ray_t* NAME(ray_t* x) {                                                                            \
+        char r = x ? q_type_row(LIBM_ROW, x->type) : 0;                                                \
+        if (!r || r == '.') return q_err(QE_TYPE);                                                     \
+        return row_cast(r, RAY_ATOM_IS_NULL(x) ? ray_typed_null(-RAY_F64) : make_f64(FN(as_f64(x)))); \
+    }
+Q_LIBM_UNARY(q_sqrt_wrap, sqrt)
+Q_LIBM_UNARY(q_sin_wrap,  sin)
+Q_LIBM_UNARY(q_cos_wrap,  cos)
+Q_LIBM_UNARY(q_tan_wrap,  tan)
+Q_LIBM_UNARY(q_asin_wrap, asin)
+Q_LIBM_UNARY(q_acos_wrap, acos)
+Q_LIBM_UNARY(q_atan_wrap, atan)
+#undef Q_LIBM_UNARY
+
 /* ref/neg.md:43-44, and ref/abs.md:49-50 prints the same row */
 static const char NEG_ROW[] = "i.ihijefi.pmdznuvt";
 
@@ -147,15 +143,6 @@ ray_t* q_abs_wrap(ray_t* x) {
     }
     if (q_type_is_char_atom(x)) return ray_i32((int32_t)x->u8);
     return ray_abs_fn(x);
-}
-
-/* q `sqrt` (ref/sqrt.md:70-71): the root of the lane, a temporal read as its count; a datetime's root is a datetime */
-static const char SQRT_ROW[] = "f.fffffff.fffzffff";
-
-ray_t* q_sqrt_wrap(ray_t* x) {
-    char r = x ? q_type_row(SQRT_ROW, x->type) : 0;
-    if (!r || r == '.') return q_err(QE_TYPE);
-    return row_cast(r, RAY_ATOM_IS_NULL(x) ? ray_typed_null(-RAY_F64) : make_f64(sqrt(as_f64(x))));
 }
 
 /* q `x xexp y` — C pow(), the kdb 4.0 2020.07.15 law (embedPy tests/curvefit.t), not ref/exp.md's older exp y * log x:
