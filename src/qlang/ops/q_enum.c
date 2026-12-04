@@ -368,9 +368,9 @@ ray_t* q_enum_extend_try(ray_t* x, ray_t* y) {
     if (s) ray_release(s);
     if (isfile) return enum_extend_attr(enum_extend_file(x, y), y);
     /* a bound non-symlist global (a table domain included) is not extendable —
-     * writing the union would CLOBBER it (ref/enum-extend.md's d is a list) */
+     * writing the union would CLOBBER it (ref/enum-extend.md's d is a list); `()` is the empty symlist */
     ray_t* g = q_env_handle_get(x->i64);
-    if (g && !RAY_IS_ERR(g) && g->type != RAY_SYM) return q_err(QE_TYPE);
+    if (g && !RAY_IS_ERR(g) && g->type != RAY_SYM && !q_type_is_empty_list(g)) return q_err(QE_TYPE);
     return enum_extend_attr(enum_extend(x, y), y);
 }
 
