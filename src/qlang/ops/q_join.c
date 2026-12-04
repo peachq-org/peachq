@@ -13,12 +13,12 @@
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — Append's int/long pair cast to the vector's type */
 #include "qlang/ops/q_index.h" /* q_index_grow* — a parked vector grows where it stands; q_index_rank — the `,:` rank rule */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+`; q_eval_apply_call_name/_concrete — .Q.i.wj */
-#include "qlang/q_builtins.h"    /* q_builtins_type_num — the time and aggregated columns' q types */
+#include "qlang/q_builtins.h"    /* q_builtins_type_num — the time columns' and an extreme's column's q types */
 #include "lang/internal.h" /* ray_left_join_fn, ray_window_join*_fn, ray_asof_join_fn, ray_concat_fn, ray_vec_set_null, ray_error */
 #include "vec/vec.h"
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 */
 #include <stdio.h>         /* snprintf */
-#include <string.h>        /* strlen */
+#include <string.h>        /* strlen, strcmp */
 #include <stdlib.h>        /* malloc/free, qsort */
 
 /* ===== q join family (feat/q-joins-rebuild) =================================
@@ -1217,83 +1217,98 @@ static ray_t* qj_wj_core(ray_t* w, ray_t* f, ray_t* t, ray_t* spec, int mode) {
     return r ? r : q_err(QE_OOM);
 }
 
-/* Does the engine kernel answer every (f;`c) of spec over qt as q does?  Only on a long or float column (its sum of
- * an int is a long, and it refuses a char), and not var (it answers the sample variance) nor last (it skips a trailing
- * null). */
-static int qj_wj_kernel_answers(ray_t* qt, ray_t* spec) {
-    static const char* const known[] = { "avg", "dev", "max", "min", "sum" };
+/* Is every (f;`c) of spec an aggregate the engine kernel computes into a new column of t?  It applies the base
+ * aggregate q's f binds (its routing name) to each window, so where it answers it answers as q does; where it declines,
+ * .Q.i.wj answers.  min and max keep to long and float columns, the kernel's before this law, until an empty window's
+ * extreme is decided (lawJoinTest testWjNoQuoteInWindow). */
+static int qj_wj_kernel_answers(ray_t* t, ray_t* qt, ray_t* spec) {
+    static const char* const known[] = { "avg", "count", "dev", "first", "last", "max", "min", "stddev", "sum", "var",
+                                         "var_pop" };
     ray_t** se = (ray_t**)ray_data(spec);
     for (int64_t a = 1; a < q_count(spec); a++) {
         ray_t** pe = se[a] && se[a]->type == RAY_LIST && q_count(se[a]) == 2 ? (ray_t**)ray_data(se[a]) : NULL;
         q_provenance_t p;
-        if (!pe || !pe[1] || pe[1]->type != -RAY_SYM || !q_registry_provenance(pe[0], &p) || p.valence != Q_MONADIC)
+        if (!pe || !pe[1] || pe[1]->type != -RAY_SYM || !q_registry_provenance(pe[0], &p) || p.valence != Q_MONADIC ||
+            !p.lower_name || ray_table_get_col(t, pe[1]->i64))
             return 0;
         int8_t ct = q_builtins_type_num(ray_table_get_col(qt, pe[1]->i64));
-        if (ct != 7 && ct != 9) return 0;                 /* 7h long, 9h float */
+        if ((!strcmp(p.lower_name, "max") || !strcmp(p.lower_name, "min")) && ct != 7 && ct != 9) return 0;
         size_t k = 0;
-        while (k < sizeof known / sizeof *known && strcmp(p.spelling, known[k])) k++;
+        while (k < sizeof known / sizeof *known && strcmp(p.lower_name, known[k])) k++;
         if (k == sizeof known / sizeof *known) return 0;
     }
     return 1;
 }
 
-/* The engine call over prepared tables: the agg dict, the intervals, the special form; any other aggregate is applied
- * to each window by .Q.i.wj.  Consumes kv. */
-static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, int mode) {
-    if (!qj_wj_kernel_answers(qt, spec)) {
-        ray_t* m = ray_i64(mode);
-        ray_t* args[6] = { m, kv, w, t, qt, spec };
-        ray_t* r = q_eval_apply_concrete(q_eval_apply_call_name(".Q.i.wj", 7, args, 6));
-        ray_release(m);
-        ray_release(kv);
-        return r;
-    }
+/* The engine call over prepared tables: the agg dict, the intervals, the special form. */
+static ray_t* qj_wj_kernel(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, int mode) {
     ray_t** se = (ray_t**)ray_data(spec);
     /* agg dict from the (fnvalue; `col) pairs */
     int64_t na = q_count(spec) - 1;
     ray_t* dk = ray_sym_vec_new(RAY_SYM_W64, na > 0 ? na : 1);
-    if (!dk || RAY_IS_ERR(dk)) { ray_release(kv); return dk ? dk : q_err(QE_OOM); }
+    if (!dk || RAY_IS_ERR(dk)) return dk ? dk : q_err(QE_OOM);
     ray_t* dv = ray_list_new(na > 0 ? na : 1);
-    if (RAY_IS_ERR(dv)) { ray_release(dk); ray_release(kv); return dv; }
+    if (RAY_IS_ERR(dv)) { ray_release(dk); return dv; }
     for (int64_t a = 0; a < na; a++) {
         ray_t** pe = (ray_t**)ray_data(se[a + 1]);
         q_provenance_t p;
         q_registry_provenance(pe[0], &p);
         int64_t col_id = pe[1]->i64;
         dk = ray_vec_append(dk, &col_id);
-        if (!dk || RAY_IS_ERR(dk)) { ray_release(dv); ray_release(kv); return dk ? dk : q_err(QE_OOM); }
-        ray_t* op = ray_sym(ray_sym_intern_runtime(p.spelling, strlen(p.spelling)));
-        if (!op || RAY_IS_ERR(op)) { ray_release(dk); ray_release(dv); ray_release(kv); return op ? op : q_err(QE_OOM); }
+        if (!dk || RAY_IS_ERR(dk)) { ray_release(dv); return dk ? dk : q_err(QE_OOM); }
+        ray_t* op = ray_sym(ray_sym_intern_runtime(p.lower_name, strlen(p.lower_name)));
+        if (!op || RAY_IS_ERR(op)) { ray_release(dk); ray_release(dv); return op ? op : q_err(QE_OOM); }
         ray_t* cs = ray_sym(col_id);
-        if (!cs || RAY_IS_ERR(cs)) { ray_release(op); ray_release(dk); ray_release(dv); ray_release(kv); return cs ? cs : q_err(QE_OOM); }
+        if (!cs || RAY_IS_ERR(cs)) { ray_release(op); ray_release(dk); ray_release(dv); return cs ? cs : q_err(QE_OOM); }
         ray_t* pair = ray_list_new(2);
-        if (RAY_IS_ERR(pair)) { ray_release(op); ray_release(cs); ray_release(dk); ray_release(dv); ray_release(kv); return pair; }
+        if (RAY_IS_ERR(pair)) { ray_release(op); ray_release(cs); ray_release(dk); ray_release(dv); return pair; }
         pair = ray_list_append(pair, op);
         if (!RAY_IS_ERR(pair)) pair = ray_list_append(pair, cs);
         ray_release(op);
         ray_release(cs);
-        if (RAY_IS_ERR(pair)) { ray_release(dk); ray_release(dv); ray_release(kv); return pair; }
+        if (RAY_IS_ERR(pair)) { ray_release(dk); ray_release(dv); return pair; }
         dv = ray_list_append(dv, pair);
         ray_release(pair);
-        if (RAY_IS_ERR(dv)) { ray_release(dk); ray_release(kv); return dv; }
+        if (RAY_IS_ERR(dv)) { ray_release(dk); return dv; }
     }
     ray_t* aggd = ray_dict_new(dk, dv);                    /* consumes both */
-    if (!aggd || RAY_IS_ERR(aggd)) { ray_release(kv); return aggd ? aggd : q_err(QE_TYPE); }
+    if (!aggd || RAY_IS_ERR(aggd)) return aggd ? aggd : q_err(QE_TYPE);
     /* intervals: wrap (lo;hi) as a list-constructor application so the
      * special form's arg-eval rebuilds (not applies) it */
     ray_t** we = (ray_t**)ray_data(w);
     ray_t* lv = q_registry_list_value();                   /* borrowed */
     ray_t* iv = ray_list_new(3);
-    if (RAY_IS_ERR(iv)) { ray_release(aggd); ray_release(kv); return iv; }
+    if (RAY_IS_ERR(iv)) { ray_release(aggd); return iv; }
     iv = ray_list_append(iv, lv);
     if (!RAY_IS_ERR(iv)) iv = ray_list_append(iv, we[0]);
     if (!RAY_IS_ERR(iv)) iv = ray_list_append(iv, we[1]);
-    if (RAY_IS_ERR(iv)) { ray_release(aggd); ray_release(kv); return iv; }
+    if (RAY_IS_ERR(iv)) { ray_release(aggd); return iv; }
     ray_t* wargs[5] = { kv, iv, t, qt, aggd };
     ray_t* r = mode ? ray_window_join1_fn(wargs, 5)
                     : ray_window_join_fn(wargs, 5);
     ray_release(iv);
     ray_release(aggd);
+    return r;
+}
+
+/* The window join over prepared tables: the engine kernel where it answers, else each window through .Q.i.wj.
+ * Consumes kv. */
+static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, int mode) {
+    ray_t* r = qj_wj_kernel_answers(t, qt, spec) ? qj_wj_kernel(kv, w, t, qt, spec, mode) : NULL;
+    if (r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom")) {
+        ray_release(kv);
+        return r;
+    }
+    if (r && RAY_IS_ERR(r)) {                              /* the kernel declined: a column or count it refuses */
+        ray_error_free(r);
+        r = NULL;
+    }
+    if (!r) {
+        ray_t* m = ray_i64(mode);
+        ray_t* args[6] = { m, kv, w, t, qt, spec };
+        r = q_eval_apply_concrete(q_eval_apply_call_name(".Q.i.wj", 7, args, 6));
+        ray_release(m);
+    }
     ray_release(kv);
     return r;
 }

@@ -459,14 +459,20 @@ ray_t* ray_reduce_vec(uint16_t op, ray_t* x, bool sentinels) {
     return r;
 }
 
+ray_t* ray_reduce_range(uint16_t op, ray_t* x, int64_t start, int64_t end) {
+    if (ray_run_plan(end - start, ray_pardbg_min(RAY_PARALLEL_THRESHOLD)).tasks > 1) return NULL;
+    reduce_acc_t acc;
+    ray_reduce_fold(op, x, start, end, &acc, false);
+    ray_t* v = reduction_result(&(ray_op_t){ .opcode = op }, x, &acc, end - start);
+    return v ? v : ray_error("oom", NULL);
+}
+
 ray_t* ray_reduce_runs(uint16_t op, ray_t* x, const int64_t* lens, int64_t n) {
     ray_t* out = ray_list_new(n > 0 ? n : 1);
     for (int64_t j = 0, off = 0; j < n && !RAY_IS_ERR(out); off += lens[j], j++) {
-        if (ray_run_plan(lens[j], ray_pardbg_min(RAY_PARALLEL_THRESHOLD)).tasks > 1) { ray_release(out); return NULL; }
-        reduce_acc_t acc;
-        ray_reduce_fold(op, x, off, off + lens[j], &acc, false);
-        ray_t* v = reduction_result(&(ray_op_t){ .opcode = op }, x, &acc, lens[j]);
-        if (!v || RAY_IS_ERR(v)) { ray_release(out); return v ? v : ray_error("oom", NULL); }
+        ray_t* v = ray_reduce_range(op, x, off, off + lens[j]);
+        if (!v) { ray_release(out); return NULL; }
+        if (RAY_IS_ERR(v)) { ray_release(out); return v; }
         out = ray_list_append(out, v);
         ray_release(v);
     }

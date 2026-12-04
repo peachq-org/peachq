@@ -34,6 +34,7 @@
 #include "ops/hash.h"
 #include "ops/idxop.h"        /* ray_index_kind / RAY_IDX_DICT — dict-code row_gid */
 #include "ops/agg_engine.h"   /* agg_select_distinct — dict-linked pure-distinct path */
+#include "ops/agg_reduce.h"   /* ray_reduce_range / ray_reduce_vec — a window join's fold of one window */
 #include "core/runtime.h"     /* __VM — per-thread query/eval context */
 #include "ops/rowsel.h"
 #include "ops/fused_group.h"
@@ -11676,17 +11677,28 @@ ray_t* ray_anti_join_fn(ray_t** args, int64_t n) { return antijoin_impl(args, n)
 
 #define WJ_MAX_AGG 16
 
-typedef struct {
-    int64_t cnt;
-    int64_t sum_i;
-    double  sum_f;
-    int64_t sum_sq_i;
-    double  sum_sq_f;
-    int64_t extreme_i;
-    double  extreme_f;
-    int64_t prod_i;
-    double  prod_f;
-} wj_acc_t;
+/* An aggregation of the window join is the base aggregate itself, applied to each window's slice of the sorted
+ * source, so a window answers what that aggregate of the same values answers. */
+static ray_t* wj_prod_fn(ray_t* x) { return ray_reduce_vec(OP_PROD, x, false); }
+
+static ray_unary_fn wj_agg_fn(uint16_t op) {
+    switch (op) {
+    case OP_SUM:        return ray_sum_fn;
+    case OP_AVG:        return ray_avg_fn;
+    case OP_MIN:        return ray_min_fn;
+    case OP_MAX:        return ray_max_fn;
+    case OP_FIRST:      return ray_first_fn;
+    case OP_LAST:       return ray_last_fn;
+    case OP_COUNT:      return ray_count_fn;
+    case OP_MEDIAN:     return ray_med_fn;
+    case OP_PROD:       return wj_prod_fn;
+    case OP_VAR:        return ray_var_fn;
+    case OP_VAR_POP:    return ray_var_pop_fn;
+    case OP_STDDEV:     return ray_stddev_fn;
+    case OP_STDDEV_POP: return ray_stddev_pop_fn;
+    default:            return NULL;
+    }
+}
 
 typedef struct {
     int64_t  left_nrows;
@@ -11710,18 +11722,16 @@ typedef struct {
     int8_t          eq_type[WJ_MAX_AGG];
     uint8_t         eq_attrs[WJ_MAX_AGG];
 
-    /* Per-agg metadata and preloaded sorted source vectors */
+    /* Per-agg metadata: the aggregate and its source in sorted rank order */
     uint8_t         agg_raw[WJ_MAX_AGG];
     uint16_t        agg_ops[WJ_MAX_AGG];
-    int8_t          agg_result_types[WJ_MAX_AGG];
-    int             agg_is_float[WJ_MAX_AGG];
-    const int64_t*  sorted_i[WJ_MAX_AGG];
-    const double*   sorted_f[WJ_MAX_AGG];
-    const uint8_t*  sorted_nn[WJ_MAX_AGG];
+    ray_unary_fn    agg_fn[WJ_MAX_AGG];
+    ray_t*          sorted_src[WJ_MAX_AGG];
 
     /* Per-agg result output — writers index by lr directly */
-    void*           result_data[WJ_MAX_AGG];
+    ray_t*          result_vec[WJ_MAX_AGG];
     uint8_t*        result_null[WJ_MAX_AGG];  /* 1 byte per row: 1 = null */
+    _Atomic(int)    failed;
 } wj_scan_ctx_t;
 
 /* Compare the equality tuple of sorted-right row `ri` against `target_eq`.
@@ -11739,7 +11749,6 @@ static inline int wj_eq_cmp(const wj_scan_ctx_t* c, int64_t ri,
 static void wj_scan_fn(void* ctx_, uint32_t worker_id, int64_t start, int64_t end) {
     (void)worker_id;
     wj_scan_ctx_t* c = (wj_scan_ctx_t*)ctx_;
-    wj_acc_t acc[WJ_MAX_AGG];
     int64_t  n_eq   = c->n_eq;
     int64_t  n_agg  = c->n_agg;
     int64_t  rn     = c->right_nrows;
@@ -11796,261 +11805,33 @@ static void wj_scan_fn(void* ctx_, uint32_t worker_id, int64_t start, int64_t en
             }
             lb = (r > ps) ? r - 1 : ps;
         }
-        if (lb > ub) lb = ub;   /* empty window / no partition → null result */
+        if (lb > ub) lb = ub;   /* empty window / no partition: each aggregate answers for no rows */
 
-        memset(acc, 0, sizeof(acc));
         for (int64_t a = 0; a < n_agg; a++) {
-            if (c->agg_ops[a] == OP_PROD) { acc[a].prod_i = 1; acc[a].prod_f = 1.0; }
-        }
-
-        /* Per-agg tight scan (hoisted switch, sequential SIMD-friendly read) */
-        for (int64_t a = 0; a < n_agg; a++) {
-            if (c->agg_raw[a]) continue;
-            wj_acc_t* A = &acc[a];
+            uint8_t* isnull = &c->result_null[a][lr];
+            /* min/max of an empty window stays null until lawJoinTest's testWjNoQuoteInWindow is decided */
+            if (c->agg_raw[a] || (lb == ub && (c->agg_ops[a] == OP_MIN || c->agg_ops[a] == OP_MAX))) {
+                *isnull = 1;
+                continue;
+            }
             uint16_t op = c->agg_ops[a];
-            if (op == OP_COUNT) { A->cnt += (ub - lb); continue; }
-
-            const uint8_t* nn = c->sorted_nn[a];
-            if (c->agg_is_float[a]) {
-                const double* ss = c->sorted_f[a];
-                switch (op) {
-                case OP_SUM: case OP_AVG: {
-                    double sum = 0; int64_t cnt = 0;
-                    if (nn) { for (int64_t k = lb; k < ub; k++) if (nn[k]) { sum += ss[k]; cnt++; } }
-                    else    { for (int64_t k = lb; k < ub; k++) sum += ss[k]; cnt = ub - lb; }
-                    A->sum_f = sum; A->cnt = cnt; break;
-                }
-                case OP_VAR: case OP_VAR_POP:
-                case OP_STDDEV: case OP_STDDEV_POP: {
-                    double sum = 0, sum2 = 0; int64_t cnt = 0;
-                    if (nn) {
-                        for (int64_t k = lb; k < ub; k++)
-                            if (nn[k]) { double v = ss[k]; sum += v; sum2 += v * v; cnt++; }
-                    } else {
-                        for (int64_t k = lb; k < ub; k++) { double v = ss[k]; sum += v; sum2 += v * v; }
-                        cnt = ub - lb;
-                    }
-                    A->sum_f = sum; A->sum_sq_f = sum2; A->cnt = cnt; break;
-                }
-                case OP_PROD: {
-                    double p = 1.0; int64_t cnt = 0;
-                    if (nn) { for (int64_t k = lb; k < ub; k++) if (nn[k]) { p *= ss[k]; cnt++; } }
-                    else    { for (int64_t k = lb; k < ub; k++) p *= ss[k]; cnt = ub - lb; }
-                    A->prod_f = p; A->cnt = cnt; break;
-                }
-                case OP_MIN: {
-                    int64_t k = lb;
-                    if (nn) {
-                        double best = 0; int64_t cnt = 0;
-                        for (; k < ub; k++) if (nn[k]) { best = ss[k]; cnt = 1; k++; break; }
-                        for (; k < ub; k++) if (nn[k]) { double v = ss[k]; if (v < best) best = v; cnt++; }
-                        A->extreme_f = best; A->cnt = cnt;
-                    } else if (k < ub) {
-                        double best = ss[k++];
-                        for (; k < ub; k++) { double v = ss[k]; if (v < best) best = v; }
-                        A->extreme_f = best; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_MAX: {
-                    int64_t k = lb;
-                    if (nn) {
-                        double best = 0; int64_t cnt = 0;
-                        for (; k < ub; k++) if (nn[k]) { best = ss[k]; cnt = 1; k++; break; }
-                        for (; k < ub; k++) if (nn[k]) { double v = ss[k]; if (v > best) best = v; cnt++; }
-                        A->extreme_f = best; A->cnt = cnt;
-                    } else if (k < ub) {
-                        double best = ss[k++];
-                        for (; k < ub; k++) { double v = ss[k]; if (v > best) best = v; }
-                        A->extreme_f = best; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_FIRST: {
-                    if (nn) {
-                        int64_t cnt = 0;
-                        for (int64_t k = lb; k < ub; k++) if (nn[k]) {
-                            if (cnt == 0) A->extreme_f = ss[k];
-                            cnt++;
-                        }
-                        A->cnt = cnt;
-                    } else if (lb < ub) {
-                        A->extreme_f = ss[lb]; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_LAST: {
-                    if (nn) {
-                        int64_t cnt = 0, last_k = -1;
-                        for (int64_t k = lb; k < ub; k++) if (nn[k]) { last_k = k; cnt++; }
-                        if (last_k >= 0) A->extreme_f = ss[last_k];
-                        A->cnt = cnt;
-                    } else if (lb < ub) {
-                        A->extreme_f = ss[ub - 1]; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                default: break;
-                }
-            } else {
-                const int64_t* ss = c->sorted_i[a];
-                switch (op) {
-                case OP_SUM: case OP_AVG: {
-                    int64_t sum = 0; int64_t cnt = 0;
-                    if (nn) { for (int64_t k = lb; k < ub; k++) if (nn[k]) { sum += ss[k]; cnt++; } }
-                    else    { for (int64_t k = lb; k < ub; k++) sum += ss[k]; cnt = ub - lb; }
-                    A->sum_i = sum; A->cnt = cnt; break;
-                }
-                case OP_VAR: case OP_VAR_POP:
-                case OP_STDDEV: case OP_STDDEV_POP: {
-                    int64_t sum = 0, sum2 = 0; int64_t cnt = 0;
-                    if (nn) {
-                        for (int64_t k = lb; k < ub; k++)
-                            if (nn[k]) { int64_t v = ss[k]; sum += v; sum2 += v * v; cnt++; }
-                    } else {
-                        for (int64_t k = lb; k < ub; k++) { int64_t v = ss[k]; sum += v; sum2 += v * v; }
-                        cnt = ub - lb;
-                    }
-                    A->sum_i = sum; A->sum_sq_i = sum2; A->cnt = cnt; break;
-                }
-                case OP_PROD: {
-                    int64_t p = 1; int64_t cnt = 0;
-                    if (nn) { for (int64_t k = lb; k < ub; k++) if (nn[k]) { p *= ss[k]; cnt++; } }
-                    else    { for (int64_t k = lb; k < ub; k++) p *= ss[k]; cnt = ub - lb; }
-                    A->prod_i = p; A->cnt = cnt; break;
-                }
-                case OP_MIN: {
-                    int64_t k = lb;
-                    if (nn) {
-                        int64_t best = 0, cnt = 0;
-                        for (; k < ub; k++) if (nn[k]) { best = ss[k]; cnt = 1; k++; break; }
-                        for (; k < ub; k++) if (nn[k]) { int64_t v = ss[k]; if (v < best) best = v; cnt++; }
-                        A->extreme_i = best; A->cnt = cnt;
-                    } else if (k < ub) {
-                        int64_t best = ss[k++];
-                        for (; k < ub; k++) { int64_t v = ss[k]; if (v < best) best = v; }
-                        A->extreme_i = best; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_MAX: {
-                    int64_t k = lb;
-                    if (nn) {
-                        int64_t best = 0, cnt = 0;
-                        for (; k < ub; k++) if (nn[k]) { best = ss[k]; cnt = 1; k++; break; }
-                        for (; k < ub; k++) if (nn[k]) { int64_t v = ss[k]; if (v > best) best = v; cnt++; }
-                        A->extreme_i = best; A->cnt = cnt;
-                    } else if (k < ub) {
-                        int64_t best = ss[k++];
-                        for (; k < ub; k++) { int64_t v = ss[k]; if (v > best) best = v; }
-                        A->extreme_i = best; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_FIRST: {
-                    if (nn) {
-                        int64_t cnt = 0;
-                        for (int64_t k = lb; k < ub; k++) if (nn[k]) {
-                            if (cnt == 0) A->extreme_i = ss[k];
-                            cnt++;
-                        }
-                        A->cnt = cnt;
-                    } else if (lb < ub) {
-                        A->extreme_i = ss[lb]; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                case OP_LAST: {
-                    if (nn) {
-                        int64_t cnt = 0, last_k = -1;
-                        for (int64_t k = lb; k < ub; k++) if (nn[k]) { last_k = k; cnt++; }
-                        if (last_k >= 0) A->extreme_i = ss[last_k];
-                        A->cnt = cnt;
-                    } else if (lb < ub) {
-                        A->extreme_i = ss[ub - 1]; A->cnt = ub - lb;
-                    }
-                    break;
-                }
-                default: break;
-                }
+            ray_t* r = op == OP_SUM || op == OP_AVG || op == OP_MIN || op == OP_MAX || op == OP_PROD
+                ? ray_reduce_range(op, c->sorted_src[a], lb, ub) : NULL;   /* the fold their vector forms run */
+            if (!r) {
+                ray_t* win = ray_vec_slice(c->sorted_src[a], lb, ub - lb);
+                r = RAY_IS_ERR(win) ? win : c->agg_fn[a](win);
+                if (!RAY_IS_ERR(win)) ray_release(win);
             }
-        }
-
-        /* Finalize → indexed write at slot lr */
-        for (int64_t a = 0; a < n_agg; a++) {
-            wj_acc_t* A = &acc[a];
-            int8_t rty = c->agg_result_types[a];
-            bool null_out = false;
-            int64_t out_i = 0;
-            double  out_f = 0.0;
-
-            if (c->agg_raw[a]) {
-                null_out = true;
-            } else {
-                switch (c->agg_ops[a]) {
-                case OP_COUNT: out_i = A->cnt; break;
-                case OP_SUM:
-                    if (c->agg_is_float[a]) out_f = A->sum_f; else out_i = A->sum_i;
-                    break;
-                case OP_PROD:
-                    if (A->cnt == 0) null_out = true;
-                    else if (c->agg_is_float[a]) out_f = A->prod_f; else out_i = A->prod_i;
-                    break;
-                case OP_MIN: case OP_MAX: case OP_FIRST: case OP_LAST:
-                    if (A->cnt == 0) null_out = true;
-                    else if (c->agg_is_float[a]) out_f = A->extreme_f; else out_i = A->extreme_i;
-                    break;
-                case OP_AVG:
-                    if (A->cnt == 0) null_out = true;
-                    else out_f = c->agg_is_float[a]
-                        ? A->sum_f / (double)A->cnt
-                        : (double)A->sum_i / (double)A->cnt;
-                    break;
-                case OP_VAR: case OP_VAR_POP:
-                case OP_STDDEV: case OP_STDDEV_POP: {
-                    bool sample = (c->agg_ops[a] == OP_VAR || c->agg_ops[a] == OP_STDDEV);
-                    bool insuf = sample ? (A->cnt <= 1) : (A->cnt <= 0);
-                    if (insuf) { null_out = true; break; }
-                    double mean, var_pop;
-                    if (c->agg_is_float[a]) {
-                        mean    = A->sum_f / (double)A->cnt;
-                        var_pop = A->sum_sq_f / (double)A->cnt - mean * mean;
-                    } else {
-                        mean    = (double)A->sum_i / (double)A->cnt;
-                        var_pop = (double)A->sum_sq_i / (double)A->cnt - mean * mean;
-                    }
-                    if (var_pop < 0) var_pop = 0;
-                    if      (c->agg_ops[a] == OP_VAR_POP)    out_f = var_pop;
-                    else if (c->agg_ops[a] == OP_VAR)        out_f = var_pop * A->cnt / (A->cnt - 1);
-                    else if (c->agg_ops[a] == OP_STDDEV_POP) out_f = sqrt(var_pop);
-                    else                                     out_f = sqrt(var_pop * A->cnt / (A->cnt - 1));
-                    break;
-                }
-                default: null_out = true; break;
-                }
+            if (!r || RAY_IS_ERR(r) || r->type != -c->result_vec[a]->type) {
+                if (r && RAY_IS_ERR(r)) ray_error_free(r);
+                else if (r) ray_release(r);
+                atomic_store_explicit(&c->failed, 1, memory_order_relaxed);
+                *isnull = 1;
+                continue;
             }
-
-            /* Single-null float model: an F64 aggregate result that is
-             * non-finite (avg/var division, sum overflow, sqrt(<0)) becomes
-             * NULL_F64; reflect it in the null flag so HAS_NULLS is set and
-             * the result column never holds a non-finite-non-0Nf value. */
-            if (!null_out && rty == RAY_F64) {
-                out_f = ray_f64_fin(out_f);
-                if (out_f != out_f) null_out = true;
-            }
-
-            c->result_null[a][lr] = null_out ? 1 : 0;
-            if (null_out) continue;
-
-            void* rd = c->result_data[a];
-            if (rty == RAY_F64)       ((double*)rd)[lr] = out_f;
-            else if (rty == RAY_F32)  ((float*)rd)[lr]  = (float)out_f;
-            else if (rty == RAY_I64 || RAY_IS_TEMPORAL64(rty))
-                ((int64_t*)rd)[lr] = out_i;
-            else if (rty == RAY_I32 || RAY_IS_TEMPORAL32(rty))
-                ((int32_t*)rd)[lr] = (int32_t)out_i;
-            else if (rty == RAY_I16)  ((int16_t*)rd)[lr] = (int16_t)out_i;
-            else                       ((uint8_t*)rd)[lr] = (uint8_t)out_i;
+            *isnull = RAY_ATOM_IS_NULL(r);               /* a null is staged: setting it touches the vector's flags */
+            if (!*isnull) store_typed_elem(c->result_vec[a], lr, r);
+            ray_release(r);
         }
     }
 }
@@ -12130,8 +11911,7 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         uint16_t agg_ops[WJ_MAX_AGG];
         int64_t  agg_src_ids[WJ_MAX_AGG];
         ray_t*   agg_src_vecs[WJ_MAX_AGG] = {0};
-        int8_t   agg_types[WJ_MAX_AGG];
-        int      agg_is_float[WJ_MAX_AGG];
+        ray_unary_fn agg_fns[WJ_MAX_AGG] = {0};
         ray_t*   agg_result_vecs[WJ_MAX_AGG] = {0};
         int      agg_raw[WJ_MAX_AGG] = {0};  /* {name: Col} bare-column form — legacy placeholder */
         int64_t  n_agg = 0;
@@ -12141,7 +11921,11 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             ray_t* dvals = ray_dict_vals(agg_dict);
             int64_t adn = (dkeys && dkeys->type == RAY_SYM) ? dkeys->len : 0;
             ray_t** lvals = (dvals && dvals->type == RAY_LIST) ? (ray_t**)ray_data(dvals) : NULL;
-            for (int64_t di = 0; di < adn && n_agg < WJ_MAX_AGG; di++) {
+            if (adn > WJ_MAX_AGG) {
+                for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+                return ray_error("limit", "window-join: at most %d aggregations, got %lld", WJ_MAX_AGG, (long long)adn);
+            }
+            for (int64_t di = 0; di < adn; di++) {
                 /* dict-key cell becomes an output column NAME — runtime */
                 int64_t kname_id = sym_cell_runtime_id(dkeys, di);
                 ray_t* expr = lvals ? lvals[di] : NULL;
@@ -12173,76 +11957,43 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         /* Resolve sources, pick result types, allocate result vectors.
          * Raw bare-column form ({name: Col}) is a legacy placeholder — it
          * accepts any column type (numeric or not) and always produces a
-         * nullable i64 column filled with nulls. All true aggregation ops
-         * require a numeric source column. */
-        int8_t agg_result_types[WJ_MAX_AGG];
+         * nullable i64 column filled with nulls. Every other aggregation but
+         * COUNT requires a numeric source column; its result type is what its
+         * base aggregate answers for an empty window of that column. */
         for (int64_t a = 0; a < n_agg; a++) {
-            if (agg_raw[a]) {
-                agg_src_vecs[a]    = NULL;
-                agg_types[a]       = RAY_I64;
-                agg_is_float[a]    = 0;
-                agg_result_types[a] = RAY_I64;
-                agg_result_vecs[a] = ray_vec_new(RAY_I64, left_nrows);
-                if (RAY_IS_ERR(agg_result_vecs[a])) {
-                    ray_t* err = agg_result_vecs[a];
-                    for (int64_t b = 0; b < a; b++) ray_release(agg_result_vecs[b]);
-                    for (int i = 0; i < 4; i++) ray_release(eargs[i]);
-                    return err;
+            ray_t* src = agg_raw[a] ? NULL : ray_table_get_col(right_tbl, agg_src_ids[a]);
+            ray_t* err = NULL;
+            int8_t rt = RAY_I64;
+            if (!agg_raw[a]) {
+                agg_fns[a] = wj_agg_fn(agg_ops[a]);
+                if (!agg_fns[a]) err = ray_error("domain", "window-join: unsupported aggregation op");
+                else if (!src) err = ray_error("domain", "window-join: aggregation source column not found");
+                else if (agg_ops[a] != OP_COUNT) switch (src->type) {
+                    case RAY_I64: case RAY_I32: case RAY_I16: case RAY_BYTE_ONLY:
+                    case RAY_F64: case RAY_F32: case RAY_BOOL:
+                    RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES:
+                        break;
+                    default:
+                        err = ray_error("type", "window-join: aggregation source must be numeric, got %s", ray_type_name(src->type));
                 }
-                continue;
-            }
-            if (agg_ops[a] == 0) {
-                for (int64_t b = 0; b < a; b++) ray_release(agg_result_vecs[b]);
-                for (int i = 0; i < 4; i++) ray_release(eargs[i]);
-                return ray_error("domain", "window-join: unsupported aggregation op");
-            }
-            ray_t* src = ray_table_get_col(right_tbl, agg_src_ids[a]);
-            if (!src) {
-                for (int64_t b = 0; b < a; b++) ray_release(agg_result_vecs[b]);
-                for (int i = 0; i < 4; i++) ray_release(eargs[i]);
-                return ray_error("domain", "window-join: aggregation source column not found");
-            }
-            int8_t t = src->type;
-            /* COUNT never reads source values — accept any column type. Every
-             * other aggregation reads v_i/v_f and requires a numeric source. */
-            if (agg_ops[a] != OP_COUNT) {
-                switch (t) {
-                case RAY_I64: case RAY_I32: case RAY_I16: case RAY_BYTE_ONLY:
-                case RAY_F64: case RAY_F32: case RAY_BOOL:
-                RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES:
-                    break;
-                default:
-                    for (int64_t b = 0; b < a; b++) ray_release(agg_result_vecs[b]);
-                    for (int i = 0; i < 4; i++) ray_release(eargs[i]);
-                    return ray_error("type", "window-join: aggregation source must be numeric, got %s", ray_type_name(t));
+                if (!err) {
+                    ray_t* none = ray_vec_slice(src, 0, 0);
+                    ray_t* probe = RAY_IS_ERR(none) ? none : agg_fns[a](none);
+                    if (!RAY_IS_ERR(none)) ray_release(none);
+                    if (!probe || RAY_IS_ERR(probe)) err = probe ? probe : ray_error("oom", NULL);
+                    else if (!ray_is_atom(probe)) { ray_release(probe); err = ray_error("type", "window-join: aggregation answers no atom"); }
+                    else { rt = (int8_t)-probe->type; ray_release(probe); }
                 }
             }
-            agg_src_vecs[a]  = src;
-            agg_types[a]     = t;
-            agg_is_float[a]  = (t == RAY_F64 || t == RAY_F32);
-
-            int8_t rt;
-            switch (agg_ops[a]) {
-            case OP_COUNT: rt = RAY_I64; break;
-            case OP_AVG:
-            case OP_VAR: case OP_VAR_POP:
-            case OP_STDDEV: case OP_STDDEV_POP:
-            case OP_MEDIAN: rt = RAY_F64; break;
-            case OP_SUM: case OP_PROD:
-                rt = agg_is_float[a] ? RAY_F64 : RAY_I64; break;
-            default: /* MIN/MAX/FIRST/LAST */ rt = t; break;
-            }
-            agg_result_types[a] = rt;
-            agg_result_vecs[a] = ray_vec_new(rt, left_nrows);
+            agg_src_vecs[a] = src;
+            agg_result_vecs[a] = err ? err : ray_vec_new(rt, left_nrows);
             if (RAY_IS_ERR(agg_result_vecs[a])) {
-                ray_t* err = agg_result_vecs[a];
+                err = agg_result_vecs[a];
                 for (int64_t b = 0; b < a; b++) ray_release(agg_result_vecs[b]);
                 for (int i = 0; i < 4; i++) ray_release(eargs[i]);
                 return err;
             }
         }
-
-        /* wj_acc_t is defined at file scope now (used by wj_scan_fn). */
 
         /* Sort right table by (eq_keys..., time) once so each left row only
          * scans the quote rows whose (eq,time) fall inside its window.
@@ -12312,58 +12063,16 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             tmp_sort = NULL;
         }
 
-        /* Preload one sorted source column per aggregation.
-         * After sorting right_sort, the hot loop wants *sequential* access
-         * (SIMD + prefetch friendly) — not an indirect gather through
-         * right_sort[k]. We materialize sorted_src_i[a][k] = value at
-         * right_sort[k] once, then every left row's window scans are a
-         * plain array walk.
-         *
-         * COUNT / raw form carry no source; nothing to preload. PROD and
-         * ops on null-containing columns still go through the slow scan
-         * (see below), so the preload is gated on the easy numeric cases. */
-        int64_t* sorted_i[WJ_MAX_AGG]  = {0};
-        double*  sorted_f[WJ_MAX_AGG]  = {0};
-        uint8_t* sorted_nn[WJ_MAX_AGG] = {0};  /* 0 = null, 1 = value present */
-        ray_t*   sorted_i_hdr[WJ_MAX_AGG] = {0};
-        ray_t*   sorted_f_hdr[WJ_MAX_AGG] = {0};
-        ray_t*   sorted_nn_hdr[WJ_MAX_AGG] = {0};
-        for (int64_t a = 0; a < n_agg; a++) {
-            if (agg_raw[a] || agg_ops[a] == OP_COUNT) continue;
-            ray_t* src = agg_src_vecs[a];
-            if (!src || right_nrows == 0) continue;
-            bool has_nulls = (src->attrs & RAY_ATTR_HAS_NULLS) != 0;
-            if (has_nulls) {
-                sorted_nn[a] = (uint8_t*)scratch_alloc(&sorted_nn_hdr[a],
-                                                        (size_t)right_nrows);
-                if (!sorted_nn[a]) { goto wj_preload_oom; }
-            }
-            if (agg_is_float[a]) {
-                sorted_f[a] = (double*)scratch_alloc(&sorted_f_hdr[a],
-                                                      (size_t)right_nrows * sizeof(double));
-                if (!sorted_f[a]) { goto wj_preload_oom; }
-                int8_t t = agg_types[a];
-                const void* sd = ray_data(src);
-                for (int64_t k = 0; k < right_nrows; k++) {
-                    int64_t rr = right_sort[k];
-                    double v = (t == RAY_F32)
-                        ? (double)((const float*)sd)[rr]
-                        : ((const double*)sd)[rr];
-                    sorted_f[a][k] = v;
-                    if (has_nulls) sorted_nn[a][k] = ray_vec_is_null(src, rr) ? 0 : 1;
-                }
-            } else {
-                sorted_i[a] = (int64_t*)scratch_alloc(&sorted_i_hdr[a],
-                                                       (size_t)right_nrows * sizeof(int64_t));
-                if (!sorted_i[a]) { goto wj_preload_oom; }
-                const void* sd = ray_data(src);
-                int8_t t = agg_types[a];
-                uint8_t at = src->attrs;
-                for (int64_t k = 0; k < right_nrows; k++) {
-                    int64_t rr = right_sort[k];
-                    sorted_i[a][k] = read_col_i64(sd, rr, t, at);
-                    if (has_nulls) sorted_nn[a][k] = ray_vec_is_null(src, rr) ? 0 : 1;
-                }
+        /* Each aggregation's source in sorted rank order, so a left row's window is one slice of it. */
+        ray_t* sorted_src[WJ_MAX_AGG] = {0};
+        bool sort_oom = false;
+        for (int64_t a = 0; a < n_agg && !sort_oom; a++) {
+            if (agg_raw[a]) continue;
+            sorted_src[a] = ray_gather_by_idx(agg_src_vecs[a], right_sort, right_nrows);
+            if (!sorted_src[a] || RAY_IS_ERR(sorted_src[a])) {
+                if (sorted_src[a]) ray_error_free(sorted_src[a]);
+                sorted_src[a] = NULL;
+                sort_oom = true;
             }
         }
 
@@ -12371,15 +12080,11 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             if (rs_hdr) scratch_free(rs_hdr);                       \
             if (rt_hdr) scratch_free(rt_hdr);                       \
             if (tmp_hdr) scratch_free(tmp_hdr);                     \
-            for (int64_t _a = 0; _a < n_agg; _a++) {                \
-                if (sorted_i_hdr[_a])  scratch_free(sorted_i_hdr[_a]);  \
-                if (sorted_f_hdr[_a])  scratch_free(sorted_f_hdr[_a]);  \
-                if (sorted_nn_hdr[_a]) scratch_free(sorted_nn_hdr[_a]); \
-            }                                                       \
+            for (int64_t _a = 0; _a < n_agg; _a++)                  \
+                if (sorted_src[_a]) ray_release(sorted_src[_a]);    \
         } while (0)
 
-        if (0) {
-        wj_preload_oom:
+        if (sort_oom) {
             WJ_CLEANUP_TEMP();
             for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
             for (int i = 0; i < 4; i++) ray_release(eargs[i]);
@@ -12497,12 +12202,9 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         for (int64_t a = 0; a < n_agg; a++) {
             wctx.agg_raw[a]          = (uint8_t)agg_raw[a];
             wctx.agg_ops[a]          = agg_ops[a];
-            wctx.agg_result_types[a] = agg_result_types[a];
-            wctx.agg_is_float[a]     = agg_is_float[a];
-            wctx.sorted_i[a]         = sorted_i[a];
-            wctx.sorted_f[a]         = sorted_f[a];
-            wctx.sorted_nn[a]        = sorted_nn[a];
-            wctx.result_data[a]      = ray_data(agg_result_vecs[a]);
+            wctx.agg_fn[a]           = agg_fns[a];
+            wctx.sorted_src[a]       = sorted_src[a];
+            wctx.result_vec[a]       = agg_result_vecs[a];
             wctx.result_null[a]      = null_stage[a];
         }
 
@@ -12532,6 +12234,11 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
 
         WJ_CLEANUP_TEMP();
         #undef WJ_CLEANUP_TEMP
+        if (atomic_load_explicit(&wctx.failed, memory_order_relaxed)) {
+            for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
+            for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+            return ray_error("domain", "window-join: an aggregation declined a window");
+        }
 
         /* Build result table: left columns + every aggregation column */
         int64_t ncols = ray_table_ncols(left_tbl);
