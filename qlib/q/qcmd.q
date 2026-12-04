@@ -143,14 +143,16 @@
 
 / A setup that links, into a worker's directory, each entry now in the working directory (read once, here): q cannot
 / tell a link from what it names, and in the gate's scratch directory every entry is one (tools/qscratch.sh).  q has no
-/ verb that makes a link, so each is a shell command.
+/ verb that makes a link, so each is a shell command.  On Windows a symbolic link needs a privilege: a directory is a
+/ junction, and a file a hard link, or a symbolic link where the worker is on another volume.
 .qcmd.i.linkset:{[]
   here:system "cd";
   names:string key `:.;
   dirs:.fs.isdir names;
   link:$["w"=first string .z.o;
     {[here;dir;name;isdir] f:{"\"",ssr[x;"/";"\\"],"\""};
-      system "mklink ",$[isdir; "/D "; ""],f[dir,"/",name]," ",f here,"/",name};
+      to:f[dir,"/",name]," ",f here,"/",name;
+      system $[isdir; "mklink /J ",to; "mklink /H ",to," >NUL 2>&1 || mklink ",to]};
     {[here;dir;name;isdir] f:{"'",ssr[x;"'";"'\\''"],"'"}; system "ln -s ",f[here,"/",name]," ",f dir,"/",name}];
   {[link;here;names;dirs;dir] link[here;dir]'[names;dirs];}[link;here;names;dirs]};
 

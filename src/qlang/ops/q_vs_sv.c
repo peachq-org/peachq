@@ -254,14 +254,19 @@ ray_t* q_vs_wrap(ray_t* x, ray_t* y) {
     return q_err(QE_TYPE);
 }
 
-/* join the lane vectors of list y with separator sep -> one lane vector (host==1 appends '\n' to every item, the
- * ` sv host-lines form) */
-static ray_t* str_join(ray_t* y, const char* sep, int64_t sl, int host, int8_t lane) {
+#ifdef RAY_OS_WINDOWS
+#define HOST_EOL "\r\n"
+#else
+#define HOST_EOL "\n"
+#endif
+
+/* join the lane vectors of list y with sep -> one lane vector; term puts sep after EVERY item (` sv, the host's lines) */
+static ray_t* str_join(ray_t* y, const char* sep, int64_t sl, int term, int8_t lane) {
     if (!y || y->type != RAY_LIST) return q_err(QE_TYPE);
     int64_t n = q_count(y);
     ray_t** ev = (ray_t**)ray_data(y);
     const char* ep; int64_t el;
-    int64_t total = host ? n : (n > 0 ? (n - 1) * sl : 0);
+    int64_t total = (term || n == 0 ? n : n - 1) * sl;
     for (int64_t i = 0; i < n; i++) {
         if (!lane_vec_bytes(ev[i], &ep, &el)) return q_err(QE_TYPE);
         total += el;
@@ -272,8 +277,7 @@ static ray_t* str_join(ray_t* y, const char* sep, int64_t sl, int host, int8_t l
     for (int64_t i = 0; i < n; i++) {
         lane_vec_bytes(ev[i], &ep, &el);
         memcpy(buf + w, ep, (size_t)el); w += el;
-        if (host) buf[w++] = '\n';
-        else if (i + 1 < n) { memcpy(buf + w, sep, (size_t)sl); w += sl; }
+        if (term || i + 1 < n) { memcpy(buf + w, sep, (size_t)sl); w += sl; }
     }
     ray_t* r = lane_new(lane, buf, w);
     free(buf);
@@ -412,7 +416,7 @@ ray_t* q_sv_wrap(ray_t* x, ray_t* y) {
     const char* xp; int64_t xl;
     int8_t lane = lane_of(x);
     if (lane && y->type == RAY_LIST && q_str_text_or_bytes(x, &xp, &xl)) return str_join(y, xp, xl, 0, lane);
-    if (q_type_is_null_sym(x)) return y->type == RAY_SYM ? sym_join(y) : str_join(y, "\n", 1, 1, RAY_CHARV);
+    if (q_type_is_null_sym(x)) return y->type == RAY_SYM ? sym_join(y) : str_join(y, HOST_EOL, sizeof HOST_EOL - 1, 1, RAY_CHARV);
     if (x->type == -RAY_BYTE_ONLY) return y->type == RAY_BYTE_ONLY ? byte_decode(y) : q_err(QE_TYPE);
     if (x->type == -RAY_BOOL) return y->type == RAY_BOOL ? bit_compose(y) : q_err(QE_TYPE);
     if (q_type_is_int_atom(x) || q_type_is_int_vec(x) || fkind(x)) return base_decode(x, y);
