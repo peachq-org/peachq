@@ -55,6 +55,17 @@ ray_t* q_index_at(ray_t* x, ray_t* const* ix, int64_t k);
  * else u[S] / v[S;y].  x consumed on success, the caller's on error. */
 ray_t* q_index_amend(ray_t* x, ray_t* const* ix, int64_t k, ray_t* f, ray_t* y);
 
+/* Is dict d a step function?  Its keys carry `s; a keyed table's outer dict too, since `s# "sets the sorted attribute
+ * for the key but copies the outer object" (ref/set-attribute.md:75) and a select-by key is sorted but not a step. */
+int q_index_is_step(ray_t* d);
+
+/* A step dictionary's miss: its keys carry `s (ref/apply.md:308 "keys are a sorted vector") and a key outside the
+ * domain takes the value of the highest key below — `bin` exactly, its -1 (still a miss) below the domain.  A keyed
+ * table is the same dictionary (kb/temporal-data.md:28), so its table `bin` (ref/bin.md Tables: exact on the leading
+ * key columns, stepped on the last, 0N outside) is the step.  pos is Find's answer over keys, consumed; probe
+ * borrowed; a probe bin cannot order keeps the miss it already has. */
+ray_t* q_index_step_fill(ray_t* keys, ray_t* pos, ray_t* probe);
+
 /* The caller's word that the write it brackets lands on a name in place (`d[k]:v`, `d,:e`, by-name amend and
  * upsert), where a new key in a step dict is 'step (basics/errors.md); answers the previous word for the restore. */
 int q_index_in_place(int on);

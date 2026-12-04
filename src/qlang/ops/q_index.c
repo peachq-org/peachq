@@ -178,15 +178,15 @@ static ray_t* keyed_put1(ray_t* x, ray_t* key, ray_t* v);
  * dict's selector itself.  A keyed table is a dict whose domain is a TABLE (kb/faq.md): the same law with the
  * row-seeking Find, whose record answers are an atom and whose runs (a table, a list of rows) are a vector. */
 
-static ray_t* keyed_probe(ray_t* i) {                /* a table domain seeks rows: an atom is its one-column row */
-    if (ray_is_atom(i)) return ray_enlist_fn(&i, 1);
+static ray_t* domain_probe(ray_t* keys, ray_t* i) {  /* a table domain seeks rows: an atom is its one-column row */
+    if (ray_is_atom(i) && q_type_is_table(keys)) return ray_enlist_fn(&i, 1);
     ray_retain(i);
     return i;
 }
 
 static ray_t* dict_pos(ray_t* x, ray_t* probe) {     /* Find over the domain; owned */
     ray_t* keys = ray_dict_slots(x)[0];
-    ray_t* p = q_type_is_table(keys) ? keyed_probe(probe) : (ray_retain(probe), probe);
+    ray_t* p = domain_probe(keys, probe);
     if (!p || RAY_IS_ERR(p)) return p ? p : q_err(QE_OOM);
     ray_t* pos = q_search_find(keys, p);
     ray_release(p);
@@ -253,16 +253,19 @@ static ray_t* run_positions(ray_t* x, ray_t* sel, ray_t* pos) {
     return pos;
 }
 
-/* A step dictionary's miss: its keys carry `s (ref/apply.md:308 "keys are a sorted vector") and a key outside the
- * domain takes the value of the highest key below — `bin` exactly, down to its -1 (still a miss) below the domain —
- * for "the items of i that are outside the domain", so a nested probe steps at its atoms.  pos consumed, probe
- * borrowed; a probe bin cannot order keeps the miss it already has. */
-static ray_t* step_fill(ray_t* keys, ray_t* pos, ray_t* probe) {
+int q_index_is_step(ray_t* d) {
+    ray_t* keys = ray_dict_slots(d)[0];
+    if (!(keys->attrs & RAY_ATTR_SORTED)) return 0;
+    return ray_is_vec(keys) || (q_type_is_table(keys) && (d->attrs & RAY_ATTR_SORTED));
+}
+
+/* "the items of i that are outside the domain" step, so a nested probe steps at its atoms (ref/apply.md:308) */
+ray_t* q_index_step_fill(ray_t* keys, ray_t* pos, ray_t* probe) {
     int64_t n = q_count(keys);
     if (pos->type == RAY_LIST) {
         for (int64_t j = 0, m = q_count(pos); j < m; j++) {
             ray_t* pj = q_index_elem_at(probe, j);
-            ray_t* nj = pj && !RAY_IS_ERR(pj) ? step_fill(keys, q_index_elem_at(pos, j), pj) : NULL;
+            ray_t* nj = pj && !RAY_IS_ERR(pj) ? q_index_step_fill(keys, q_index_elem_at(pos, j), pj) : NULL;
             if (pj) ray_release(pj);
             if (!nj) continue;
             ray_t* nl = ray_list_set(pos, j, nj);     /* cows; consumes pos on ok */
@@ -288,11 +291,16 @@ static ray_t* step_fill(ray_t* keys, ray_t* pos, ray_t* probe) {
     return pos;
 }
 
-/* (value d)@pos, pos being Find's answer: its miss, the count, gathers OUT OF RANGE into the typed null
- * (ref/apply.md Index) — the null row for a table range (`` kt `Jack`London ``).  Consumes pos. */
+/* (value d)@pos, pos being Find's answer: its miss, the count (or a step's -1 or 0N), gathers OUT OF RANGE into the
+ * typed null (ref/apply.md Index) — the null row for a table range (`` kt `Jack`London ``).  Consumes pos. */
 static ray_t* dict_read(ray_t* x, ray_t* pos, ray_t* probe) {
     ray_t* keys = ray_dict_slots(x)[0];
-    if (ray_is_vec(keys) && (keys->attrs & RAY_ATTR_SORTED)) pos = step_fill(keys, pos, probe);
+    if (q_index_is_step(x)) {
+        ray_t* p = domain_probe(keys, probe);
+        if (!p || RAY_IS_ERR(p)) { ray_release(pos); return p ? p : q_err(QE_OOM); }
+        pos = q_index_step_fill(keys, pos, p);
+        ray_release(p);
+    }
     if (RAY_IS_ERR(pos)) return pos;
     ray_t* r = q_index_at(ray_dict_slots(x)[1], &pos, 1);
     ray_release(pos);
