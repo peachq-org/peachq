@@ -545,15 +545,20 @@ static ray_t* case_apply(ray_t* sel, ray_t** args, int64_t n) {
 /* Each Prior of an atomic dyad over a typed vector IS the dyad applied once to x and its predecessors
  * (prev , -1_x) — one vector op where the item loop boxed every pair.  `~` reads two same-typed atoms as `=`
  * does, so it takes `=`'s kernel; an unseeded lead is a miss whatever it reads (ref/differ.md:19), so its
- * predecessors are xprev's plain shift.  NULL: not this shape. */
+ * predecessors are xprev's plain shift.  An empty x has no pair, so the dyad applies to x itself and the
+ * result keeps the type it would have (`deltas `float$()` is 9h).  NULL: not this shape. */
 static ray_t* prior_vector(ray_t* fv, const q_op_t* frow, ray_t* prev, ray_t* x, bool lead_miss) {
-    if (x->type < RAY_BOOL || x->type > RAY_TIME || q_count(x) < 1 || !ray_is_atom(prev) || prev->type != -x->type)
+    if (x->type < RAY_BOOL || x->type > RAY_TIME || !ray_is_atom(prev) || prev->type != -x->type)
         return NULL;
     if (frow && strcmp(frow->name, "~") == 0) {
         frow = q_ops_find("=", 1);
         fv = q_registry_row_value(frow, Q_DYADIC);
     }
     if (!q_eval_apply_lifts_atomic(fv, 2)) return NULL;
+    if (q_count(x) == 0) {
+        ray_t* av[2] = { x, x };
+        return q_eval_apply(fv, frow, av, 2);
+    }
     ray_t* one = ray_i64(lead_miss ? 1 : -1);
     ray_t* pred = lead_miss ? q_xprev_wrap(one, x) : q_drop_wrap(one, x);
     ray_release(one);
