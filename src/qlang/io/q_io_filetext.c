@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- Save Text: `:path 0: strings -------------------------------------- */
+/* ---- Save Text: `:path 0: strings, () an empty line --------------------- */
 static ray_t* ft_save_text(ray_t* fsym, ray_t* y) {
     ray_t* path = q_io_path_operand(fsym);
     if (!path) return q_err(QE_TYPE);
@@ -40,11 +40,11 @@ static ray_t* ft_save_text(ray_t* fsym, ray_t* y) {
         ray_t* e = ray_at_fn(y, ia);
         ray_release(ia);
         if (!e || RAY_IS_ERR(e)) { ray_release(path); return e ? e : q_err(QE_OOM); }
-        if (e->type != -RAY_STR) {
+        if (e->type != -RAY_STR && !(e->type == RAY_LIST && q_count(e) == 0)) {   /* () is the empty line */
             ray_release(e); ray_release(path);
             return q_err(QE_TYPE);
         }
-        total += ray_str_len(e) + 1;                       /* line + '\n' */
+        total += (e->type == -RAY_STR ? ray_str_len(e) : 0) + 1;   /* line + '\n' */
         ray_release(e);
     }
     char* buf = (char*)malloc(total ? total : 1);
@@ -55,8 +55,8 @@ static ray_t* ft_save_text(ray_t* fsym, ray_t* y) {
         ray_t* e = ray_at_fn(y, ia);
         ray_release(ia);
         if (!e || RAY_IS_ERR(e)) { free(buf); ray_release(path); return e ? e : q_err(QE_OOM); }
-        size_t l = ray_str_len(e);
-        memcpy(buf + w, ray_str_ptr(e), l);
+        size_t l = e->type == -RAY_STR ? ray_str_len(e) : 0;
+        if (l) memcpy(buf + w, ray_str_ptr(e), l);
         w += l;
         buf[w++] = '\n';
         ray_release(e);

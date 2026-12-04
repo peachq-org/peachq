@@ -59,6 +59,8 @@ static ray_t* take_run(ray_t* y, int64_t n) {
         ray_t* nil = NULL;        /* `y[::]` — all of y, no index materialised */
         return q_index_at(y, &nil, 1);
     }
+    if (cnt == 0 && n != NULL_I64 && !q_type_is_keyed(y))   /* every index is out of range: y's own nulls (wp/iterators/index.md:457) */
+        return slice_at(y, 0, n < 0 ? -n : n, 0, 0);
     ray_t* nv = ray_i64(n);
     if (RAY_IS_ERR(nv)) return nv;
     ray_t* r = take_kernel(y, nv);
@@ -216,7 +218,7 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
         return take_unify(take_kernel(y, x));
     /* take from an empty GENERAL list fills with its prototype — the empty
      * list itself: `flip (5#.Q.res)!(5#())` must be a 0-row table
-     * (ref/dotq.md:1311); the typed twin `3#0#0` -> `0 0 0` already fills. */
+     * (ref/dotq.md:1311); a typed empty list fills with its nulls (take_run). */
     if (y->type == RAY_LIST && q_count(y) == 0 && n != 0 && n != NULL_I64) {
         int64_t k = n < 0 ? -n : n;
         ray_t* out = ray_list_new(k);
@@ -264,6 +266,8 @@ ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
         if (!y || !ray_is_atom(y)) return q_err(QE_TYPE);
         return q_funsql_dict_drop_keys(y, x);
     }
+    if (x && y && q_type_is_keyed(x))     /* kt _ k: the entries law, the key found by Find (ref/drop.md:54) */
+        return q_funsql_entries_drop(y, x);
     if (x && y && !ray_is_atom(x) && (q_type_is_keyed(y) || (x->type == RAY_SYM && q_type_is_table(y))))
         return q_funsql_entries_drop(x, y);   /* keyed tables + table columns */
     int64_t i;
