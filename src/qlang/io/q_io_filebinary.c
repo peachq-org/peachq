@@ -4,12 +4,15 @@
  * of `y` goes through q_io_file_triple + q_io_read_slice, inheriting offset
  * clamping, decompression and the restricted gate.  The type alphabet is
  * `0:`'s through the cast home and nothing else is — `0:` TOKENIZES text
- * (upper case), `1:` REINTERPRETS bytes (lower case).  Deferred 'nyi: the
- * anymap write and the 4-item compressed write.  Inputs borrowed. */
+ * (upper case), `1:` REINTERPRETS bytes (lower case).  A payload with no
+ * element width is written by `set`'s kdb data-file writer (ref/file-binary.md:
+ * "similar to set"), never by a `.h.tx` suffix.  Deferred 'nyi: a symbol
+ * payload, and a compressed raw write of anything but bytes.  Inputs borrowed. */
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h"  /* the wrapper's own declaration */
 #include "qlang/base/q_err.h"
 #include "qlang/io/q_io.h"
+#include "qlang/net/q_wirefile.h"  /* q_wirefile_write(_zip) — set's kdb data-file writer */
 #include "qlang/ops/q_dollar.h"  /* q_cast_designator, q_dollar_cast */
 #include <stdlib.h>
 #include <string.h>
@@ -175,11 +178,21 @@ static ray_t* fb_read(ray_t* x0, ray_t* x1, ray_t* y) {
     return r;
 }
 
-/* Save Binary: the raw bytes of `y`, the file symbol back.  An atom is its own
- * one-element vector, so `enlist` supplies the payload; anything with no fixed
- * element layout is the deferred anymap form. */
+/* The width of one element of y's raw bytes, an atom counting as its own
+ * vector; 0 for a general list, table, dictionary or function. */
+static uint8_t fb_width(ray_t* y) {
+    int8_t t = ray_is_atom(y) ? (int8_t)-y->type : y->type;
+    return t > 0 ? ray_type_sizes[(uint8_t)t] : 0;
+}
+
+/* Save Binary: the raw bytes of `y`, or the file `set` writes when it has no
+ * element width; the file symbol back. */
 static ray_t* fb_save(ray_t* fsym, ray_t* y) {
     if (!y) return q_err(QE_TYPE);
+    if (!fb_width(y)) {
+        ray_t* r = q_wirefile_write(fsym, y);
+        return r ? r : q_err(QE_TYPE);
+    }
     ray_t* path = q_io_file_path(fsym);
     if (!path) return q_err(QE_TYPE);
     ray_t* bad;
@@ -192,7 +205,7 @@ static ray_t* fb_save(ray_t* fsym, ray_t* y) {
         if (ray_is_atom(y)) v = q_enlist_wrap(&y, 1);
         else ray_retain(v);
         if (!v || RAY_IS_ERR(v)) { ray_release(path); return v ? v : q_err(QE_OOM); }
-        uint8_t esz = v->type > 0 ? ray_type_sizes[(uint8_t)v->type] : 0;
+        uint8_t esz = fb_width(v);                /* 0: an atom enlist boxes */
         if (!esz || v->type == RAY_STR || v->type == RAY_SYM) {
             ray_release(v);
             ray_release(path);
@@ -215,12 +228,14 @@ ray_t* q_io_filebinary_wrap(ray_t* x, ray_t* y) {
         ray_t** e = (ray_t**)ray_data(x);
         if (n == 2) return fb_read(e[0], e[1], y);
         /* (file;blockSize;algorithm;level) — ref/file-binary.md § Compression:
-         * Save Binary's raw bytes through the container. */
+         * Save Binary through the container, as set's compressed form. */
         if (n == 4 && e[0] && e[0]->type == -RAY_SYM) {
             int64_t lbs, alg, lvl;
             if (!q_type_strict_i64(e[1], &lbs) || !q_type_strict_i64(e[2], &alg) ||
                 !q_type_strict_i64(e[3], &lvl))
                 return q_err(QE_TYPE);
+            if (y && !fb_width(y))
+                return q_wirefile_write_zip(e[0], y, q_io_zip_param(lbs), q_io_zip_param(alg), q_io_zip_param(lvl));
             if (alg == 3 || alg == 5) return q_err(QE_NYI);
             if (alg == 0) return fb_save(e[0], y);
             if (!y || ray_is_atom(y) || y->type != RAY_BYTE_ONLY)
