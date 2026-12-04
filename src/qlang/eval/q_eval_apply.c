@@ -350,7 +350,7 @@ ray_t** q_eval_apply_view_slots(ray_t* v) {
                ? car_slots(v) : NULL;
 }
 
-/* composition carrier (ref/apply.md Composition): [u, g] — u unary */
+/* composition carrier (ref/apply.md Composition): [u, g] — u applied to g's result */
 static ray_t* comp_new(ray_t* u, ray_t* g) {
     ray_t* c = car_new(Q_EVAL_CAR_COMP, 2);
     if (RAY_IS_ERR(c)) return c;
@@ -1690,12 +1690,13 @@ static ray_t* iter_call(ray_t* it, ray_t** args, int64_t n) {
     return q_eval_apply_deriv_new(q_eval_apply_iter_id(it), args[0], frow);
 }
 
-/* `'` in BRACKET form with VALUES (ref/compose.md): one value derives Each
- * (`'[count]` is `count'`), two or more COMPOSE — right to left, each outer
- * value any unary applicable value (a handle: `'[-1;f]`, kdb-common require.q:288)
- * applied through comp_call's seam, the derived rank the innermost value's. */
 static ray_t* apply_valence_sibling(ray_t* head, int64_t n, const q_op_t** row);
 
+/* `'` in BRACKET form with VALUES (ref/compose.md): one value derives Each
+ * (`'[count]` is `count'`), two or more COMPOSE — right to left, each outer
+ * value any applicable value (a handle: `'[-1;f]`, kdb-common require.q:288)
+ * applied to one argument through comp_call's seam, so a function of higher rank projects;
+ * the derived rank is the innermost value's. */
 static ray_t* compose_apply(ray_t** args, int64_t n) {
     if (n < 1) return q_err(QE_RANK);
     /* the innermost value may be a list or dict, an applicable value of rank 1 (ref/compose.md:21-23) */
@@ -1708,8 +1709,7 @@ static ray_t* compose_apply(ray_t** args, int64_t n) {
     ray_t* r = args[n - 1];
     ray_retain(r);
     for (int64_t i = n - 2; i >= 0; i--) {
-        int64_t k = rank_of(args[i]);
-        ray_t* c = (k >= 0 && k != 1) ? q_err(QE_RANK) : comp_new(args[i], r);
+        ray_t* c = comp_new(args[i], r);
         ray_release(r);
         if (RAY_IS_ERR(c)) return c;
         r = c;
