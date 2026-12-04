@@ -527,7 +527,7 @@ static int assign_locked(int64_t sym, int local) {
 
 int q_eval_assign_locked(int64_t sym) { return assign_locked(sym, write_is_local(sym)); }
 
-/* `name::v` at the root binds a reserved name's root slot as `set` does; bare `name` still parses to the keyword */
+/* a view `name::e` at the root binds a reserved name's root slot as `set` does; bare `name` still parses to the keyword */
 int q_eval_global_assign_locked(int64_t sym) {
     return q_env_scope_ctx() && q_eval_assign_locked(sym);
 }
@@ -653,14 +653,14 @@ static ray_t* pattern_cond(ray_t** e, int64_t n) {
 /* `:`/`::` assignment — both take THE locality law: a `:` target is in the frame by construction (a parse-time
  * local, seeded at entry), `::` on a param/local writes the local (function-notation.md "Name scope"), anything
  * else is the global.  Returns the assigned value. */
-static ray_t* assign_eval(ray_t* target, ray_t* rhs, int global) {
+static ray_t* assign_eval(ray_t* target, ray_t* rhs) {
     q_assign_target_t k = q_parse_assign_target(target);
     if (k == Q_TARGET_NONE) return q_err(QE_ASSIGN);
     if (k == Q_TARGET_PATTERN) return pattern_assign(target, rhs);
     if (k == Q_TARGET_INDEX) return indexed_assign(target, NULL, rhs);
     /* locality is the name's in the running lambda, so it is read once: nothing the right side does moves it */
     int local = write_is_local(target->i64);
-    if ((!global || q_env_scope_ctx()) && assign_locked(target->i64, local)) return q_err(QE_ASSIGN);
+    if (assign_locked(target->i64, local)) return q_err(QE_ASSIGN);
     ray_t* v = q_eval_apply_concrete(q_eval(rhs));    /* boundary seam: assignment */
     if (RAY_IS_ERR(v)) return v;
     Q_ASSERT_CONCRETE(v);                  /* env-set tripwire */
@@ -963,7 +963,7 @@ ray_t* q_eval_statement(const char* src, int* parsed) {
     if (parsed) *parsed = 1;
     int64_t scope = q_env_scope(Q_ENV_SCOPE_SESSION);   /* fresh text resolves at the session `\d`, as a load's frames do */
     ray_t* pos = NULL;
-    ray_t* ast = q_parse_at(src, &pos);
+    ray_t* ast = q_parse_statement(src, &pos);
     if (!ast || RAY_IS_ERR(ast)) {
         if (parsed) *parsed = 0;         /* the statement never ran — see q_eval.h */
         ray_t* e = ast ? ast : q_err(QE_PARSE);
@@ -986,8 +986,8 @@ ray_t* q_eval_statement(const char* src, int* parsed) {
         q_dbg_text_push(text, pos);
     }
     ray_t* r;
-    int silent = 1;
-    if (!q_view_intercept(ast, src, &r)) {
+    int silent = 1, opaque;
+    if (!q_view_intercept(ast, src + q_parse_intake(src, strlen(src), &opaque), &r)) {
         silent = q_parse_is_assign(ast);
         r = q_eval(ast);
     }
@@ -1476,7 +1476,7 @@ ray_t* q_eval(ray_t* node) {
             q_assign_head_t asg = q_parse_assign_head(h, &opv, &row);
             if (asg != Q_HEAD_NONE && q_parse_assign_target(e[1]) != Q_TARGET_NONE) {
                 ret = asg == Q_HEAD_THROUGH ? modassign_eval(opv, row, e[1], e[2])
-                                            : assign_eval(e[1], e[2], asg == Q_HEAD_GLOBAL);
+                                            : assign_eval(e[1], e[2]);
                 goto out;
             }
         }

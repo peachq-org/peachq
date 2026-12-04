@@ -244,7 +244,7 @@ static void syntax_strict(syntax_t *t, int stmt, int a, int b) {
     char *msg = e ? e->msg : NULL;
     if (e) ml = e->ml;
     else {
-        ray_t *pos = NULL, *r = q_parse_at(s, &pos);
+        ray_t *pos = NULL, *r = q_parse_statement(s, &pos);
         int keep = r && !(pos && RAY_IS_ERR(pos));
         if (r && RAY_IS_ERR(r)) {
             int64_t at = pos && pos->type == RAY_I64 && pos->len >= 2 ? ((int64_t *)ray_data(pos))[1] : 0;
