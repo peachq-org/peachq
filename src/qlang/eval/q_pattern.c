@@ -1,6 +1,6 @@
 /* q_pattern — see q_pattern.h. */
-#include <string.h>
 #include "qlang/q_count.h"
+#include <string.h>
 #include "qlang/eval/q_pattern.h"
 #include "qlang/eval/q_eval.h"      /* q_eval — a constant's value, a filter's function; q_eval_apply_value */
 #include "qlang/parse/q_parse.h"    /* q_parse_assign_head — the `p:f` and `:f` heads */

@@ -372,6 +372,8 @@ static size_t ctx_span_text(ctx_span_t* s) {
 /* `keep_comments` (.Q.ld) only groups: each comment line is an entry of its own, borrowed and not NUL-terminated,
  * cut out of the statement around it, and nothing is captured as documentation.  `spans` (with keep_comments) takes
  * every entry in fn's place as byte offsets into src, a block as one entry (q_ctx_file_spans). */
+static int ctx_load_stmt(const char* s, size_t n, int64_t line, void* u);
+
 static int ctx_walk_script(const char* src, size_t len, int64_t file_sym, int value_door, int keep_comments,
                            q_ctx_stmt_fn fn, q_ctx_span_fn spans, void* u) {
     if (!src) { src = ""; len = 0; }     /* an empty read owns no buffer; `src + len` must stay defined */
@@ -460,7 +462,12 @@ static int ctx_walk_script(const char* src, size_t len, int64_t file_sym, int va
                 if (spans) { block = line; block_line = lineno; }
                 break;
             }
-            if (trim[0] == '/') {                    /* a comment line, or the `/` opening a block: no flush */
+            /* a script's `#!` first line, and an indented line before its first statement, which has nothing to
+             * continue, are comment too (q 5: q-lint syntax.cases:24, multiline.cases:72-96).  Text RUN with no
+             * file is no script and has no head (owner 2026-12-04: `-eval ' show 5'` shows 5) */
+            int script = !value_door && (file_sym || fn != ctx_load_stmt);
+            int head   = script && (indented ? !span.live : lineno == 1 && tlen > 1 && trim[0] == '#' && trim[1] == '!');
+            if (trim[0] == '/' || head) {            /* a comment line, or the `/` opening a block: no flush */
                 in_block = tlen == 1 && !indented;   /* an indented lone `/` is a comment (qstats linalg.q:50) */
                 if (keep_comments || in_block) ctx_span_cut(&span, line);
                 else ctx_span_gap(&span, line);

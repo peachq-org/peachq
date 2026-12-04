@@ -312,6 +312,37 @@ static ray_t *scan_num_literal(const char *src, int *p) {
     return v;
 }
 
+/* What follows a string's `\`: basics/syntax.md's table (`\"` `\\` `\n` `\r` `\t`, `\NNN` "character with octal value
+ * NNN (3 digits)") and `\/`, a slash (q 5: "a\/b" is "a/b", q-lint syntax.cases:79).  The bytes read, 0 for any other. */
+static int str_escape(const char *s, char *out) {
+    static const char WRITTEN[] = "\"\\nrt/", MEANT[] = "\"\\\n\r\t/";
+    const char *k = *s ? strchr(WRITTEN, *s) : NULL;
+    if (k) { *out = MEANT[k - WRITTEN]; return 1; }
+    if (s[0] < '0' || s[0] > '3' || s[1] < '0' || s[1] > '7' || s[2] < '0' || s[2] > '7') return 0;
+    *out = (char)((s[0] - '0') * 64 + (s[1] - '0') * 8 + (s[2] - '0'));
+    return 3;
+}
+
+/* A string runs to its closing quote, an escaped byte never closing it, and is read whole: one char is an atom, any
+ * other count a char vector, and an escape outside str_escape's set refuses the string (q 5, q-lint syntax.cases:76). */
+static ray_t *scan_string(const char *src, int *p) {
+    int s = *p + 1, e = s, dl = 0;
+    while (src[e] && src[e] != '"') e += src[e] == '\\' && src[e + 1] ? 2 : 1;
+    if (src[e] != '"') { g_scan_open_str = 1; g_die_at = s - 1; q_die("unterminated string"); }
+    *p = e + 1;
+    if (g_scan_words) return NULL;
+    char *db = malloc((size_t)(e - s) + 1);
+    if (!db) q_die(DIE_OOM);
+    for (int i = s, k = 1; i < e; i += k, dl++) {
+        k = src[i] == '\\' ? 1 + str_escape(src + i + 1, &db[dl]) : 0;
+        if (k == 1) { free(db); q_die("string escape"); }
+        if (!k) { db[dl] = src[i]; k = 1; }
+    }
+    ray_t *v = dl == 1 ? ray_char((uint8_t)db[0]) : ray_charv(db, (int64_t)dl);
+    free(db);
+    return v;
+}
+
 /* A lone `:` next (past spaces) makes the token before it a source NAME, not an
  * infix verb.  ref/index.md:81 publishes the assign-through-operator set as an
  * explicit GLYPH list (`+: -: … ,:`); ref/assign.md scopes `x op:y` to "a binary
@@ -446,50 +477,7 @@ static Tokens scan(const char *src) {
             }
         }
         else if (c == '"') {
-            /* String literal: scan to the closing quote, honouring `\` escapes
-             * (the escaped byte is skipped so an escaped quote does not close
-             * the string).  Escapes DECODE here (feat/q-file-text): \" \\ \n
-             * \t \r and 1..3-digit octal \ooo (the "\001" FIX-separator idiom
-             * in ref/file-text.md).  q_fmt re-escapes on display, so literal
-             * round-trips are unchanged; `count "a\nb"` becomes kdb-true. */
-            p++;                     /* past opening quote */
-            int s = p;
-            while (src[p] && src[p] != '"') {
-                if (src[p] == '\\' && src[p+1]) p += 2;   /* skip escaped char */
-                else p++;
-            }
-            if (src[p] != '"') { g_scan_open_str = 1; g_die_at = s - 1; q_die("unterminated string"); }
-            int len = p - s;
-            p++;                     /* past closing quote */
-            char* db = malloc((size_t)len + 1);
-            if (!db) q_die(DIE_OOM);
-            int dl = 0;
-            for (int i = 0; i < len; ) {
-                char ch = src[s + i];
-                if (ch != '\\' || i + 1 >= len) { db[dl++] = ch; i++; continue; }
-                char esc = src[s + i + 1];
-                if      (esc == 'n')  { db[dl++] = '\n'; i += 2; }
-                else if (esc == 't')  { db[dl++] = '\t'; i += 2; }
-                else if (esc == 'r')  { db[dl++] = '\r'; i += 2; }
-                else if (esc == '"')  { db[dl++] = '"';  i += 2; }
-                else if (esc == '\\') { db[dl++] = '\\'; i += 2; }
-                else if (esc >= '0' && esc <= '7') {
-                    int v = 0, k = 0;
-                    while (k < 3 && i + 1 + k < len &&
-                           src[s + i + 1 + k] >= '0' && src[s + i + 1 + k] <= '7') {
-                        v = v * 8 + (src[s + i + 1 + k] - '0');
-                        k++;
-                    }
-                    db[dl++] = (char)v;
-                    i += 1 + k;
-                }
-                else { db[dl++] = ch; i++; }   /* unknown escape: keep the '\' */
-            }
-            /* string-C3: "a" is a char ATOM (-10h), anything else a char
-             * VECTOR (10h) — "" included (THE empty char vector). */
-            if (dl == 1) EMIT(T_NOUN, ray_char((uint8_t)db[0]));
-            else         EMIT(T_NOUN, ray_charv(db, (int64_t)dl));
-            free(db);
+            EMIT(T_NOUN, scan_string(src, &p));
             noun_pos = 1;
         }
         else if (c == '`' && (lit = scan_text_literal(src, &p, &capture))) {
@@ -2556,6 +2544,21 @@ static ray_t *tokens_gap(ray_t *l, const char *s, int a, int b) {
     return l;
 }
 
+/* Whether the brackets nest: a closer answers the last opener still open, and none stays open (kdb's -4! refuses
+ * `r:[`, `r:)` and `r:'(`, q-lint grammar_tokens.json). */
+static int nests(const Token *t, int n) {
+    TKind *open = malloc((size_t)n * sizeof *open);
+    if (!open) q_die(DIE_OOM);
+    int d = 0, ok = 1;
+    for (int i = 0; ok && i < n; i++) {
+        TKind k = t[i].kind, opener = k == T_RPAREN ? T_LPAREN : k == T_RBRACE ? T_LBRACE : k == T_RBRACK ? T_LBRACK : T_EOF;
+        if (k == T_LPAREN || k == T_LBRACE || k == T_LBRACK) open[d++] = k;
+        else if (opener != T_EOF) ok = d && open[--d] == opener;
+    }
+    free(open);
+    return ok && !d;
+}
+
 ray_t *q_parse_tokens(const char *src, int64_t n) {
     if (n > INT_MAX - 1) return q_err(QE_DOMAIN);
     if (!q_registry_ready()) return q_err(QE_INIT);
@@ -2563,6 +2566,7 @@ ray_t *q_parse_tokens(const char *src, int64_t n) {
     if (setjmp(q_err_jmp)) return die_answer();
     g_scan_words = 1;
     Tokens ts = scan(src);
+    if (!nests(ts.t, ts.n)) q_die("unbalanced bracket");
     ray_t *l = ray_list_new(ts.n > 1 ? ts.n * 2 : 1);
     int at = 0;
     for (int i = 0; i < ts.n - 1; i++) {
