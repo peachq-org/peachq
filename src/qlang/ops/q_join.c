@@ -612,11 +612,18 @@ static ray_t* qj_lj_core(ray_t* x, ray_t* y, int mode, int inner) {
     return out;
 }
 
-ray_t* q_lj_wrap(ray_t* x, ray_t* y)  { return qj_lj_core(x, y, 0, 0); }
-ray_t* q_ljf_wrap(ray_t* x, ray_t* y) { return qj_lj_core(x, y, 1, 0); }
+/* lj, pj, aj and wj take their left table by value or by name; a named table is updated in place (ref/lj.md) */
+static ray_t* qj_lj_named(ray_t* x, ray_t* y, int mode) {
+    int64_t sym;
+    ray_t* t = q_table_operand(x, &sym);
+    return q_table_operand_set(x, sym, qj_lj_core(t ? t : x, y, mode, 0));
+}
+
+ray_t* q_lj_wrap(ray_t* x, ray_t* y)  { return qj_lj_named(x, y, 0); }
+ray_t* q_ljf_wrap(ray_t* x, ray_t* y) { return qj_lj_named(x, y, 1); }
 ray_t* q_ij_wrap(ray_t* x, ray_t* y)  { return qj_lj_core(x, y, 0, 1); }
 ray_t* q_ijf_wrap(ray_t* x, ray_t* y) { return qj_lj_core(x, y, 1, 1); }
-ray_t* q_pj_wrap(ray_t* x, ray_t* y)  { return qj_lj_core(x, y, 2, 0); }
+ray_t* q_pj_wrap(ray_t* x, ray_t* y)  { return qj_lj_named(x, y, 2); }
 
 /* ---- ej ---------------------------------------------------------------------
  * ref/ej.md: `ej[c;t1;t2]` — one combined record for EACH matching pair
@@ -1007,22 +1014,17 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
     return out;
 }
 
-ray_t* q_aj_wrap(ray_t** args, int64_t n) {
+static ray_t* qj_aj_named(ray_t** args, int64_t n, int use_t2_time, int fill) {
     if (n != 3) return q_err(QE_RANK);
-    return qj_aj_core(args[0], args[1], args[2], 0, 0);
+    int64_t sym;
+    ray_t* t1 = q_table_operand(args[1], &sym);
+    return q_table_operand_set(args[1], sym, qj_aj_core(args[0], t1 ? t1 : args[1], args[2], use_t2_time, fill));
 }
-ray_t* q_aj0_wrap(ray_t** args, int64_t n) {
-    if (n != 3) return q_err(QE_RANK);
-    return qj_aj_core(args[0], args[1], args[2], 1, 0);
-}
-ray_t* q_ajf_wrap(ray_t** args, int64_t n) {
-    if (n != 3) return q_err(QE_RANK);
-    return qj_aj_core(args[0], args[1], args[2], 0, 1);
-}
-ray_t* q_ajf0_wrap(ray_t** args, int64_t n) {
-    if (n != 3) return q_err(QE_RANK);
-    return qj_aj_core(args[0], args[1], args[2], 1, 1);
-}
+
+ray_t* q_aj_wrap(ray_t** args, int64_t n)   { return qj_aj_named(args, n, 0, 0); }
+ray_t* q_aj0_wrap(ray_t** args, int64_t n)  { return qj_aj_named(args, n, 1, 0); }
+ray_t* q_ajf_wrap(ray_t** args, int64_t n)  { return qj_aj_named(args, n, 0, 1); }
+ray_t* q_ajf0_wrap(ray_t** args, int64_t n) { return qj_aj_named(args, n, 1, 1); }
 
 /* ---- asof -------------------------------------------------------------------
  * ref/asof.md: `t asof d` — d is a dict (one lookup -> dict result) or table
@@ -1152,12 +1154,7 @@ static ray_t* qj_wj_read_col(void* ctx, ray_t* col) {
     return col;
 }
 
-static ray_t* qj_wj_core(ray_t** args, int64_t n, int mode) {
-    if (n != 4) return q_err(QE_RANK);
-    ray_t* w = args[0];
-    ray_t* f = args[1];
-    ray_t* t = args[2];
-    ray_t* spec = args[3];
+static ray_t* qj_wj_core(ray_t* w, ray_t* f, ray_t* t, ray_t* spec, int mode) {
     if (!w || w->type != RAY_LIST || q_count(w) != 2)
         return q_err(QE_TYPE);
     if (!t || t->type != RAY_TABLE)
@@ -1276,8 +1273,15 @@ static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, i
     return r;
 }
 
-ray_t* q_wj_wrap(ray_t** args, int64_t n)  { return qj_wj_core(args, n, 0); }
-ray_t* q_wj1_wrap(ray_t** args, int64_t n) { return qj_wj_core(args, n, 1); }
+static ray_t* qj_wj_named(ray_t** args, int64_t n, int mode) {
+    if (n != 4) return q_err(QE_RANK);
+    int64_t sym;
+    ray_t* t = q_table_operand(args[2], &sym);
+    return q_table_operand_set(args[2], sym, qj_wj_core(args[0], args[1], t ? t : args[2], args[3], mode));
+}
+
+ray_t* q_wj_wrap(ray_t** args, int64_t n)  { return qj_wj_named(args, n, 0); }
+ray_t* q_wj1_wrap(ray_t** args, int64_t n) { return qj_wj_named(args, n, 1); }
 
 /* ---- generic item access (joins wave) -------------------------------------
  * One boxed item of any sequence: strings iterate CHARS (1-char -RAY_STR

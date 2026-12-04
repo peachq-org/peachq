@@ -43,6 +43,9 @@ int64_t q_table_col_index(ray_t* t, int64_t nm);
  * returns the borrowed target and sets *sym_out to the name id, or -1 for
  * by-value.  NULL => not a table. */
 ray_t* q_table_operand(ray_t* y, int64_t* sym_out);
+/* The result r (consumed) of a verb over that operand: by value r itself, by name r written back through the
+ * handle and the name y answered.  An error r passes through and writes nothing. */
+ray_t* q_table_operand_set(ray_t* y, int64_t sym, ray_t* r);
 
 /* THE payload shape law: normalize an insert/upsert/Join payload y against a
  * FLAT target schema into an owned plain table of new rows.  Two laws only:

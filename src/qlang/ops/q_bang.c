@@ -1,6 +1,6 @@
 /* q_bang — the single C home for the `!` verb.  Principles:
  *  - Value semantics: values -> values, unit-testable in isolation.  The ONE env touch is the
- *    documented `N!`name` amend, which rides q_table_operand + q_env_set exactly as xkey does.
+ *    documented `N!`name` amend, which rides q_table_operand + q_table_operand_set exactly as xkey does.
  *  - q_bang_dispatch owns every INT left operand: 0N show, negative internal
  *    fns (the `-N!` home; q names delegate `name:-N!`), N>=0 enkey; else dict. 
  * 
@@ -15,7 +15,7 @@
                                          * q_type_is_int_atom, q_type_iatom_val, q_table_flatten,
                                          * q_mmu_class/q_math_numeric_matrix/q_lsq_wrap (lsq) */
 #include "qlang/q_builtins.h"   /* q_parse_builtin_fn, q_tokens_fn, q_md5_fn, q_dotq_btoa_fn, q_dotq_sha1_fn */
-#include "qlang/q_env.h"        /* q_env_set — the one global-set home (`N!`name`) */
+#include "qlang/q_env.h"        /* q_env_scope */
 #include "qlang/ops/q_table.h"  /* q_table_operand — a table by value or by name */
 #include "qlang/io/q_json.h"       /* q_json_serialize (.j.j), q_json_deserialize (.j.k) */
 #include "qlang/net/q_wire.h"       /* q_wire_serialize/_deserialize/_compress, Q_WIRE_ASYNC */
@@ -168,12 +168,7 @@ ray_t* q_bang_enkey(int64_t nkey, ray_t* y) {
         if (RAY_IS_ERR(vt)) { ray_release(kt); return vt; }
         r = ray_dict_new(kt, vt);
     }
-    if (sym < 0) return r;
-    ray_err_t e = q_env_handle_set(sym, r);               /* retains */
-    ray_release(r);
-    if (e != RAY_OK) return q_env_err(e);
-    ray_retain(y);
-    return y;
+    return q_table_operand_set(y, sym, r);
 }
 
 /* q `x!y` — dict make.  One `count` gate covers vector!vector AND table!table

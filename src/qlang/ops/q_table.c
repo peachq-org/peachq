@@ -776,6 +776,15 @@ ray_t* q_table_operand(ray_t* y, int64_t* sym_out) {
     return NULL;
 }
 
+ray_t* q_table_operand_set(ray_t* y, int64_t sym, ray_t* r) {
+    if (sym < 0 || !r || RAY_IS_ERR(r)) return r;
+    ray_err_t e = q_env_handle_set(sym, r);               /* retains */
+    ray_release(r);
+    if (e != RAY_OK) return q_env_err(e);
+    ray_retain(y);
+    return y;
+}
+
 /* A table's column dict (colnames ! list-of-columns) — the table half of the flip law, and what every internal
  * reader of a table's REAL columns (index, search, mmu, the funsql merges) composes on. */
 ray_t* q_table_to_dict(ray_t* x) {
@@ -965,14 +974,7 @@ ray_t* q_xkey_wrap(ray_t* x, ray_t* y) {
         ray_release(reord);
         if (!keyed || RAY_IS_ERR(keyed)) return keyed;
     }
-    if (sym >= 0) {
-        ray_err_t e = q_env_handle_set(sym, keyed);       /* retains */
-        ray_release(keyed);
-        if (e != RAY_OK) return q_env_err(e);
-        ray_retain(y);
-        return y;
-    }
-    return keyed;
+    return q_table_operand_set(y, sym, keyed);
 }
 
 /* q `x xgroup y` — key by x, remaining columns become per-group nested lists
