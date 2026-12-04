@@ -8,11 +8,11 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"  /* q_type_is_int_vec — the `.z.zd` triple */
 #include "qlang/q_env.h"        /* q_env_get — `.z.zd` lives as a plain global */
-#include "qlang/q_prim.h"       /* q_str_text_bytes — nested CHAR rows; q_attr_* — the disk attribute byte */
+#include "qlang/q_prim.h"       /* q_str_text_bytes — nested CHAR rows; q_attr_* — the disk attribute byte; q_search_find */
 #include "qlang/ops/q_index.h"  /* q_index_elem_at — nested row reads */
 #include "qlang/ops/q_table.h"  /* the row law a splay append types its new rows by */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_concrete, q_eval_apply_value */
-#include "qlang/q_registry.h"   /* the `,` value the append fallback composes on */
+#include "qlang/q_registry.h"   /* the `,` value the append fallback composes on; `distinct` for an anymap's `##` */
 #include "store/fileio.h"     /* ray_file_rename — THE platform-armed replace-by-rename */
 #include <stdio.h>   /* fopen/fread — the header probe reads raw prefix bytes */
 #include <stdlib.h>
@@ -228,9 +228,9 @@ static ray_t* wf_read_nested(int8_t elem, ray_t* path, const uint8_t* off, int64
  * `<col>` holds one i64 slot per row, `(tag << 56) | offset` into the arena `<col>#` (a shape D page, then objects);
  * `<col>##` is the symbol table the arena's i32 symbol indices name.  Grammar (tools/kdbfix/kx.py is the same
  * reading): a long header `fb 00 type attr 01000000 count(8)`, a short header `0x80|(type-1)` + 1-byte count, or an
- * atom `0x7f - type` + its bytes.  A list (type 0 or 77) and a table (98: names, then the list of columns) hold slots
- * of their own.  Slot tag 0 or 1 is an offset; tag 3 and a dict object are not decoded and answer 'nyi, as does any
- * header this grammar does not name.  kdb's writer shares objects (ref/get.md: consecutive address-matching objects
+ * atom `0x7f - type` + its bytes.  A list (type 0 or 77), a table (98: names, then the list of columns) and a dict
+ * (99: keys, then values) hold slots of their own.  Slot tag 0 or 1 is an offset; tag 3 is not decoded and answers
+ * 'nyi, as does any header this grammar does not name.  kdb's writer shares objects (ref/get.md: consecutive address-matching objects
  * and empty vectors are written once), so an offset decodes ONCE and every slot naming it holds the same value.  The
  * nesting cap stops a slot that leads back to itself.  `budget` bounds the LOGICAL size of what is built — the size
  * the value has once written out, each use of a shared list or table counted in full, each use of a shared vector
@@ -343,6 +343,13 @@ static ray_t* wf_any_table(ray_t* pair) {
     return t ? t : q_err(QE_OOM);
 }
 
+/* A cell's width in the arena, for the reader and the writer: a symbol is its i32 position in `##`; 0 for a type
+ * the grammar has not got. */
+static size_t wf_any_width(int t) {
+    int8_t tag = t == RAY_SYM ? 0 : wf_simple_tag((uint8_t)t);
+    return t == RAY_SYM ? 4 : tag ? ray_type_sizes[(uint8_t)tag] : 0;
+}
+
 static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
     if (o >= c->n) return q_err(QE_CORRUPT);
     const uint8_t* a = c->a + o;
@@ -360,8 +367,7 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
         t = (lead & 0x7f) + 1; n = a[1]; hdr = 2;
     } else if (lead >= 0x6c && lead <= 0x7e) {
         t = 0x7f - lead;
-        int8_t tag = t == RAY_SYM ? 0 : wf_simple_tag((uint8_t)t);
-        size_t w = t == RAY_SYM ? 4 : tag ? ray_type_sizes[(uint8_t)tag] : 0;
+        size_t w = wf_any_width(t);
         if (!w) return q_err(QE_NYI);
         if (room < 1 + w) return q_err(QE_CORRUPT);
         if ((c->budget -= 1 + (int64_t)w) < 0) return q_err(QE_CORRUPT);
@@ -369,7 +375,7 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
             int64_t id;
             return wf_any_sym(c, a + 1, &id) ? ray_sym(id) : q_err(QE_CORRUPT);
         }
-        ray_t* one = q_wire_fixed_vec(tag, a + 1, 1, 0);
+        ray_t* one = q_wire_fixed_vec(wf_simple_tag((uint8_t)t), a + 1, 1, 0);
         if (!one || RAY_IS_ERR(one)) return one ? one : q_err(QE_OOM);
         ray_t* atom = q_index_elem_at(one, 0);
         ray_release(one);
@@ -377,24 +383,24 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
     } else
         return q_err(QE_NYI);
     room -= hdr;
-    int box = t == RAY_LIST || t == WF_NEST_BIAS || t == WF_ANY_TABLE;
+    int box = t == RAY_LIST || t == WF_NEST_BIAS || t == WF_ANY_TABLE || t == RAY_DICT;
     int8_t tag = box || t == RAY_SYM || t < 0 || t > 0xff ? 0 : wf_simple_tag((uint8_t)t);
     if (!box && t != RAY_SYM && !tag) return q_err(QE_NYI);
     size_t w = box ? 8 : t == RAY_SYM ? 4 : ray_type_sizes[(uint8_t)tag];
     if (n < 0 || (uint64_t)n > room / w) return q_err(QE_CORRUPT);
     if ((c->budget -= 1 + n * (int64_t)w) < 0) return q_err(QE_CORRUPT);
-    if (t == WF_ANY_TABLE) {
+    if (t == WF_ANY_TABLE || t == RAY_DICT) {
         if (n != 2) return q_err(QE_CORRUPT);
         ray_t* pair = wf_any_list(c, a + hdr, 2);
         if (RAY_IS_ERR(pair)) return pair;
-        ray_t* tbl = wf_any_table(pair);
+        ray_t** kv = (ray_t**)ray_data(pair);
+        ray_t* r = t == WF_ANY_TABLE ? wf_any_table(pair)
+                 : kv[0]->type < 0 || kv[1]->type < 0 || q_count(kv[0]) != q_count(kv[1]) ? q_err(QE_CORRUPT)
+                 : (ray_retain(kv[0]), ray_retain(kv[1]), ray_dict_new(kv[0], kv[1]));
         ray_release(pair);
-        return tbl;
+        return r;
     }
-    if (box) {
-        ray_t* l = wf_any_list(c, a + hdr, n);
-        return t == WF_NEST_BIAS ? q_type_mapped_mark(l, WF_NEST_BIAS) : l;
-    }
+    if (box) return wf_any_list(c, a + hdr, n);      /* a list inside reads as 0h: only `1:` keeps it mapped */
     if (t == RAY_SYM) return q_attr_stamp_disk(wf_any_syms(c, a + hdr, n), attr);
     return q_attr_stamp_disk(q_wire_fixed_vec(tag, a + hdr, n, 0), attr);
 }
@@ -406,7 +412,7 @@ static ray_t* wf_any_slot(wf_any_t* c, int64_t slot) {
     size_t h = c->cap ? wf_any_probe(c->seen, c->cap, off) : 0;
     if (c->cap && c->got[h]) {
         ray_t* v = c->got[h];
-        int box = v->type == RAY_LIST || v->type == RAY_TABLE;
+        int box = v->type == RAY_LIST || v->type == RAY_TABLE || v->type == RAY_DICT;
         if ((c->budget -= box ? c->cost[h] : 1) < 0) return q_err(QE_CORRUPT);
         ray_retain(v);
         return v;
@@ -994,7 +1000,7 @@ static ray_t* wf_write_b(ray_t* x, uint8_t disk) {
 /* `ff 01` then the -8! body — the grammar q_wire.c puts on a socket, with two departures.  A symbol vector AS THE
  * FILE (`.d`, a db `sym`, a top-level `set`) is a column file under the count law; one nested in an object keeps its
  * wire count.  A table's enum column keeps its domain — only a table: kdb's bytes for an enum in any other image are
- * unwitnessed, and a list file is a log that `-11!` replays as messages. */
+ * unwitnessed, and a shape A list file is a log that `-11!` replays as messages. */
 static ray_t* wf_write_a(ray_t* x) {
     q_wire_wbuf_t b = { .disk = x->type == RAY_TABLE || q_type_is_keyed(x) };
     if (q_wire_write_obj(&b, x)) {
@@ -1020,6 +1026,15 @@ static ray_t* wf_write_a(ray_t* x) {
  * directions.  A tag it declines (RAY_SYM's adaptive width, RAY_SEL/RAY_STR
  * which kdb has no byte for, atoms, lists, dicts, tables) takes shape A. */
 static ray_t* wf_write_enum_img(ray_t* pos, const char* dn, size_t dnl, char letter);
+
+/* A shape D page: `fd 20`, and the descriptor `fd flag type` in its last 16 bytes (flag 1 marks an anymap head). */
+static void wf_page_d(uint8_t* p, uint8_t flag, uint8_t type) {
+    p[0] = 0xfd;
+    p[1] = 0x20;
+    p[WF_D_DESC] = 0xfd;
+    p[WF_D_DESC + 1] = flag;
+    p[WF_D_DESC + 2] = type;
+}
 
 /* Image for a REFERENCE-shaped column — a 20h enum whose domain is anything
  * but a bound SYMLIST (kb/linking-columns.md; FK enums, links, unbound alike):
@@ -1110,14 +1125,237 @@ static ray_t* wf_put(ray_t* path, ray_t* img, int lbs, int alg, int lvl) {
     return bad;
 }
 
+/* ---- the anymap writer: `set` of a general list (releases/ChangesIn3.6.md#anymap) ----------------------------
+ * The reader's grammar written back, transcoded from the value's -8! body so every leaf's bytes are the wire's own.
+ * Objects go depth first, a box's slots before its children; a box (list, table, dict) or an attributed or 256+ long
+ * vector takes the long header on a 16-byte boundary, any other vector the short one.  A list is arena type 77 under
+ * slot tag 0, everything else tag 1.  A symbol is its i32 position in `##`, first use first.  A top-level vector or
+ * atom at the same address as the item before it is written once (ref/get.md:130); a box is written again, since
+ * the reader charges each reuse of one in full. */
+typedef struct {
+    const uint8_t* p;
+    size_t   n, at;             /* the -8! body, read front to back */
+    uint8_t* a;
+    size_t   len, cap;          /* the arena: its page, then the objects */
+    int64_t* sym;               /* each symbol's id in arena order, and where its position goes */
+    size_t*  symat;
+    size_t   nsym, symcap;
+    int      depth, oom;
+} wf_am_t;
+
+static size_t wf_am_room(wf_am_t* c, size_t k) {
+    if (c->len + k > c->cap) {
+        size_t nc = c->cap ? 2 * c->cap : 2 * WF_D_OFF;
+        while (nc < c->len + k) nc *= 2;
+        uint8_t* na = (uint8_t*)realloc(c->a, nc);
+        if (!na) { c->oom = 1; return SIZE_MAX; }
+        c->a = na;
+        c->cap = nc;
+    }
+    memset(c->a + c->len, 0, k);
+    c->len += k;
+    return c->len - k;
+}
+
+/* A NUL-terminated name off the body, recorded and left as a zero i32 at `o` until the domain is known. */
+static int wf_am_name(wf_am_t* c, size_t o) {
+    const uint8_t* s = c->p + c->at;
+    const uint8_t* nul = (const uint8_t*)memchr(s, 0, c->n - c->at);
+    if (!nul) return 1;
+    c->at += (size_t)(nul - s) + 1;
+    if (c->nsym == c->symcap) {
+        size_t nc = c->symcap ? 2 * c->symcap : 64;
+        int64_t* ns = (int64_t*)realloc(c->sym, nc * sizeof *ns);
+        if (ns) c->sym = ns;
+        size_t* na = ns ? (size_t*)realloc(c->symat, nc * sizeof *na) : NULL;
+        if (na) c->symat = na;
+        if (!ns || !na) { c->oom = 1; return 1; }
+        c->symcap = nc;
+    }
+    c->sym[c->nsym] = ray_sym_intern_runtime((const char*)s, (size_t)(nul - s));
+    c->symat[c->nsym++] = o;
+    return 0;
+}
+
+static size_t wf_am_long(wf_am_t* c, int t, uint8_t attr, int64_t n, size_t body) {
+    if (wf_am_room(c, (16 - c->len % 16) % 16) == SIZE_MAX) return SIZE_MAX;   /* the page is 16-aligned too */
+    size_t o = wf_am_room(c, 16 + body);
+    if (o == SIZE_MAX) return o;
+    c->a[o] = WF_ANY_LONG;
+    c->a[o + 2] = (uint8_t)t;
+    c->a[o + 3] = attr;
+    c->a[o + 4] = 1;
+    wf_set_i64(c->a + o + 8, n);
+    return o;
+}
+
+static int wf_am_obj(wf_am_t* c, int64_t* slot);
+
+/* No deeper than the reader descends; a table's second slot must be its column list (tag 0), which a splay the wire
+ * sends by name has not got. */
+static int wf_am_box(wf_am_t* c, int t, int64_t n, int64_t* slot) {
+    size_t o = ++c->depth < WF_ANY_DEPTH ? wf_am_long(c, t, 0, n, 8 * (size_t)n) : SIZE_MAX;
+    if (o == SIZE_MAX) return 1;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t s;
+        if (wf_am_obj(c, &s) || (t == WF_ANY_TABLE && i && s >> 56)) return 1;
+        wf_set_i64(c->a + o + 16 + 8 * i, s);
+    }
+    c->depth--;
+    *slot = ((int64_t)(t != WF_NEST_BIAS) << 56) | (int64_t)(o - WF_D_OFF);
+    return 0;
+}
+
+/* n cells of type t off the body to arena offset d: the wire's own bytes, a symbol's name recorded for `##`. */
+static int wf_am_cells(wf_am_t* c, size_t d, int t, int64_t n, size_t w) {
+    for (int64_t i = 0; t == RAY_SYM && i < n; i++)
+        if (wf_am_name(c, d + 4 * (size_t)i)) return 1;
+    if (t == RAY_SYM) return 0;
+    if ((size_t)n * w > c->n - c->at) return 1;
+    memcpy(c->a + d, c->p + c->at, (size_t)n * w);
+    c->at += (size_t)n * w;
+    return 0;
+}
+
+static int wf_am_vec(wf_am_t* c, int t, uint8_t attr, int64_t n, int64_t* slot) {
+    size_t w = wf_any_width(t);
+    int sh = n < 256 && !attr;
+    size_t o = !w ? SIZE_MAX : sh ? wf_am_room(c, 2 + (size_t)n * w) : wf_am_long(c, t, attr, n, (size_t)n * w);
+    if (o == SIZE_MAX) return 1;
+    if (sh) {
+        c->a[o] = (uint8_t)(0x80 | (t - 1));
+        c->a[o + 1] = (uint8_t)n;
+    }
+    *slot = ((int64_t)1 << 56) | (int64_t)(o - WF_D_OFF);
+    return wf_am_cells(c, o + (sh ? 2 : 16), t, n, w);
+}
+
+static int wf_am_atom(wf_am_t* c, int t, int64_t* slot) {
+    size_t w = wf_any_width(t);
+    size_t o = w ? wf_am_room(c, 1 + w) : SIZE_MAX;
+    if (o == SIZE_MAX) return 1;
+    c->a[o] = (uint8_t)(0x7f - t);
+    *slot = ((int64_t)1 << 56) | (int64_t)(o - WF_D_OFF);
+    return wf_am_cells(c, o + 1, t, 1, w);
+}
+
+/* 1 for a form the grammar has not got (an enum, a function, a sorted dict ...), or out of memory (c->oom). */
+static int wf_am_obj(wf_am_t* c, int64_t* slot) {
+    if (c->at >= c->n) return 1;
+    int t = (int8_t)c->p[c->at++];
+    if (t < 0) return wf_am_atom(c, -t, slot);
+    if (t == WF_ANY_TABLE) {     /* 98 attr, then the column dict: its two halves, at least one name, are the slots */
+        int32_t nc = 0;
+        if (c->n - c->at >= 8) memcpy(&nc, c->p + c->at + 4, 4);
+        if (nc <= 0 || c->p[c->at] || c->p[c->at + 1] != RAY_DICT || c->p[c->at + 2] != RAY_SYM) return 1;
+        c->at += 2;
+    }
+    if (t == WF_ANY_TABLE || t == RAY_DICT) return wf_am_box(c, t, 2, slot);
+    if (c->n - c->at < 5) return 1;
+    uint8_t attr = c->p[c->at];
+    int32_t n;
+    memcpy(&n, c->p + c->at + 1, 4);
+    c->at += 5;
+    if (n < 0) return 1;
+    if (t == RAY_LIST) return attr ? 1 : wf_am_box(c, WF_NEST_BIAS, n, slot);
+    return wf_am_vec(c, t, attr, n, slot);
+}
+
+/* The symbols' `##` domain, first use first, and each one's position patched into the arena. */
+static ray_t* wf_am_domain(wf_am_t* c, ray_t** dom) {
+    ray_t* ids = ray_sym_vec_new(RAY_SYM_W64, (int64_t)c->nsym);
+    for (size_t i = 0; i < c->nsym && ids && !RAY_IS_ERR(ids); i++) ids = ray_vec_append(ids, &c->sym[i]);
+    if (!ids || RAY_IS_ERR(ids)) return ids ? ids : q_err(QE_OOM);
+    ray_t* distinct = q_registry_lookup_name("distinct", 8, Q_MONADIC);
+    ray_t* d = distinct ? q_eval_apply_value(distinct, &ids, 1) : q_err(QE_TYPE);
+    ray_t* pos = d && !RAY_IS_ERR(d) ? q_search_find(d, ids) : NULL;
+    ray_release(ids);
+    if (!d || RAY_IS_ERR(d)) return d ? d : q_err(QE_OOM);
+    if (!pos || RAY_IS_ERR(pos)) { ray_release(d); return pos ? pos : q_err(QE_OOM); }
+    for (size_t i = 0; i < c->nsym; i++) {
+        int32_t k = (int32_t)((const int64_t*)ray_data(pos))[i];
+        memcpy(c->a + c->symat[i], &k, 4);
+    }
+    ray_release(pos);
+    *dom = d;
+    return NULL;
+}
+
+/* The trio for a non-empty general list x: 1 when it is written (or *bad), 0 when x is not one or holds a form the
+ * grammar has not got — the caller writes shape A, as for an empty list (a tickerplant log starts as one). */
+static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray_t** bad) {
+    int64_t n = q_count(x);
+    if ((x->type != RAY_LIST && x->type != RAY_STR) || n <= 0) return 0;
+    q_wire_wbuf_t b = { 0 };
+    int32_t cnt = -1;
+    if (q_wire_write_obj(&b, x)) {
+        *bad = b.err ? b.err : q_err(QE_TYPE);
+        b.err = NULL;
+        q_wire_wbuf_free(&b);
+        return 1;
+    }
+    if (b.len >= 6 && b.p[0] == RAY_LIST && !b.p[1]) memcpy(&cnt, b.p + 2, 4);
+    wf_am_t c = { .p = b.p, .n = b.len, .at = 6 };
+    int64_t* slots = cnt == n ? (int64_t*)malloc((size_t)n * sizeof *slots) : NULL;
+    c.oom = cnt == n && !slots;
+    int skip = !slots || wf_am_room(&c, WF_D_OFF) == SIZE_MAX;
+    ray_t** items = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
+    for (int64_t i = 0; i < n && !skip; i++) {
+        size_t len = c.len, nsym = c.nsym;
+        if ((skip = wf_am_obj(&c, &slots[i])) || !i || !items || items[i] != items[i - 1]) continue;
+        const uint8_t* o = c.a + WF_D_OFF + (slots[i] & WF_ANY_OFF);
+        if (o[0] != WF_ANY_LONG || o[2] < WF_NEST_BIAS) {
+            c.len = len;
+            c.nsym = nsym;
+            slots[i] = slots[i - 1];
+        }
+    }
+    ray_t* dom = NULL;
+    struct stat st;
+    *bad = c.oom ? q_err(QE_OOM) : skip ? NULL : c.nsym ? wf_am_domain(&c, &dom) : NULL;
+    if (!skip && !*bad) {
+        wf_page_d(c.a, 0, RAY_BYTE_ONLY);
+        uint8_t* h = (uint8_t*)calloc(1, WF_D_OFF + (size_t)n * 8);
+        if (h) {
+            wf_page_d(h, 1, WF_NEST_BIAS);
+            memcpy(h + WF_D_OFF, slots, (size_t)n * 8);
+        }
+        ray_t* head = h ? ray_str((const char*)h, WF_D_OFF + (size_t)n * 8) : NULL;
+        ray_t* arena = ray_str((const char*)c.a, c.len);
+        ray_t* sp = wf_join(ray_str_ptr(path), ray_str_len(path), "##", 2);
+        ray_t* ap = wf_join(ray_str_ptr(path), ray_str_len(path), "#", 1);
+        ray_t* syms = dom ? wf_write_image(dom) : NULL;
+        if (syms && RAY_IS_ERR(syms)) { *bad = syms; syms = NULL; }
+        else if (!head || RAY_IS_ERR(head) || !arena || RAY_IS_ERR(arena) || !sp || !ap) *bad = q_err(QE_OOM);
+        else if (syms) *bad = wf_put(sp, syms, lbs, alg, lvl);
+        else if (wf_lstat(ray_str_ptr(sp), &st) == 0 && S_ISREG(st.st_mode))
+            remove(ray_str_ptr(sp));                 /* a stale domain would outlive the arena it named */
+        if (!*bad) *bad = wf_put(ap, arena, lbs, alg, lvl);
+        if (!*bad) *bad = wf_put(path, head, lbs, alg, lvl);   /* the head last: it names the arena */
+        ray_t* own[] = { head, arena, sp, ap, syms };
+        for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+            if (own[i] && !RAY_IS_ERR(own[i])) ray_release(own[i]);
+        free(h);
+    }
+    if (dom) ray_release(dom);
+    free(slots);
+    free(c.a);
+    free(c.sym);
+    free(c.symat);
+    q_wire_wbuf_free(&b);
+    return !skip || *bad;
+}
+
 static ray_t* wf_write_flat_path(ray_t* path, ray_t* y, int lbs, int alg, int lvl) {
     ray_retain(y);
     y = q_eval_apply_concrete(y);              /* storage boundary: no lazy on disk */
-    ray_t* img = wf_write_image(y);
-    ray_release(y);
-    if (RAY_IS_ERR(img)) return img;
     if (alg < 0 && !wf_zd(&lbs, &alg, &lvl)) alg = 0;
-    ray_t* bad = wf_put(path, img, lbs, alg, lvl);
+    ray_t* bad = NULL;
+    ray_t* img = wf_write_anymap(path, y, lbs, alg, lvl, &bad) ? NULL : wf_write_image(y);
+    ray_release(y);
+    if (bad || !img) return bad;
+    if (RAY_IS_ERR(img)) return img;
+    bad = wf_put(path, img, lbs, alg, lvl);
     ray_release(img);
     return bad;
 }
@@ -1292,9 +1530,8 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
     q_wf_colhdr h;
     ray_t* e = q_wirefile_probe(path, &h);
     if (e) { ray_release(y); return e; }
-    if (h.anymap) { ray_release(y); return q_err(QE_NYI); }   /* read only */
-    if (h.is_enum) {
-        bad = wf_append_enum(path, y, &h);
+    if (h.anymap || h.is_enum) {                     /* an anymap has no in-place form: its trio is rewritten */
+        bad = h.anymap ? wf_append_rewrite(path, y, h.zipped) : wf_append_enum(path, y, &h);
         ray_release(y);
         return bad;
     }
@@ -1483,10 +1720,8 @@ static ray_t* wf_write_enum_img(ray_t* pos, const char* dn, size_t dnl, char let
     /* `s` is not written on an enum: no kdb file shows one, and whether kdb searches it by position is unknown */
     ray_t* e = wf_col_image(pos, WF_ENUM_TYPE, WF_D_OFF, letter == 'p' ? 'p' : 0, &buf, &total);
     if (e) return e;
-    buf[0] = 0xfd;
-    buf[1] = 0x20;
+    wf_page_d(buf, 0, WF_ENUM_TYPE);
     memcpy(buf + WF_D_NAME, dn, dnl);
-    buf[WF_D_DESC] = 0xfd;
     ray_t* s = ray_str((const char*)buf, total);
     free(buf);
     return s ? s : q_err(QE_OOM);
