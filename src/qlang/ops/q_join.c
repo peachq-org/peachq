@@ -957,9 +957,18 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
     int64_t* map = qj_aj_map(keys, t1, t2, &err);
     if (!map) { ray_release(keys); return err; }
     int64_t n1 = q_count(t1);
+    /* the matched t2 rows (sel, nh of them) and each t1 row's place among them (hit, -1 for a miss) */
+    int64_t* hit = (int64_t*)malloc((size_t)(n1 > 0 ? 2 * n1 : 1) * sizeof(int64_t));
+    if (!hit) { free(map); ray_release(keys); return q_err(QE_WSFULL); }
+    int64_t* sel = hit + n1;
+    int64_t nh = 0;
+    for (int64_t i = 0; i < n1; i++) {
+        hit[i] = map[i] >= 0 ? nh : -1;
+        if (map[i] >= 0) sel[nh++] = map[i];
+    }
     int64_t nc1 = ray_table_ncols(t1), nc2 = ray_table_ncols(t2);
     ray_t* out = ray_table_new(nc1 + nc2);
-    if (RAY_IS_ERR(out)) { free(map); ray_release(keys); return out; }
+    if (RAY_IS_ERR(out)) { free(hit); free(map); ray_release(keys); return out; }
     for (int64_t col = 0; col < nc1 && !RAY_IS_ERR(out); col++) {
         int64_t nm = ray_table_col_name(t1, col);
         ray_t* xc = ray_table_get_col_idx(t1, col);        /* borrowed */
@@ -983,15 +992,12 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
         } else {
             ray_t* yc = ray_table_get_col(t2, nm);         /* borrowed or NULL */
             if (yc) {
-                /* shared value column: t2's matched value (miss -> null);
-                 * ajf keeps t1 where t2 is null / missed */
-                ray_t* gy = qj_col_gather(yc, map, n1);
-                if (gy && !RAY_IS_ERR(gy) && fill) {
-                    ray_t* f = qj_fill_col(xc, gy, map, n1);
-                    ray_release(gy);
-                    gy = f;
-                }
-                g = gy;
+                /* shared value column: the left join at the as-of row (ref/aj.md:24-29, lj.md:28) — a match
+                 * takes t2's value, nulls included, a miss keeps t1's; ajf keeps t1 where t2 is null.  Only
+                 * the matched t2 rows are gathered, so the merge never reads or coerces the rest of t2. */
+                ray_t* gy = qj_col_gather(yc, sel, nh);
+                g = gy && !RAY_IS_ERR(gy) ? qj_merge_col(xc, gy, hit, n1, fill) : gy;
+                if (gy && !RAY_IS_ERR(gy)) ray_release(gy);
             } else {
                 ray_retain(xc);
                 g = xc;
@@ -1009,6 +1015,7 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
         out = ray_table_add_col(out, nm, g);
         ray_release(g);
     }
+    free(hit);
     free(map);
     ray_release(keys);
     return out;

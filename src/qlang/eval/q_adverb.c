@@ -13,7 +13,8 @@
 #include "qlang/base/q_err.h"
 #include "qlang/q_ops.h"       /* q_ops_find + manifest columns + the identity-table accessors */
 #include "qlang/q_registry.h"  /* q_registry_row_of, q_registry_row_kernel */
-#include "qlang/q_registry_internal.h" /* q_flip_wrap, q_join_wrap (tables Join Each column-wise); xprev/drop (Each Prior predecessors) */
+#include "qlang/q_registry_internal.h" /* q_flip_wrap, q_join_wrap (tables Join Each column-wise); q_lj_wrap (`t,\:kt`);
+                                         * xprev/drop (Each Prior predecessors) */
 #include "qlang/base/q_type.h"
 #include "qlang/ops/q_index.h" /* q_index_elem_at — the one element accessor; q_index_amend_at */
 #include "qlang/io/q_splay.h"  /* q_splay_contained — a result entering the list a map or scan assembles */
@@ -687,7 +688,12 @@ ray_t* q_adverb_apply(int adv, ray_t* fv, const q_op_t* frow,
         return q_err(QE_RANK);
     }
     if (adv == 4 && n == 2) return map_zip(fv, frow, args, 2, 2);   /* /: right */
-    if (adv == 5 && n == 2) return map_zip(fv, frow, args, 2, 1);   /* \: left  */
+    if (adv == 5 && n == 2) {                                     /* \: left  */
+        /* `t,\:kt` IS `t lj kt` (basics/joins.md:48; ref/lj.md:102) */
+        if (frow && !strcmp(frow->name, ",") && q_type_is_table(args[0]) && q_type_is_keyed(args[1]))
+            return q_lj_wrap(args[0], args[1]);
+        return map_zip(fv, frow, args, 2, 1);
+    }
     return q_err(QE_NYI);                    /* the vs/sv unary forms: later */
 }
 
