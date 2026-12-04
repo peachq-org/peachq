@@ -201,11 +201,15 @@
  * (ref/lesser.md "Lesser and `and` are synonyms") and `or` IS `|`
  * (ref/greater.md).  Where kdb writes a keyword as a primitive's code it IS
  * that primitive (owner 2026-11-07): ltime `%:`, hdel `~:`, inv `!:`, lsq `!`,
- * mmu `$`, hopen `<:`, hclose `>:` — the glyph's body serves both meanings.
+ * mmu `$`, hclose `>:` — the glyph's body serves both meanings.
  * Rows sharing a code at one valence share ONE value, so their recipes must be
  * identical (q_registry.c add_entry fails init otherwise).  A keyword kdb
- * writes as a lambda (til iasc idesc var dev cov cor) carries no code, nor
- * does a same-page keyword with its own semantics (`cut` vs `_`).  Rows
+ * writes as a lambda (til iasc idesc) carries no code, nor
+ * does a same-page keyword with its own semantics (`cut` vs `_`).  kdb 5 holds
+ * var dev hopen (42-44) and cov cor (35 36) as primitives it SENDS as lambdas
+ * (q_wire.c KDB_LAMBDA_CODES; kdb-q-ext-vscode corpus.ipc.json:304-305).  The
+ * keyword rows coded 23 and up are exactly kdb's .Q.res less its syntax words
+ * (same repo, test/evaluate/keywords.json): this column IS that set.  Rows
  * without a code (peachq spellings, <=/>=/<>) stay unset: the numbering is
  * KX's frozen constant, never allocated into. */
 #define QKOP(n) .kdb_op1 = (int8_t)((n) + 1)
@@ -349,11 +353,11 @@ static const q_op_t Q_OPS[] = {
      * population — hence q `var`->`var_pop`, `svar`->`var`, `sdev`->`stddev`.
      * `med` is q.q-hosted and takes NO rank-2 sub-law: ref/med.md's `med t` is
      * the middle ITEM, not the per-column median `each flip` would give. */
-    { "var",   QLEX_KW,        QR_ENV("var_pop"),              QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS },
+    { "var",   QLEX_KW,        QR_ENV("var_pop"),              QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS, QKOP(42) },
     { "svar",  QLEX_KW,        QR_ENV("var"),                  QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS },
     { "sdev",  QLEX_KW,        QR_ENV("stddev"),               QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS },
-    { "cor",   QLEX_KW,        QR_NONE,                        QR_ENV("pearson_corr"), NULL, 1, 0, "aggregate", NULL },
-    { "cov",   QLEX_KW,        QR_NONE,                        QR_QSRC("cov"),    NULL, 1, 0, "aggregate", NULL },
+    { "cor",   QLEX_KW,        QR_NONE,                        QR_ENV("pearson_corr"), NULL, 1, 0, "aggregate", NULL, QKOP(36) },
+    { "cov",   QLEX_KW,        QR_NONE,                        QR_QSRC("cov"),    NULL, 1, 0, "aggregate", NULL, QKOP(35) },
     { "scov",  QLEX_KW,        QR_NONE,                        QR_QSRC("scov"),   NULL, 1, 0, "aggregate", NULL },
     /* fby: family `none` — the LEFT arg is the PAIR `(aggr;d)`, which must reach
      * the derivation whole; q.q-hosted because ref/fby.md prints the spelling. */
@@ -464,7 +468,7 @@ static const q_op_t Q_OPS[] = {
     /* `null` routes to the engine's atomic `nil?`; the wrapper collapses a
      * homogeneous top-level bool-atom run for kdb-true display. */
     { "null",    QLEX_KW,        QR_FN1("nil?", q_null_wrap),  QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(7) },
-    { "dev",     QLEX_KW,        QR_ENV("dev"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS },
+    { "dev",     QLEX_KW,        QR_ENV("dev"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS, QKOP(43) },
     { "exp",     QLEX_KW,        QR_ENV("exp"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(34) },
     { "log",     QLEX_KW,        QR_ENV("log"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(33) },
     { "max",     QLEX_KW,        QR_FN1("max", q_max_wrap),    QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(28) },
@@ -509,7 +513,7 @@ static const q_op_t Q_OPS[] = {
     /* ---- IPC client ---- `hopen` returns the connection's socket fd as the
      * handle (kdb-faithful: 0/1/2 reserved, connections at 3+). The send verb
      * `h"query"` is handle-as-verb application, not a manifest row. */
-    { "hopen",  QLEX_KW,        QR_FN1("hopen", q_hopen_grade_wrap), QR_NONE, NULL, 0, 1, "none", NULL, QKOP(9) },
+    { "hopen",  QLEX_KW,        QR_FN1("hopen", q_hopen_grade_wrap), QR_NONE, NULL, 0, 1, "none", NULL, QKOP(44) },
     { "hclose", QLEX_KW,        QR_FN1("hclose", q_hclose_grade_wrap), QR_NONE, NULL, 0, 1, "none", NULL, QKOP(10) },
     /* ---- File Text / File Binary / Dynamic Load ---- all three are tokenized
      * by the scanner's digit-colon arm; `0:`/`1:` dispatch on the LEFT operand's

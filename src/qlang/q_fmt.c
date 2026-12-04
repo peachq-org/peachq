@@ -1649,8 +1649,9 @@ static void q_fmt_body(ray_t* val) {
         return;
     }
 
+    /* a primitive whose body q.q hosts (`wsum`, `cov`) prints its name like any other */
     if (val->type == RAY_QFN) {
-        carrier_fmt(val);
+        if (q_registry_kdb_op_of(val, NULL) < 0 || !fmt_fn_spelling(val, 1)) carrier_fmt(val);
         return;
     }
 

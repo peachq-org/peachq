@@ -137,7 +137,10 @@ static ray_unary_fn g_base_count = NULL;
 static int8_t type_of(ray_t* x) {
     if (Q_IS_GENERIC_NULL(x)) return 101;
     switch (q_eval_apply_carrier_kind(x)) {
-    case Q_EVAL_CAR_LAMBDA: return 100;
+    case Q_EVAL_CAR_LAMBDA: {                  /* a primitive whose body q.q hosts (`wsum`) is still a primitive */
+        q_valence_t val = Q_DYADIC;
+        return q_registry_kdb_op_of(x, &val) < 0 ? 100 : val == Q_MONADIC ? 101 : 102;
+    }
     case Q_EVAL_CAR_PROJ:   return 104;
     case Q_EVAL_CAR_ITER:   return 103;
     /* ONE type over two internal shapes: kdb spells a `2:`-loaded function and an extension's
