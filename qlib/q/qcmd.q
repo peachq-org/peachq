@@ -2,7 +2,7 @@
 / Score .qcmd console transcripts: each file is replayed in a fresh peachq worker exactly as `q f.qcmd` replays it,
 / the replay lands under an out directory at the file's own relative path, and each replayed row is scored against the
 / transcript's by the row rule of tools/qcmd/run.sh.  The worker is launched with the setting flags this session was
-/ started with (.z.X), not with settings changed since.
+/ started with (.z.X), not with settings changed since, and in this session's \classic mode.
 / .qcmd.e is never defined here: it is the whole-file load hook every .qcmd load looks up, set with .qcmd.set_load_hook.
 / @eg exit .qcmd.run `test/q/ipc
 / @eg .qcmd.check[`tx.qcmd;`out`n!(`:replays;4)]
@@ -54,7 +54,8 @@
     start:{[setup;job]
       target:.path.path job`out;
       @[hdel;target;::];
-      launch:`argv`stdout`stderr!(.qcmd.i.flags .z.X;target;target);
+      mode:$[system "classic"; (); ("-eval-before";"\\classic 0")];   / after QINIT, which -classic 0 is not
+      launch:`argv`stdout`stderr!((.qcmd.i.flags .z.X),mode;target;target);
       worker:@[.pq.hopen_qspawn[`$"qcmdrun",string job`k];launch;{[err] `}];
       if[null worker; :(worker;0Ni)];
       conn:exec handle:first handle, pid:first pid from .pq.conns[] where spec=worker;
@@ -128,12 +129,12 @@
 
 / ---------------------------------------- the peachq test corpus ----------------------------------------
 
-/ The setting flags in argv, each with its parameters: the options a `\` command also sets, -classic and -q.
+/ The setting flags in argv, each with its parameters: the options a `\` command also sets, and -q.
 / Arities are Q_OPTS' (src/qlang/q_dotz.c), so the parameters of an option left out are never read as flags.
 .qcmd.i.flags:{[argv]
   arity:(`$("-b";"-c";"-C";"-e";"-E";"-g";"-l";"-L";"-m";"-o";"-p";"-P";"-q";"-r";"-s";"-S";"-t";"-T";"-u";"-U";"-w";
-    "-W";"-z";"--port";"-classic";"-eval";"-eval-before";"-duckdb";"-conn"))!0 2 2 1 1 1 0 0 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1;
-  kept:`$("-c";"-C";"-e";"-g";"-o";"-P";"-q";"-s";"-S";"-t";"-T";"-W";"-z";"-classic");
+    "-W";"-z";"--port";"-eval";"-eval-before";"-duckdb";"-conn"))!0 2 2 1 1 1 0 0 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1;
+  kept:`$("-c";"-C";"-e";"-g";"-o";"-P";"-q";"-s";"-S";"-t";"-T";"-W";"-z");
   i:1; out:();
   while[i<count argv;
     n:1+0^arity a:`$argv i;

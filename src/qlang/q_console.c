@@ -101,7 +101,7 @@ static int32_t clip_coerce(int64_t v) {
 
 /* Live terminal size for the `\c 0N` auto axes, re-queried at every render so a
  * window resize is picked up with no SIGWINCH plumbing.  No tty / failed query
- * falls back to the classic 25 80, and the [10,2000] coercion guards a
+ * falls back to 25 80, and the [10,2000] coercion guards a
  * degenerate 0x0 report — the console can never clip itself unusable. */
 static void clip_term_size(int32_t* rows, int32_t* cols) {
     int64_t r = 25, c = 80;
@@ -142,6 +142,12 @@ void q_console_clip_set(int64_t rows, int64_t cols) {
     if (!g_con_rows_auto) g_con_rows = clip_coerce(rows);
     if (!g_con_cols_auto) g_con_cols = clip_coerce(cols);
     g_con_trunc = 1;
+}
+
+void q_console_clip_from_terminal(void) {
+    int32_t r, c;
+    clip_term_size(&r, &c);
+    q_console_clip_set(r, c);
 }
 
 void q_console_clip_setting(int64_t* rows, int64_t* cols) {

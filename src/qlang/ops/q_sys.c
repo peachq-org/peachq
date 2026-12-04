@@ -1055,10 +1055,8 @@ static ray_t* h_s(const char* arg, size_t alen) {
     return NULL;
 }
 
-/* `\classic` — the one kdb switch (peachq; runtime twin of qmain's launch-only
- * `-classic`, reachable from the argv-less wasm REPL).  `1` = kdb's display and
- * errors, `0` = modern display + friendly syntax (the default).  The
- * startup-time `\l pq` load is not replayed or undone.  Bare form shows the
+/* `\classic` — the one kdb switch (peachq).  `1` = kdb's display and errors (the
+ * default), `0` = modern display + friendly syntax.  Bare form shows the
  * state as a boolean (`1b`/`0b`, like bare `\c`); `1`/`0`/`1b`/`0b` sets it,
  * silent.  A non-boolean arg is a bare `'type` (a boolean is expected). */
 static ray_t* h_classic(const char* arg, size_t alen) {

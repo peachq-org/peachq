@@ -257,7 +257,7 @@
 .help.cmdline:([]
   option:("-b";"-c r c";"-C r c";"-e 0|1|2";"-E 0|1|2";"-g 0|1";"-l";"-L";"-m path";"-o N";"-p N";"-P N";"-q";
           "-r :h:p";"-s N";"-S N";"-t N";"-T N";"-u file";"-U file";"-w N";"-W N";"-z 0|1";
-          "-classic";"-eval \"src\"";"-eval-before \"src\"";"-h | --help";"--port N";"-duckdb path";
+          "-classic [0|1]";"-eval \"src\"";"-eval-before \"src\"";"-h | --help";"--port N";"-duckdb path";
           "-conn target";"-save file";"-ls";"-stdio";"-lint path...";"-lsp");
   syscmd:`$("\\_";"\\c";"\\C";"\\e";"\\E";"\\g";"";"";"";"\\o";"\\p";"\\P";"";"\\r";"\\s";"\\S";"\\t";"\\T";"\\u";
             "";"";"\\W";"\\z";"\\classic";"";"";"\\?cmdline";"\\p";"";"";"";"";"";"";"");
@@ -270,7 +270,7 @@
         "quiet: no banner, and .z.q is 1b";"replicate from a primary";"secondary threads";"random seed";
         "timer period in ms";"client query timeout in seconds";"password file, and restrict client evals";
         "password file";"workspace memory limit in MB";"start-of-week offset";"date parse order: 0 mdy, 1 dmy";
-        "kx-classic mode: kx table display and errors, kdb-clean environment";
+        "classic mode, the default; -classic 0 starts modern: pipe-table display and friendly syntax";
         "run q text after the startup script";"run q text before the startup script";
         "print this table and exit";"the long spelling of -p";
         "the main DuckDB database is this file, not memory: \\?duckdb";
