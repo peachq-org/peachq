@@ -1570,9 +1570,13 @@ static int64_t rank_of(ray_t* fv) {
         if ((adv == 1 || adv == 2) && r >= 3) return r;
         return -1;
     }
-    case Q_EVAL_CAR_NONE: case Q_EVAL_CAR_VIEW: case Q_EVAL_CAR_FOREIGN: break;
+    case Q_EVAL_CAR_NONE: {                 /* a native is bound with its rank (basics/glossary.md "Rank") */
+        int bound = 0;
+        return fv->type == RAY_VARY && q_env_native_name(fv, &bound) && bound > 0 ? bound : -1;
     }
-    return -1;                              /* vary/view/foreign: no fixed rank */
+    case Q_EVAL_CAR_VIEW: case Q_EVAL_CAR_FOREIGN: break;
+    }
+    return -1;                              /* view/foreign: no fixed rank */
 }
 
 int64_t q_eval_apply_rank(ray_t* fv) { return fv ? rank_of(fv) : -1; }
@@ -1631,8 +1635,7 @@ static uint64_t rank_set(ray_t* v) {
         return RANKS_UPTO(depth < APPLY_MAX_ARGS ? depth : APPLY_MAX_ARGS);
     }
     if (v->type == RAY_LAMBDA) return RANK_BIT(q_count(LAMBDA_PARAMS(v)));   /* call_lambda takes exactly these */
-    int bound = 0;
-    if (v->type == RAY_VARY && q_env_native_name(v, &bound) && bound > 0) return RANK_BIT(bound);
+    if (v->type == RAY_VARY && rank_of(v) > 0) return RANK_BIT(rank_of(v));
     if (q_eval_apply_is_fnval(v)) return fnval_ranks(v);
     switch (q_eval_apply_carrier_kind(v)) {
     case Q_EVAL_CAR_COMP: {
@@ -2197,7 +2200,7 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
     }
     if (fv == q_registry_compose_value()) return compose_apply(args, n);
     if (rank >= 0 && n < rank) return q_eval_apply_proj_new(fv, row, args, n, rank);
-    if (rank >= 0 && n > rank) return q_err(QE_RANK);
+    if (rank >= 0 && n > rank && fv->type != RAY_VARY) return q_err(QE_RANK);   /* a native's body answers for more */
     if (kind == Q_EVAL_CAR_COMP) return comp_call(fv, args, n);
     /* a manifest FNV overload matrix applied below its minimum rank PROJECTS
      * like any operator (kdb `?[x]` is `?[x;]`) */

@@ -2231,7 +2231,7 @@ static ray_t* qd_types_fn(ray_t** args, int64_t n) {
  * Registration fires from `.pq.load_natives`, so a session that never loads `.duckdb` is kdb-clean. */
 void q_duckdb_register(void) {
     /* NO dlopen here — the library is resolved lazily on first use. */
-    qd_bind_vary (".duckdb.c.open",   4, qd_open_wrap);
+    qd_bind_vary (".duckdb.c.open",   2, qd_open_wrap);
     qd_bind_unary(".duckdb.c.close",  qd_close_fn);
     qd_bind_vary (".duckdb.c.main",   1, qd_main_fn);
     qd_bind_vary (".duckdb.c.link",   3, qd_link_wrap);
