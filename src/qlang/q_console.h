@@ -37,6 +37,8 @@ void  q_console_forked(void);
 bool q_console_clip(int32_t* rows, int32_t* cols);
 void q_console_clip_set(int64_t rows, int64_t cols);
 void q_console_clip_setting(int64_t* rows, int64_t* cols);
+/* Sets `\c` to the terminal window as it is now (25 80 off-tty): KDB-X's startup default (basics/syscmds.md `\c`). */
+void q_console_clip_from_terminal(void);
 
 /* THE colour on/off law every colour emitter consults: PEACHQ_COLORS=1/0 outright, then a non-empty NO_COLOR (off)
  * or FORCE_COLOR (on), else colour iff the emitter's output is a terminal (`tty`) whose TERM is not dumb. */

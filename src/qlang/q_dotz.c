@@ -139,7 +139,7 @@ static const q_dotz_opt_t Q_OPTS[] = {
     { "-q", 0, NULL, NULL }, { "-r", 1, NULL, NULL }, { "-s", 1, "s", NULL }, { "-S", 1, "S", NULL },
     { "-t", 1, "t", NULL }, { "-T", 1, "T", NULL }, { "-u", 1, NULL, NULL }, { "-U", 1, NULL, NULL },
     { "-w", 1, NULL, NULL }, { "-W", 1, "W", NULL }, { "-z", 1, "z", "01" },
-    { "--port", 1, NULL, NULL }, { "-classic", 0, NULL, NULL }, { "-eval", 1, NULL, NULL },
+    { "--port", 1, NULL, NULL }, { "-classic", -1, "classic", "01" }, { "-eval", 1, NULL, NULL },
     { "-eval-before", 1, NULL, NULL }, { "-duckdb", 1, NULL, NULL }, { "-conn", 1, NULL, NULL },
 };
 
@@ -157,6 +157,12 @@ const q_dotz_opt_t* q_dotz_opt(const char* token) {
     return NULL;
 }
 
+int q_dotz_opt_params(const q_dotz_opt_t* o, int argc, char** argv, int i) {
+    if (o->nparam >= 0) return o->nparam;
+    const char* v = i + 1 < argc ? argv[i + 1] : "";
+    return strlen(v) == 1 && strchr(o->values, v[0]) ? 1 : 0;
+}
+
 int q_dotz_file_at(int argc, char** argv) {
     int i = argc > 2 && strcmp(argv[1], "-stdio") == 0 ? 2 : 1;
     return i < argc && argv[i][0] != '-' ? i : 0;
@@ -167,7 +173,7 @@ static ray_t* strings_list(int lo, int hi, bool args) {
     ray_t* out = ray_list_new(hi > lo ? hi - lo : 1);
     for (int i = lo; i < hi; i++) {
         const q_dotz_opt_t* o = args ? q_dotz_opt(g_argv[i]) : NULL;
-        if (o) { i += o->nparam; continue; }
+        if (o) { i += q_dotz_opt_params(o, g_argc, g_argv, i); continue; }
         if (args && (i == g_file || (i == 1 && *q_dotz_mode(g_argc, g_argv)))) continue;
         ray_t* s = ray_charv(g_argv[i], (int64_t)strlen(g_argv[i]));
         out = ray_list_append(out, s);   /* append RETAINS */
@@ -446,7 +452,7 @@ bool q_dotz_has_flag(int argc, char** argv, const char* flag) {
     for (int i = 1; i < argc; i++) {
         const q_dotz_opt_t* o = q_dotz_opt(argv[i]);
         if (o && strcmp(o->name, flag) == 0) return true;
-        if (o) i += o->nparam;
+        if (o) i += q_dotz_opt_params(o, argc, argv, i);
     }
     return false;
 }

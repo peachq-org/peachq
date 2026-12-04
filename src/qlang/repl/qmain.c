@@ -162,7 +162,7 @@ static int conn_main(int argc, char** argv) {
     q_sys_own_process(true);
     ray_poll_t* poll = ray_poll_create();
     if (poll) ray_runtime_set_poll(poll);
-    q_classic_set(false);                     /* the local console's display and syntax, as `q` itself has them */
+    q_classic_set(false);                     /* a peachq-only tool, modern like wasm */
     q_console_clip_set(25, q_console_isatty(STDOUT_FILENO) ? NULL_I64 : 2000);   /* a pipe gets every column */
     const char* qh = getenv("PEACHQ_QHIST");  /* set-but-empty is the off switch q cannot see through getenv */
     if (q_ctx_run_src("\\l pq", stdout, stderr, NULL) ||
@@ -339,14 +339,15 @@ static bool env_int(const char* name, int64_t* out) {
 }
 
 /* The option at argv[i], applied through its `\` command; false once reported, when that command refuses it. */
-static bool option_apply(char** argv, int i) {
+static bool option_apply(int argc, char** argv, int i) {
     const q_dotz_opt_t* o = q_dotz_opt(argv[i]);
+    int np = q_dotz_opt_params(o, argc, argv, i);
     size_t n = 2 + strlen(o->cmd);
-    for (int k = 1; k <= o->nparam; k++) n += 1 + strlen(argv[i + k]);
+    for (int k = 1; k <= np; k++) n += 1 + strlen(argv[i + k]);
     char* line = malloc(n);
     if (!line) { fprintf(stderr, "q: out of memory\n"); return false; }
     int at = snprintf(line, n, "\\%s", o->cmd);
-    for (int k = 1; k <= o->nparam; k++) at += snprintf(line + at, n - (size_t)at, " %s", argv[i + k]);
+    for (int k = 1; k <= np; k++) at += snprintf(line + at, n - (size_t)at, " %s", argv[i + k]);
     ray_t* r = q_sys_run(line, (size_t)at);
     free(line);
     if (r && RAY_IS_ERR(r)) {
@@ -374,7 +375,6 @@ int main(int argc, char** argv) {
     int         file_at = q_dotz_file_at(argc, argv);
     const char* script = file_at ? argv[file_at] : NULL;
     const char* port_spec = NULL;
-    bool        classic = false;
     const char* auth_file = NULL;
     bool        auth_restricted = false;
     bool        blocked = false;
@@ -389,12 +389,13 @@ int main(int argc, char** argv) {
             want_help |= strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0;
             continue;
         }
-        if (i + o->nparam >= argc) {
-            fprintf(stderr, "q: %s needs %d parameter%s\n", a, o->nparam, o->nparam == 1 ? "" : "s");
+        int np = q_dotz_opt_params(o, argc, argv, i);
+        if (i + np >= argc) {
+            fprintf(stderr, "q: %s needs %d parameter%s\n", a, np, np == 1 ? "" : "s");
             return 2;
         }
-        const char* v = o->nparam ? argv[i + 1] : NULL;
-        if (o->values && (strlen(v) != 1 || !strchr(o->values, v[0]))) {
+        const char* v = np ? argv[i + 1] : NULL;
+        if (v && o->values && (strlen(v) != 1 || !strchr(o->values, v[0]))) {
             fprintf(stderr, "q: invalid %s value '%s' (expected ", a, v);
             for (const char* c = o->values; *c; c++) fprintf(stderr, "%s%c", c == o->values ? "" : "|", *c);
             fprintf(stderr, ")\n");
@@ -402,7 +403,6 @@ int main(int argc, char** argv) {
         }
         if (strcmp(a, "-p") == 0 || strcmp(a, "--port") == 0) port_spec = v;
         else if (strcmp(a, "-E") == 0) tls_mode = v[0] - '0';
-        else if (strcmp(a, "-classic") == 0) classic = true;
         else if (strcmp(a, "-b") == 0) blocked = true;
         else if (strcmp(a, "-duckdb") == 0) q_duckdb_main_path_set(duckdb_main = v);
         else if (strcmp(a, "-U") == 0) auth_file = v;
@@ -411,7 +411,7 @@ int main(int argc, char** argv) {
             auth_restricted = true;
             if (strcmp(v, "1") != 0) auth_file = v;
         }
-        i += o->nparam;
+        i += np;
     }
 
     if (auth_file && ray_ipc_auth_file_load(auth_file) != 0) {
@@ -431,10 +431,11 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         const q_dotz_opt_t* o = q_dotz_opt(argv[i]);
         if (!o) continue;
-        if (o->cmd) applied[n_applied++] = i;
+        int np = q_dotz_opt_params(o, argc, argv, i);
+        if (o->cmd && np) applied[n_applied++] = i;
         else if (strcmp(argv[i], "-eval") == 0) eval_after[n_after++] = argv[i + 1];
         else if (strcmp(argv[i], "-eval-before") == 0) eval_before[n_before++] = argv[i + 1];
-        i += o->nparam;
+        i += np;
     }
 
     q_tls_server_mode_set(tls_mode);   /* before any listener can accept */
@@ -461,25 +462,16 @@ int main(int argc, char** argv) {
     const char* qinit = getenv("QINIT");
     if (qinit && !*qinit) qinit = NULL;
 
-    /* Modern mode (the default): leave classic (the pipe-table display, friendly syntax)
-     * and auto-fit the console width (`\c 25 0N` — 0N re-resolves to the live
-     * terminal at each render, so a resize follows).  The stdlib is NOT
-     * auto-loaded (owner 2026-08-14, startup cost): `\l pq` is explicit.
-     * `-classic` skips both (kdb-clean env, legacy display, kdb `\c 25 80`). */
-    if (!classic) {
-        q_classic_set(false);
-        q_console_clip_set(25, NULL_I64);
-    }
-
-    /* kdb's `\c` default is LINES and COLUMNS when both are set (basics/syscmds.md); the launcher, not the library, so an
-     * embedding host's environment never moves its clip.  An explicit `-c` or a script's `\c` still wins. */
+    /* kdb's `\c` default (basics/syscmds.md): LINES and COLUMNS when both are set, else the terminal window at
+     * startup, else 25 80.  The launcher, not the library, so an embedding host's environment never moves its clip. */
+    q_console_clip_from_terminal();
     int64_t env_rows, env_cols;
     if (env_int("LINES", &env_rows) && env_int("COLUMNS", &env_cols)) q_console_clip_set(env_rows, env_cols);
 
     /* After the display defaults above, so an explicit `-c` wins over them. */
     bool failed = false;
     q_sys_launching(true);
-    for (int i = 0; i < n_applied && !failed; i++) failed = !option_apply(argv, applied[i]);
+    for (int i = 0; i < n_applied && !failed; i++) failed = !option_apply(argc, argv, applied[i]);
     q_sys_launching(false);
     free(applied);
 
@@ -530,18 +522,13 @@ int main(int argc, char** argv) {
 #endif
         printf("peachq %d.%d %s https://peachq.org/\n",
                RAY_VERSION_MAJOR, RAY_VERSION_MINOR, build);
-        /* `\?` works in classic too (help is on the always-on bootstrap now), but
-         * classic is the kdb-clean env and the qscript runner forces it for
-         * byte-identical output — so the doors are advertised only in modern.
-         * The commands are peach (256-color 215) when the colour law allows. */
-        if (!classic) {
-            bool color = q_console_color(q_console_isatty(STDOUT_FILENO));
-            const char* peach = color ? "\033[38;5;215m" : "";
-            const char* grey  = color ? "\033[90m" : "";
-            const char* off   = color ? "\033[0m" : "";
-            printf("%stype %s\\?%s%s for help, %s\\l pq%s%s loads the standard library%s\n",
-                   grey, peach, off, grey, peach, off, grey, off);
-        }
+        /* The commands are peach (256-color 215) when the colour law allows. */
+        bool color = q_console_color(q_console_isatty(STDOUT_FILENO));
+        const char* peach = color ? "\033[38;5;215m" : "";
+        const char* grey  = color ? "\033[90m" : "";
+        const char* off   = color ? "\033[0m" : "";
+        printf("%stype %s\\?%s%s for help, %s\\l pq%s%s loads the standard library%s\n",
+               grey, peach, off, grey, peach, off, grey, off);
         fflush(stdout);
     }
 

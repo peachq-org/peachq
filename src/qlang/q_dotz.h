@@ -53,8 +53,9 @@ void   q_dotz_exit_fire(int code);
  * `\t N` handler as the repeating timer's callback. */
 ray_t* q_dotz_timer_thunk(void);
 
-/* One command-line option: its spelling, its parameter count, the `\` command the launcher applies it through (NULL:
- * none), and its one-character values where cmdline.md enumerates them (NULL: any). */
+/* One command-line option: its spelling, its parameter count (-1: one optional parameter, taken only when the next
+ * argument is one of its values), the `\` command the launcher applies it through (NULL: none), and its one-character
+ * values where cmdline.md enumerates them (NULL: any). */
 typedef struct {
     const char* name;
     int         nparam;
@@ -65,6 +66,9 @@ typedef struct {
 /* The option `token` spells, or NULL — THE table of what q consumes from argv: the launcher applies each one, and
  * `.z.x`, `.z.q` and q_dotz_has_flag skip each with its parameters. */
 const q_dotz_opt_t* q_dotz_opt(const char* token);
+
+/* How many of the arguments after argv[i], the option `o`, are its parameters. */
+int q_dotz_opt_params(const q_dotz_opt_t* o, int argc, char** argv, int i);
 
 /* argv[1] when it is a peachq mode switch (-lint, -lsp, -stdio), else "". */
 const char* q_dotz_mode(int argc, char** argv);
