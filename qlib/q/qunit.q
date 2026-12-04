@@ -310,11 +310,12 @@ waitMs:10000; / the budget waitFor and waitForOrElse wait for, in milliseconds
 // @throws waitFor timeout naming the budget and the last error seen: waitFor timeout <waitMs>ms, last: <error>
 waitFor:{ [f; check]
     c:$[(::)~check; {$[(::)~x; 0b; 0>type x; not (0b~x) or null x; 0<count x]}; check];
-    / a subprocess, not a busy-wait: this file runs standalone on kx q too, so no peachq builtin
+    / a subprocess, not a busy-wait: this file runs standalone on kx q too, so no peachq builtin.  Windows has no
+    / sleep command short of powershell, whose start alone is 250ms, so there the wait is a loop on the clock
     sleep:{ [ms] n:1|"j"$ms;
-        system $["w"=first string .z.o;
-            "powershell -nop -c Start-Sleep -Milliseconds ",string n;
-            "sleep ",string[n div 1000],".",-3#"00",string n mod 1000]};
+        $["w"=first string .z.o;
+            [t:.z.p+1000000*n; while[.z.p<t; ]];
+            system "sleep ",string[n div 1000],".",-3#"00",string n mod 1000]};
     t0:.z.p; w:10; e:"none"; ms:waitMs;
     while[1b;
         a:.[{[f;c] r:f[]; $[c r; (`ok; r); (`no; ::)]}; (f; c); {(`err; x)}];

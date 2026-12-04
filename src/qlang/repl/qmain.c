@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
         q_sys_listen_spec_t spec;
         q_err_e             err;
         failed = true;
-        if (!q_sys_listen_spec_parse(port_spec, strlen(port_spec), &spec, &err) || (!spec.any && spec.lo == 0))
+        if (!q_sys_listen_spec_parse(port_spec, strlen(port_spec), &spec, &err) || spec.lo == 0)
             fprintf(stderr, "q: invalid port '%s' (expected %s)\n", port_spec, LISTEN_SPEC_FORMS);
         else if (!poll || !q_sys_listen(&spec))
             fprintf(stderr, "q: failed to listen on '%s': %s\n", port_spec, strerror(errno));

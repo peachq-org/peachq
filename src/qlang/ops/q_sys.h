@@ -64,10 +64,11 @@ int q_sys_update_blocked(void);
  * that could not delete the in-flight (popped) timer. */
 bool q_sys_timer_active(void);
 
-/* The `-p`/`\p` spec `[rp,][host:](port|0W|lo/hi|servicename)`: empty host = every interface, `any` = `0W`, lo == hi == 0
- * = `\p 0`.  Call it after the event poll exists (a servicename needs Winsock).  false + *err: QE_PARSE bad syntax or
- * unknown servicename, QE_DOMAIN out of range, lo > hi, or negative (multithreaded mode, unsupported). */
-typedef struct { char host[256]; uint16_t lo, hi; bool reuseport, any; } q_sys_listen_spec_t;
+/* The `-p`/`\p` spec `[rp,][host:](port|0W|lo/hi|servicename)`: empty host = every interface, `0W` = the range
+ * 32768/60999 (listening-port.md), lo == 0 = `\p 0`.  Call it after the event poll exists (a servicename needs Winsock).
+ * false + *err: QE_PARSE bad syntax or unknown servicename, QE_DOMAIN out of range, lo > hi, or negative
+ * (multithreaded mode, unsupported). */
+typedef struct { char host[256]; uint16_t lo, hi; bool reuseport; } q_sys_listen_spec_t;
 bool q_sys_listen_spec_parse(const char* s, size_t n, q_sys_listen_spec_t* out, q_err_e* err);
 
 /* Bind spec as THE `\p` listener (kdb listens on ONE port, so the previous one is dropped): the bound port, or 0 with

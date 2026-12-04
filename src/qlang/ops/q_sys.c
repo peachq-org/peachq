@@ -87,7 +87,7 @@ extern char** environ;
 #endif
 #endif                       /* mingw has no <sys/wait.h>; _pclose gives the code directly */
 
-/* `\p 0W` reads the OS-chosen port back off the listener fd (getsockname),
+/* `\p` reads the bound port back off the listener fd (getsockname),
  * mirroring qmain.c's startup `-p 0W` path — the two share one readiness line. */
 #ifndef RAY_OS_WINDOWS
   #include <sys/socket.h>
@@ -419,8 +419,8 @@ static ray_t* h_bB(int pending, const char* arg, size_t alen) {
  *   - `\c`/`\C` and `\o` render WITHOUT a suffix in the doc (`45 160`,
  *     `10 10`, `0N`) — i.e. LONGS — so those getters return i64. */
 
-/* Read the actual bound port back off a listener fd (getsockname) — the `0W`
- * auto-bind path needs the OS-chosen port to report it; 0 on failure. */
+/* Read the bound port back off a listener fd (getsockname) — which port of a
+ * range (`0W` is one) bound is known only there; 0 on failure. */
 static uint16_t p_bound_port(int64_t fd) {
     struct sockaddr_in sa;
     socklen_t          len = sizeof(sa);
@@ -456,7 +456,7 @@ bool q_sys_listen_spec_parse(const char* s, size_t n, q_sys_listen_spec_t* out, 
         memcpy(out->host, s, hn);
         n -= hn + 1; s = colon + 1;
     }
-    if (n == 2 && s[0] == '0' && (s[1] == 'W' || s[1] == 'w')) { out->any = true; return true; }
+    if (n == 2 && s[0] == '0' && (s[1] == 'W' || s[1] == 'w')) { out->lo = 32768; out->hi = 60999; return true; }
     const char* slash = memchr(s, '/', n);
     if (!slash) {
         if (!listen_port_tok(s, n, &out->lo, err)) return false;
@@ -492,7 +492,7 @@ uint16_t q_sys_listen(const q_sys_listen_spec_t* spec) {
     if (!poll) return 0;                                  /* no event poll (an embedder) */
     uint32_t ip;
     if (ray_sock_resolve4(spec->host, &ip) != 0) return 0;
-    int64_t sel = spec->any ? ray_ipc_listen_at(poll, ip, 0, spec->reuseport) : listen_range(poll, ip, spec);
+    int64_t sel = listen_range(poll, ip, spec);
     if (sel < 0) return 0;                               /* bind/listen failed — old listener intact */
     ray_selector_t* ls = ray_poll_get(poll, sel);
     uint16_t bound = ls ? p_bound_port(ls->fd) : 0;
@@ -534,7 +534,7 @@ static ray_t* h_p(const char* arg, size_t alen) {
     q_sys_listen_spec_t spec;
     q_err_e             err;
     if (!q_sys_listen_spec_parse(arg, alen, &spec, &err)) return q_err(err);
-    if (!spec.any && spec.lo == 0) {                     /* `\p 0` — stop listening */
+    if (spec.lo == 0) {                                  /* `\p 0` — stop listening */
         ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
         if (poll && g_listen_sel >= 0) ray_poll_deregister(poll, g_listen_sel);
         g_listen_sel  = -1;
@@ -542,7 +542,7 @@ static ray_t* h_p(const char* arg, size_t alen) {
         return NULL;                                     /* silent */
     }
     /* the port already held is a no-op, not a rebind that collides with itself (owner 2026-10-20) */
-    if (!spec.any && !spec.host[0] && spec.lo == spec.hi && spec.lo == g_listen_port) return NULL;
+    if (!spec.host[0] && spec.lo == spec.hi && spec.lo == g_listen_port) return NULL;
     if (!q_sys_listen(&spec)) return q_err(QE_IO);
     return NULL;                                          /* setter: silent */
 }

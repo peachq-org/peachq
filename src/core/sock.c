@@ -355,6 +355,12 @@ static int sock_connect_one(ray_sock_t fd, const struct sockaddr* addr,
     return 0;
 }
 
+#ifdef RAY_OS_WINDOWS
+#define SOCK_PASSES 2   /* the IPv4 candidates, then the rest */
+#else
+#define SOCK_PASSES 1   /* the resolver's order */
+#endif
+
 ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms)
 {
     struct addrinfo *res = NULL, *rp;
@@ -369,19 +375,24 @@ ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms)
     /* Try every resolved address in turn, not just the first.  `localhost`
      * commonly resolves to BOTH ::1 (IPv6, often first) and 127.0.0.1; a
      * server bound IPv4-only refuses the ::1 attempt, so we must fall
-     * through to the next candidate rather than give up. */
+     * through to the next candidate rather than give up.  Windows spends
+     * 2s on each refused loopback connect, and a q listener is IPv4, so
+     * there the IPv4 candidates go first (SOCK_PASSES). */
     ray_sock_t fd = RAY_INVALID_SOCK;
     int saved_errno = 0;
-    for (rp = res; rp != NULL; rp = rp->ai_next) {
-        fd = (ray_sock_t)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd == RAY_INVALID_SOCK) { saved_errno = sock_errno(); continue; }
-        sock_noinherit(fd);
-        if (sock_connect_one(fd, rp->ai_addr, (socklen_t)rp->ai_addrlen,
-                             timeout_ms) == 0)
-            break;                          /* connected */
-        saved_errno = errno;                /* sock_connect_one mapped it */
-        ray_sock_close(fd);
-        fd = RAY_INVALID_SOCK;
+    for (int pass = 0; pass < SOCK_PASSES && fd == RAY_INVALID_SOCK; pass++) {
+        for (rp = res; rp != NULL && fd == RAY_INVALID_SOCK; rp = rp->ai_next) {
+            if (SOCK_PASSES == 2 && (rp->ai_family == AF_INET) == pass) continue;
+            fd = (ray_sock_t)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd == RAY_INVALID_SOCK) { saved_errno = sock_errno(); continue; }
+            sock_noinherit(fd);
+            if (sock_connect_one(fd, rp->ai_addr, (socklen_t)rp->ai_addrlen,
+                                 timeout_ms) == 0)
+                continue;                       /* connected: both loops end */
+            saved_errno = errno;                /* sock_connect_one mapped it */
+            ray_sock_close(fd);
+            fd = RAY_INVALID_SOCK;
+        }
     }
     freeaddrinfo(res);
 
