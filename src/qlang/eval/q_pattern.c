@@ -48,7 +48,7 @@ static pat_kind_t pat_kind(ray_t* p, ray_t** ab) {
     if (!ab[1]) {
         if (h == verb("flip", Q_MONADIC)) return PAT_FLIP;
         /* a leading `:` is the `::` head, and inside a lambda the node an early return has; `p:` is p with an empty
-         * filter (q 5 parses `{[a:] a}`, q-lint names.cases:1480), a function alone staying a reserved name (D554a) */
+         * filter (q 5 parses `{[a:] a}`, q-lint names.cases:1480), a function before it refused (names.cases:434) */
         q_assign_head_t ah = q_parse_assign_head(h, NULL, NULL);
         int lead = ah == Q_HEAD_GLOBAL || (h->type == -RAY_CHARV && h->u8 == ':');
         if (!lead && (ah != Q_HEAD_ASSIGN || q_eval_apply_is_fn(ab[0]))) return PAT_NONE;
