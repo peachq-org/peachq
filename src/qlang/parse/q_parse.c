@@ -2035,14 +2035,14 @@ static ray_t *qsql_build_dict(ray_t **aliases, ray_t **vals, int n) {
     return ray_dict_new(keys, valv);   /* consumes keys, valv */
 }
 
-/* The exec By-phrase VALUE.  One bare column is the quoted symbol (parsetrees.md); anything else, several bare
+/* The exec By-phrase VALUE.  One bare column is its name enlisted in a 1-item GENERAL list, as the column slot is: a
+ * tree walker reaches the name (vscode querying.json) and eval still answers the atom; anything else, several bare
  * columns included, is the name!expr dict Select uses, so `exec … by a,b` keys by a table (SO 49112236) where a
  * functional sym VECTOR b would answer funsql.md:348's one empty-symbol group.  Consumes bk/bv; OWNED result. */
 static ray_t *qsql_exec_by(ray_t **bk, ray_t **bv, const int *bnamed, int nb) {
     if (nb == 1 && !bnamed[0] && bv[0] && bv[0]->type == -RAY_SYM && (bv[0]->attrs & Q_ATTR_QUOTED)) {
-        ray_t *b = symvec_add(ray_sym_vec_new(RAY_SYM_W64, 1), bv[0]->i64);
+        ray_t *b = q_list(&bv[0], 1);
         ray_release(bk[0]);
-        ray_release(bv[0]);
         return b;
     }
     return qsql_build_dict(bk, bv, nb);              /* consumes bk/bv */
