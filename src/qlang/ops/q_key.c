@@ -3,6 +3,7 @@
 #include "qlang/ops/q_key.h"
 #include "qlang/base/q_err.h"
 #include "qlang/q_env.h"              /* q_env_handle_resolve / _ns_roster */
+#include "qlang/q_dotz.h"             /* q_dotz_user_keys — `key `.z` */
 #include "qlang/base/q_type.h"             /* q_type_qname + the is_dict/is_str_atom/is_keyed probes */
 #include "qlang/q_registry_internal.h" /* q_til_wrap — the til arm; q_mmu_class/q_inv_wrap — the inv arm */
 #include "qlang/ops/q_table.h"        /* q_table_operand — `keys` takes a table by name */
@@ -39,9 +40,10 @@ ray_t* q_key_name(int64_t sym) {
         ray_release(a);
         return pk ? pk : q_key_dir(sym);
     }
-    if (l == 2 && nm[0] == '.' && nm[1] == 'z') {   /* ref/dotz.md: a pseudo-namespace no key enumerates */
+    if (l == 2 && nm[0] == '.' && nm[1] == 'z') {   /* ref/dotz.md: a pseudo-namespace; only what the user set lists */
         ray_release(s);
-        return ray_list_new(1);
+        ray_t* zk = q_dotz_user_keys();
+        return zk ? zk : ray_list_new(1);
     }
     ray_release(s);
     ray_t* v = q_env_handle_resolve(sym);
