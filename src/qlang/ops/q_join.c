@@ -295,12 +295,15 @@ static int qj_keys_nested(ray_t* t, ray_t* keys) {
 }
 
 /* The relation matched by row Find (`~` without tolerance): x row l's first y match is (yk?xk)[l], and `all` adds
- * the rest of its class, the y rows whose own first match (yk?yk) is the same row.  qj_join_pairs' contract. */
-static int64_t qj_find_pairs(ray_t* x, ray_t* y, ray_t* keys, int all, qj_pair_t** out, ray_t** err) {
-    ray_t* o[4] = { NULL, NULL, NULL, NULL };                                /* xk, yk, yk?xk, yk?yk */
-    *err = qj_key_tables(x, y, keys, -1, (int64_t[2]){ -1, -1 }, o);
+ * the rest of its class, the y rows whose own first match (yk?yk) is the same row.  A stepped y key steps each miss
+ * as a keyed table's index does (kb/temporal-data.md:62, ref/bin.md:72 "bin is the function used in aj and lj").
+ * qj_join_pairs' contract. */
+static int64_t qj_find_pairs(ray_t* x, ray_t* y, ray_t* keys, int all, int step, qj_pair_t** out, ray_t** err) {
+    ray_t* o[4] = { NULL, NULL, NULL, NULL };                 /* xk, yk, yk?xk (its misses stepped), yk?yk */
+    *err = qj_key_tables(x, y, keys, step ? q_count(keys) - 1 : -1, (int64_t[2]){ -1, -1 }, o);
     if (*err) return -1;
     o[2] = q_search_find(o[1], o[0]);
+    if (step && o[2] && !RAY_IS_ERR(o[2])) o[2] = q_index_step_fill(o[1], o[2], o[0]);
     if (all && o[2] && !RAY_IS_ERR(o[2])) o[3] = q_search_find(o[1], o[1]);
     for (int i = 0; i < 4 && !*err; i++) if (o[i] && RAY_IS_ERR(o[i])) { *err = o[i]; o[i] = NULL; }
     int64_t nx = q_count(x), ny = q_count(y), np = 0;
@@ -320,7 +323,7 @@ static int64_t qj_find_pairs(ray_t* x, ray_t* y, ray_t* keys, int all, qj_pair_t
         for (int64_t l = 0; l < nx; l++) np += lo && fd[l] < ny ? lo[fd[l] + 1] - lo[fd[l]] : 1;
         pairs = (qj_pair_t*)malloc((size_t)(np > 0 ? np : 1) * sizeof(qj_pair_t));
         for (int64_t l = 0, w = 0; pairs && l < nx; l++) {
-            if (!lo || fd[l] >= ny) pairs[w++] = (qj_pair_t){ l, fd[l] < ny ? fd[l] : -1 };
+            if (!lo || fd[l] >= ny) pairs[w++] = (qj_pair_t){ l, fd[l] >= 0 && fd[l] < ny ? fd[l] : -1 };
             else for (int64_t i = lo[fd[l]]; i < lo[fd[l] + 1]; i++) pairs[w++] = (qj_pair_t){ l, mem[i] };
         }
     }
@@ -340,7 +343,7 @@ static int64_t qj_join_pairs(ray_t* x, ray_t* y, ray_t* keys, int all,
                              qj_pair_t** out, ray_t** err) {
     *out = NULL; *err = NULL;
     if (qj_keys_nested(x, keys) || qj_keys_nested(y, keys) || qj_keys_find_lane(x, y, keys, all))
-        return qj_find_pairs(x, y, keys, all, out, err);
+        return qj_find_pairs(x, y, keys, all, 0, out, err);
     int64_t lrid = qj_tmp_colname("qjl", x, y);
     int64_t rrid = qj_tmp_colname("qjr", x, y);
     ray_t* kt[2];
@@ -541,7 +544,9 @@ static ray_t* qj_lj_core(ray_t* x, ray_t* y, int mode, int inner) {
     ray_t* yflat = q_table_flatten(y);
     if (!yflat || RAY_IS_ERR(yflat)) { ray_release(keys); return yflat; }
     qj_pair_t* pairs; ray_t* err;
-    int64_t np = qj_join_pairs(x, yflat, keys, 0, &pairs, &err);
+    /* lj and pj index y (lj.md:55, pj.md:55), so a stepped key steps them; ij publishes no index form */
+    int64_t np = !inner && q_index_is_step(y) ? qj_find_pairs(x, yflat, keys, 0, 1, &pairs, &err)
+                                              : qj_join_pairs(x, yflat, keys, 0, &pairs, &err);
     if (np < 0) { ray_release(keys); ray_release(yflat); return err; }
     int64_t nx = q_count(x);
     int64_t* fmap = qj_first_map(pairs, np, nx);
