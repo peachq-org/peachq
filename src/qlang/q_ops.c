@@ -230,6 +230,8 @@ static const q_op_t Q_OPS[] = {
     { "<>",    QLEX_GLYPH,     QR_NONE,                        QR_COMP2("not =", q_ne_wrap), NULL, 1, 0, "atomic", NULL },
     { "<=",    QLEX_GLYPH,     QR_NONE,                        QR_COMP2("not >", ray_lte_fn), NULL, 1, 0, "atomic", NULL },
     { ">=",    QLEX_GLYPH,     QR_NONE,                        QR_COMP2("not <", ray_gte_fn), NULL, 1, 0, "atomic", NULL },
+    /* q 5's second spelling of `<>` (q-lint refusals.cases:2642 parses it; issue #2855, unverified: `1>>2` is 1b) */
+    { ">>",    QLEX_GLYPH,     QR_NONE,                        QR_ALIAS("<>"),    NULL, 1, 0, NULL, NULL },
     /* ---- structural glyphs ---- */
     /* `#`/`_` dyads are family `none`: the left arg SELECTS the arm, so a
      * container must reach the wrapper whole (FAMILY AUDIT). */

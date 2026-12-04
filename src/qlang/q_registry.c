@@ -438,7 +438,7 @@ static ray_err_t add_entry(const q_op_t* op, q_valence_t valence,
      * misses and init fails fast rather than binding a half-built registry. */
     const entry_t* tgt = (r->kind == QK_ALIAS)
         ? row_entry(q_ops_alias_target(op), valence) : NULL;
-    if (r->kind == QK_ALIAS && !tgt) return RAY_ERR_DOMAIN;
+    if (r->kind == QK_ALIAS && !tgt) return RAY_OK;     /* add_late_alias settles it */
     /* One value per primitive: a row whose kdb code an earlier row already holds at this valence IS that value,
      * so `neg~(-:)`.  It keeps its own row (the value index prefers it as the one-valence spelling); a recipe that
      * disagrees with the holder's is a manifest bug. */
@@ -483,6 +483,13 @@ static ray_err_t add_comp(const q_op_t* op, q_valence_t valence, const q_recipe_
     ray_t* val = q_eval_apply_value(g_specials[SPEC_compose], parts, n);
     if (!val || RAY_IS_ERR(val)) return RAY_ERR_DOMAIN;
     return add_structure(op, valence, r, val);
+}
+
+/* An alias of a composition (`>>` is `<>`) shares a value only add_comp builds; a target still unbuilt fails. */
+static ray_err_t add_late_alias(const q_op_t* op, q_valence_t valence, const q_recipe_t* r) {
+    if (r->kind != QK_ALIAS || row_entry(op, valence)) return RAY_OK;
+    ray_err_t e = add_entry(op, valence, r, ray_sym_intern(op->name, strlen(op->name)));
+    return e == RAY_OK && row_entry(op, valence) ? RAY_OK : RAY_ERR_DOMAIN;
 }
 
 /* ---- serde hooks: q wrappers round-trip through the registry -------------
@@ -572,6 +579,12 @@ ray_err_t q_registry_init(void) {
     for (int i = 0; i < n; i++) {
         if (add_comp(&ops[i], Q_MONADIC, &ops[i].mon) != RAY_OK ||
             add_comp(&ops[i], Q_DYADIC, &ops[i].dyad) != RAY_OK) {
+            g_building = false; q_registry_destroy(); return RAY_ERR_DOMAIN;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (add_late_alias(&ops[i], Q_MONADIC, &ops[i].mon) != RAY_OK ||
+            add_late_alias(&ops[i], Q_DYADIC, &ops[i].dyad) != RAY_OK) {
             g_building = false; q_registry_destroy(); return RAY_ERR_DOMAIN;
         }
     }
