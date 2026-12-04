@@ -336,12 +336,18 @@ int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous
     return base;
 }
 
-ray_t* q_registry_name_reserved_words(void) {
-    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, 16);
-    for (int i = 0; out && !RAY_IS_ERR(out) && q_ops_syntax_word(i); i++) {
-        int64_t id = ray_sym_intern_runtime(q_ops_syntax_word(i), strlen(q_ops_syntax_word(i)));
-        out = ray_vec_append(out, &id);
-    }
+static ray_t* name_append(ray_t* names, const char* s) {
+    int64_t id = ray_sym_intern_runtime(s, strlen(s));
+    return names && !RAY_IS_ERR(names) ? ray_vec_append(names, &id) : names;
+}
+
+ray_t* q_registry_name_keywords(void) {
+    int n = 0;
+    const q_op_t* ops = q_ops_table(&n);
+    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, 64);
+    for (int i = 0; q_ops_syntax_word(i); i++) out = name_append(out, q_ops_syntax_word(i));
+    for (int i = 0; i < n; i++)
+        if (ops[i].lex == QLEX_KW && q_ops_kdb_op(&ops[i]) >= 23) out = name_append(out, ops[i].name);
     return out ? out : q_err(QE_OOM);
 }
 

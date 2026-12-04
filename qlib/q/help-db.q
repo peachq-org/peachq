@@ -94,7 +94,6 @@
 .help.i.r[`keys;"keys ([a:1 2]b:3 4)                 / ,`a                     name a table's primary-key columns"];
 .help.i.r[`xkey;"`a xkey ([]a:1 2;b:3 4)             /                         make the named columns a table's primary key"];
 .help.i.r[`like;"\"quick\" like \"qu*\"                  / 1b                      match text against a glob pattern"];
-.help.i.r[`rlike;"`AAPL`MSFT`IBM rlike \"^[AM]\"        / 110b                    test whether text contains a match for a regular expression"];
 .help.i.r[`lj;"([]a:1 2)lj([a:1 2]b:`x`y)          / +`a`b!(1 2;`x`y)        left join: add y's columns to x, matching on y's key"];
 .help.i.r[`ljf;"([]a:1 2)ljf([a:1 2]b:`x`y)         / +`a`b!(1 2;`x`y)        left join that keeps x's values where y is null"];
 .help.i.r[`load;"load `:trade                        /                         read a binary file or splayed table into a global"];
@@ -297,7 +296,7 @@
 .help.i.r[`.Q.opt;".Q.opt .z.x                         /                         read command-line arguments as a dictionary"];
 .help.i.r[`.Q.def;".Q.def[`p!enlist 80;()!()]          /                         apply defaults and types to parsed command-line arguments"];
 .help.i.r[`.Q.x;".Q.x                                / ()                      list the command-line arguments that were not options"];
-.help.i.r[`.Q.res;".Q.res                              /                         list the reserved words and control words"];
+.help.i.r[`.Q.res;".Q.res                              /                         list kdb's keywords: the control words and the primitives spelled as words"];
 .help.i.r[`.Q.s;".Q.s til 3                          / \"0 1 2\\n\"               format a value as the console would print it"];
 .help.i.r[`.Q.s1;".Q.s1 til 3                         / \"0 1 2\"                 format a value on one line, as 0N! does"];
 .help.i.r[`.Q.S;".Q.S[5 40;0] ([]a:til 9)            /                         format a value as console lines within a size, from a row"];
@@ -424,6 +423,7 @@
 .help.i.r[`.pq.cancolor;".pq.cancolor[]                      /                         tell whether stdout should carry ANSI colour"];
 .help.i.r[`.pq.render_modern;".pq.render_modern ([]a:1 2)         /                         render a value as the modern console display, a string"];
 .help.i.r[`.pq.dr;".pq.dr `neg                         / ::                      print a verb's domain and range grid, one row per type"];
+.help.i.r[`.pq.rlike;".pq.rlike[`AAPL`MSFT`IBM;\"^[AM]\"]    / 110b                    test whether text contains a match for a regular expression"];
 .help.i.r[`.pq.load;".pq.load`regexp                     /                         load the standard-library files not already loaded ([] = every file)"];
 .help.i.r[`.pq.load_natives;".pq.load_natives`regexp             /                         bind the C functions a standard-library file calls, by file name"];
 .help.i.r[`.j.j;".j.j `a`b!1 2                       / \"{\\\"a\\\":1,\\\"b\\\":2}\"     render a value as JSON text"];

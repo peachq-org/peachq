@@ -219,7 +219,7 @@ const q_op_t* q_ops_nested_dyad(const q_op_t* row);
  * (q_registry_is_infix).  Static-only: no runtime registry dependency. */
 int q_lex_is_kw_infix(const char* s, int len);
 
-/* The reserved words that are SYNTAX, not functions (control words, qSQL verbs) — `.Q.res`; NULL past the end. */
+/* The reserved words that are SYNTAX, not functions (control words, qSQL verbs), which alone the parser refuses; NULL past the end. */
 enum { Q_SYNTAX_DO, Q_SYNTAX_IF, Q_SYNTAX_WHILE, Q_SYNTAX_SELECT, Q_SYNTAX_EXEC, Q_SYNTAX_UPDATE, Q_SYNTAX_DELETE };
 const char* q_ops_syntax_word(int i);
 

@@ -31,7 +31,8 @@
 .Q.host:-12!;
 .Q.addr:-13!;
 .Q.ops:.Q.c.ops;
-.Q.res:.Q.c.res;
+/ .Q.res: kdb lists its keywords sorted (ref/dotq.md#res-keywords).
+.Q.res:{x iasc x}.Q.c.res;
 .Q.hg:.Q.c.hg;
 .Q.hp:.Q.c.hp;
 .Q.hmb:.Q.c.hmb;

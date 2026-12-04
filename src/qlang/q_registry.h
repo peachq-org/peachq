@@ -104,7 +104,7 @@ q_family_t q_registry_family(const struct q_op* row);
  * name.  O(1), for the lexical assign gates — what they make of it is theirs.  False before q_registry_init. */
 int q_registry_is_reserved(int64_t sym_id);
 
-/* True iff sym_id is one of the `.Q.res` syntax words — the `SYNTAX_WORDS[]` roster, reached by q_ops_syntax_word. */
+/* True iff sym_id is one of the seven syntax words — the `SYNTAX_WORDS[]` roster, reached by q_ops_syntax_word. */
 int q_registry_is_syntax_word(int64_t sym_id);
 
 /* End of bootstrap: record every `.q` name defined so far as builtin and engage q_registry_locked.  Before it,
@@ -215,7 +215,10 @@ int    q_registry_iter_of(const ray_t* v);
 int64_t q_registry_name_sanitize(int64_t sym_id);
 int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous,
                      int check_reserved);
-ray_t* q_registry_name_reserved_words(void);
+
+/* kdb's keywords, unordered and owned: the syntax words and the keyword rows kdb codes as a word (23 and up, the
+ * QKOP note in q_ops.c).  `.Q.res` shows them; no parse decision reads them. */
+ray_t* q_registry_name_keywords(void);
 
 /* The `.q` roster: an OWNED derived namespace view (caller releases; the
  * leading empty-sym :: marker entry rides along), NULL before q.q loads —

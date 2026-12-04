@@ -147,6 +147,14 @@
 / @eg .pq.valence (@)
 .pq.valence:{[x] .pq.c.valence x};
 
+/ Does the RE2 pattern match anywhere in the subject?  .regexp.matches under its SQL name.
+/ @param subject (string|symbol|list) One piece of text, or a list or dict of them.
+/ @param pattern (string) An RE2 pattern; flags go inside it: (?i) (?s) (?m).
+/ @return (boolean) One flag per subject.
+/ @throws regex When RE2 cannot compile the pattern.
+/ @eg .pq.rlike[`AAPL`MSFT`IBM;"^[AM]"]
+.pq.rlike:{[subject;pattern] .regexp.matches[subject;pattern]};
+
 / Measure elapsed time by q statement during .[f;args].
 / @param f (any) The callable or value to apply.
 / @param args (any) List, vector or table. Enlist a single argument.

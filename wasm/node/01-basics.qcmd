@@ -5,13 +5,13 @@ q)2+3
 q)sum 1 2 3 4
 10
 q)\l pq
-q)"abc" rlike "b"
+q).pq.rlike["abc";"b"]
 1b
-q)"abc" rlike "z"
+q).pq.rlike["abc";"z"]
 0b
-q)"abc" rlike "^a.c$"
+q).pq.rlike["abc";"^a.c$"]
 1b
-q)`AAPL`MSFT`IBM rlike "^[AM]"
+q).pq.rlike[`AAPL`MSFT`IBM;"^[AM]"]
 110b
 q).regexp.matches["abc";"b"]
 1b
