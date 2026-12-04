@@ -108,6 +108,8 @@
 .Q.ff:{[x;y] dx:.Q.V x; dy:.Q.V y; nc:key[dy] except key dx; flip dx,nc!{[n;v](type v)$n#0N}[count x]each dy nc};
 / .Q.s1: single-line string repr, a thin wrapper over the `-3!` internal fn.
 .Q.s1:{-3!x};
+/ .Q.fk: the table a column is a foreign key into, ` for any other column (ref/dotq.md#fk-foreign-key).
+.Q.fk:{[x] first fkeys flip enlist[`c]!enlist x};
 
 / ---- Partitioned and segmented databases (kb/partition.md, database/segment.md, ref/dotq.md) ----
 / Before a database is loaded the surface is a well-typed EMPTY date-partitioned one (`type .Q.pv` -> 14h), not a
@@ -124,7 +126,10 @@
 .Q.pt:0#`;
 .Q.pn:()!();
 .Q.vp:()!();
+.Q.u:1b;
 .Q.i.absent:()!();
+.Q.i.home:"";
+.Q.i.absolute:{[path]("/"=first path)|":"=path 1};
 / .Q.qp: a table's flip names where it lives - a plain symbol for a partitioned table, a directory for a splayed one.
 .Q.qp:{$[98h<>type x;0;-11h<>type v:value flip x;0;not":"=first string v]};
 / .Q.nct: one row per column (table name n, column c, type number t; 0 for a nested or mixed column), read from meta
@@ -153,27 +158,63 @@
 .Q.i.tabled:{[dir;name]
   s:string name;
   (first[s]in .Q.a,.Q.A)&(all s in .Q.an)&(not name in .Q.res,key`.q)&`.d in key .Q.dd[dir;name]};
-/ `\l` of a database root, the current directory (basics/syscmds.md:441): the partition directories of each segment
-/ (par.txt's rows, else the root itself) and the tables of the most recent one. It answers what the mount binds - the
-/ partition field!its values, then each table!its columns - and reads names and that partition's .d files alone.
-/ A mount forgets what .Q.bv built (ref/dotq.md .Q.bv: "After loading/re-loading ... invoke .Q.bv[]").
-.Q.i.mount:{[]
+/ The partitions of the database in the current directory: the partition directories of each segment (par.txt's rows,
+/ else the root itself), of which keep names the values to mount (:: is every one). 0b where there are none. It
+/ forgets what .Q.bv built (ref/dotq.md .Q.bv: "After loading/re-loading ... invoke .Q.bv[]") and what .Q.cn counted.
+.Q.i.parts:{[keep]
   .Q.vp:()!();
   .Q.i.absent:()!();
+  .Q.i.home:"";
   segmented:`par.txt in key`:.;
   segments:$[segmented;hsym`$read0`:par.txt;enlist`:.];
   found:.Q.i.partitions segments;
-  if[null found`letter;:(::)];
+  if[null found`letter;:0b];
+  if[not keep~(::);
+    found[`values]:{[keep;held]held where held in keep}[keep;]each found`values;
+    found[`dirs`parts]:found[`dirs`parts]@\:where found[`parts]in keep];
+  if[not count found`parts;:0b];
   .Q.pf:(`date`month,$[all 4=count each raze found`names;`year;`int])"DMJ"?found`letter;
   .Q.PV:.Q.pv:found`parts;
   .Q.PD:.Q.pd:found`dirs;
+  .Q.u:count[.Q.PV]=count distinct .Q.PV;
   .Q.P:$[segmented;segments;()];
   .Q.D:$[segmented;found`values;()];
+  .Q.pn:.Q.pt!count[.Q.pt]#enlist`long$();
+  1b};
+/ `\l` of a database root, the current directory (basics/syscmds.md:441): its partitions and the tables of the most
+/ recent one. It answers what the mount binds - the partition field!its values, then each table!its columns - and
+/ reads names and that partition's .d files alone.
+.Q.i.mount:{[]
+  if[not .Q.i.parts[::];:(::)];
   latest:.Q.dd[last .Q.PD;last .Q.PV];
   dirs:key latest;
   .Q.pt:(`symbol$()),dirs where .Q.i.tabled[latest;]each dirs;
   .Q.pn:.Q.pt!count[.Q.pt]#enlist`long$();
   (.Q.pf,.Q.pt)!enlist[.Q.PV],{[dir;name]get .Q.par[dir;name;`.d]}[latest;]each .Q.pt};
+/ Back to directory dir from the database mounted in the current one, which .Q.i.home keeps for .Q.li; the partition
+/ directories are made absolute, so the mount no longer depends on the current directory.
+.Q.i.leave:{[dir]
+  home:system "cd";
+  .Q.PD:.Q.pd:{[root;path]$[.Q.i.absolute 1_string path;path;.Q.dd[root;`$1_string path]]}[hsym`$home;]each .Q.pd;
+  .Q.i.home:home;
+  system "cd ",dir;};
+/ .Q.l: \l of a directory (ref/dotq.md#l-load).
+.Q.l:{[x] system "l ",1_string hsym x};
+/ .Q.li: mounts the partitions of the list that are on disk beside those already mounted; the tables stay as they
+/ were (ref/dotq.md#li-load-partitions).
+.Q.li:{[partitions]
+  dir:system "cd";
+  away:0<count home:.Q.i.home;
+  if[away;system "cd ",home];
+  if[.Q.i.parts .Q.pv,partitions;.Q.pf set .Q.pv];
+  if[away;.Q.i.leave dir];};
+/ .Q.lo: .Q.l that returns to the caller's directory unless cd, and runs the database's scripts only if scripts
+/ (ref/dotq.md#lo-load-without).
+.Q.lo:{[database;cd;scripts]
+  dir:system "cd";
+  path:1_string hsym database;
+  $[scripts;system "l ",path;[system "cd ",path;system "l ."]];
+  if[not cd;.Q.i.leave dir];};
 / The partition values as a table of the partition column: what a query's partition constraints are answered over.
 .Q.i.values:{[] flip(1#.Q.pf)!enlist .Q.pv};
 / Partition i of partitioned table `name: its columns c, mapped from that partition's directory with at most n rows
@@ -240,12 +281,11 @@
 / ref/dotq.md:328-342: per partition, () or the partition it filled; a table a partition lacks is written there as
 / an empty splay of the most recent partition holding it. A name already present, table or not, is never written.
 .Q.chk:{[db]
-  absolute:{[path]("/"=first path)|":"=path 1};
   text:{$[(1<count x)&"/"=last x;-1_x;x]}1_string db;
   text:$["./"~2#text;2_text;text];
-  root:hsym`$$[absolute text;text;text~(),".";raze system"cd";(raze system"cd"),"/",text];
+  root:hsym`$$[.Q.i.absolute text;text;text~(),".";raze system"cd";(raze system"cd"),"/",text];
   rows:$[`par.txt in key root;{x where 0<count each x}read0 .Q.dd[root;`par.txt];()];
-  resolve:{[absolute;root;row]$[absolute row;hsym`$row;.Q.dd[root;`$row]]}[absolute;root;];
+  resolve:{[root;row]$[.Q.i.absolute row;hsym`$row;.Q.dd[root;`$row]]}[root;];
   segments:$[count rows;resolve each rows;enlist root];
   found:.Q.i.partitions segments;
   dirs:.Q.dd'[found`dirs;found`parts];
