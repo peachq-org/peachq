@@ -350,11 +350,24 @@ static void ctx_span_keep_cr(ctx_span_t* s) {
     s->seg = s->code_end;
 }
 
-static size_t ctx_span_text(ctx_span_t* s) {
+/* A script's lines as kdb joins them: each loses its trailing blanks, and a tab that starts one is a space. */
+static size_t ctx_script_join(char* s, size_t n) {
+    size_t w = 0;
+    for (size_t r = 0; r <= n; r++) {
+        char c = r < n ? s[r] : '\n';
+        while (c == '\n' && w && (s[w - 1] == ' ' || s[w - 1] == '\t')) w--;
+        s[w] = c == '\t' && w && s[w - 1] == '\n' ? ' ' : c;
+        w++;
+    }
+    return w - 1;
+}
+
+static size_t ctx_span_text(ctx_span_t* s, int script) {
     if (!s->code_copied) {
         ctx_span_put(s, s->seg, s->code_end);
         s->code_len = s->alen;
     }
+    if (script) s->code_len = ctx_script_join(s->acc, s->code_len);
     s->acc[s->code_len] = '\0';
     s->live = 0;
     return s->code_len;
@@ -399,6 +412,9 @@ static int ctx_walk_script(const char* src, size_t len, int64_t file_sym, int va
     int64_t     lineno = 0;
     int64_t     start = 0;
     q_parse_open_t open = { 0 };               /* stays zeroed at the script door */
+    /* Text RUN with no file is no script: it has no head (owner 2026-12-04: `-eval ' show 5'` shows 5) and keeps
+     * its bytes */
+    int script = !value_door && (file_sym || fn != ctx_load_stmt);
 
     /* Doc headers ride this same classification — see q_comment.h.  Every arm
      * below states what it means for the run: a blank line, a `/`..`\` block
@@ -413,7 +429,7 @@ static int ctx_walk_script(const char* src, size_t len, int64_t file_sym, int va
      * console the eval error may first SUSPEND into the debugger — ctx_line's
      * load seam — and a `:r` resume continues the load instead of aborting. */
     int lrc = 0;
-    #define FLUSH() do { if (span.live) { size_t tn_ = ctx_span_text(&span); \
+    #define FLUSH() do { if (span.live) { size_t tn_ = ctx_span_text(&span, script); \
         lrc = spans ? spans((size_t)(span.first - src), (size_t)(span.code_last - src), start, Q_CTX_SPAN_STMT, u) \
                     : fn(span.acc, tn_, start, u); } } while (0)
     const char* block = NULL;                  /* spans: the open block's first line */
@@ -463,9 +479,7 @@ static int ctx_walk_script(const char* src, size_t len, int64_t file_sym, int va
                 break;
             }
             /* a script's `#!` first line, and an indented line before its first statement, which has nothing to
-             * continue, are comment too (q 5: q-lint syntax.cases:24, multiline.cases:72-96).  Text RUN with no
-             * file is no script and has no head (owner 2026-12-04: `-eval ' show 5'` shows 5) */
-            int script = !value_door && (file_sym || fn != ctx_load_stmt);
+             * continue, are comment too (q 5: q-lint syntax.cases:24, multiline.cases:72-96) */
             int head   = script && (indented ? !span.live : lineno == 1 && tlen > 1 && trim[0] == '#' && trim[1] == '!');
             if (trim[0] == '/' || head) {            /* a comment line, or the `/` opening a block: no flush */
                 in_block = tlen == 1 && !indented;   /* an indented lone `/` is a comment (qstats linalg.q:50) */
