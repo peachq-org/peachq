@@ -35,7 +35,7 @@ mocks:{x!x}enlist (::); / dictionary from mock names to their original value etc
 unsetMocks:`$(); / list of variables that are mocked but were unset beforehand
 
 l:("  ";"   "); / stores log entries to allow generating HTML report if required.
-lg:{a:string[.z.t],$[type[x]=98h; "\r\n"; "  "],$[type[x] in 10 -10h; x; .Q.s x],"\r\n"; l::l,enlist a; if[not quiet; 1 a]; x};
+lg:{a:string[.z.t],$[type[x]=98h; "\r\n"; "  "],$[type[x] in 10 -10h; x; .Q.s x],"\r\n"; .qunit.l,:enlist a; if[not quiet; 1 a]; x};
 
 quiet:0b;
 / Stop qunit printing while it runs: the log still fills .qunit.l, and runTests still returns its table.
