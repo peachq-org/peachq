@@ -659,6 +659,8 @@ typedef struct {
     int depth;
     /* inside a Where phrase: an enclosing query's Select phrase is still open, so a `by` is its clause */
     int by_open;
+    /* the statement door: its leading `name::e` is a view definition, read before any name is judged */
+    int view;
 } Parser;
 
 /* The parser's recursion budget, charged by EVERY mutually-recursive descent
@@ -1050,7 +1052,8 @@ static ray_t *keyword_constant(ray_t *v) {
 }
 
 /* what follows token i makes the name before it the TARGET of an assignment (`k:y`, `k+:y`, `k[i]:y`, `k::y`);
- * with nothing after, the verb is applied to k instead (parse_infix) */
+ * with nothing after, the verb is applied to k instead (parse_infix), and an iterator after derives a verb whose
+ * argument k is (`x:'y` is `(:')[x;y]`, q_ls q_oracle.q row 92) */
 static int assign_target_at(Parser *p, int i) {
     while (i < p->t.n && p->t.t[i].kind == T_LBRACK)
         for (int depth = 0; i < p->t.n; ) {
@@ -1062,12 +1065,12 @@ static int assign_target_at(Parser *p, int i) {
     Token *t = &p->t.t[i];
     if (!sym_name_is(t->k, "::") && !sym_name_is(t->k, ":") && !verb_marked(t->k)) return 0;
     TKind after = i + 1 < p->t.n ? p->t.t[i + 1].kind : T_EOF;
-    return after != T_EOF && after != T_SEMI && after != T_RPAREN && after != T_RBRACK && after != T_RBRACE;
+    return after != T_EOF && after != T_SEMI && after != T_RPAREN && after != T_RBRACK && after != T_RBRACE &&
+           after != T_ADVERB;
 }
 
-/* `k::y` with no index is a global write, which binds a keyword's root slot (owner ruling 2026-11-08) */
-static int global_assign_at(Parser *p, int i) {
-    return i < p->t.n && p->t.t[i].kind == T_VERB && sym_name_is(p->t.t[i].k, "::") && assign_target_at(p, i);
+static int view_target_at(Parser *p, int i) {
+    return p->view && i == 1 && i < p->t.n && p->t.t[i].kind == T_VERB && sym_name_is(p->t.t[i].k, "::") && assign_target_at(p, i);
 }
 
 /* ===== the parser's die-path leak guard ======================================
@@ -1335,7 +1338,7 @@ static P parse_base(Parser *p) {
         ray_t *v = tk->k; tk->k = NULL;
         v = tk->capture ? text_capture(v, p->xyz) : noun_tree_value(v);
         adv(p);
-        ray_t *kw = sym_is_nameref(v) && !global_assign_at(p, p->pos) ? q_registry_keyword(v->i64) : NULL;
+        ray_t *kw = sym_is_nameref(v) && !view_target_at(p, p->pos) ? q_registry_keyword(v->i64) : NULL;
         if (kw && assign_target_at(p, p->pos)) {
             /* refused HERE, not at the write: dropping the entry later must not turn a parsed `k:` into a global */
             ray_release(v);
@@ -2368,7 +2371,7 @@ static ray_t *intake_tree(const char *name, size_t nl, ray_t *arg) {
     return q_list(xs, 2);
 }
 
-static ray_t *parse_text(const char *src, ray_t **pos, int shift);
+static ray_t *parse_text(const char *src, ray_t **pos, int shift, int view);
 
 /* k texts a client or library is witnessed sending, byte for byte bar a trailing comment and blanks, beside their q
  * transliteration — qStudio's Server Properties (qstudio-private ServerSlashConfig.java:36, ServerReport.java:54-63,74),
@@ -2416,7 +2419,7 @@ ray_t *q_parse_lang_tree(char letter, const char *p, int64_t n) {
     if (letter == 'k') {
         size_t m = k_code_len(p, (size_t)n);
         for (size_t i = 0; i < sizeof k_known / sizeof k_known[0]; i++)
-            if (strlen(k_known[i].k) == m && !memcmp(k_known[i].k, p, m)) return parse_text(k_known[i].q, NULL, 0);
+            if (strlen(k_known[i].k) == m && !memcmp(k_known[i].k, p, m)) return parse_text(k_known[i].q, NULL, 0, 0);
     }
     if (letter == 's') {
         parse_begin();
@@ -2450,9 +2453,12 @@ size_t q_parse_intake(const char *src, size_t n, int *opaque) {
     return (size_t)(rest - src);
 }
 
-ray_t *q_parse(const char *src) { return q_parse_at(src, NULL); }
+static ray_t *parse_door(const char *text, ray_t **pos, int view);
+ray_t *q_parse(const char *src) { return parse_door(src, NULL, 0); }
+ray_t *q_parse_at(const char *text, ray_t **pos) { return parse_door(text, pos, 0); }
+ray_t *q_parse_statement(const char *text, ray_t **pos) { return parse_door(text, pos, 1); }
 
-ray_t *q_parse_at(const char *text, ray_t **pos) {
+static ray_t *parse_door(const char *text, ray_t **pos, int view) {
     const char *src = text;
     if (pos) *pos = NULL;
     /* Value embedding requires a live registry (codex #1): fail fast rather
@@ -2484,13 +2490,13 @@ ray_t *q_parse_at(const char *text, ray_t **pos) {
                                rn == 1 ? ray_char((uint8_t)r[0]) : ray_charv(r, rn));
         }
     }
-    return parse_text(src, pos, (int)(src - text));
+    return parse_text(src, pos, (int)(src - text), view);
 }
 
 /* shift: how far the intake moved src past the caller's text, so the statement's caret offsets index THAT text */
 static Parser *g_parser;   /* parse_text's, while it runs: the token a die stopped at */
 
-static ray_t *parse_text(const char *src, ray_t **pos, int shift) {
+static ray_t *parse_text(const char *src, ray_t **pos, int shift, int view) {
     parse_begin();
     g_parser = NULL;
     if (setjmp(q_err_jmp)) {
@@ -2504,7 +2510,7 @@ static ray_t *parse_text(const char *src, ray_t **pos, int shift) {
         if (pos && g_die_at >= 0) *pos = ray_vec_from_raw(RAY_I64, die, 2);
         return die_answer();
     }
-    Parser p = { .src = src, .t = scan(src) };
+    Parser p = { .src = src, .t = scan(src), .view = view };
     g_parser = &p;
     ray_t *e = parse_E(&p, NULL);
     g_parser = NULL;

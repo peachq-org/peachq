@@ -19,6 +19,8 @@
  * Requires an initialised rayforce runtime (symbol interning). */
 ray_t* q_parse(const char* src);
 ray_t* q_parse_at(const char* src, ray_t** pos);   /* + the statement's OWNED caret table (node; offset) i64 pairs */
+/* q_parse_at for a statement the view seam reads: a leading `name::e` stays a name even when name is reserved */
+ray_t* q_parse_statement(const char* src, ray_t** pos);
 
 /* Everything a parse reads besides its text, OWNED: (\classic; the registry sealed; the live `.q`).  Two parses of one
  * text agree under states that match (~); a namespace someone holds never changes, so the held `.q` stays as it was. */

@@ -285,14 +285,11 @@ static int text_slice(const char* src, int64_t name, const char** txt,
                       int64_t* tn) {
     const char* p; size_t nl;
     if (!src || !name_bytes(name, &p, &nl)) return 0;
-    const char* q = src;
-    while (*q == ' ' || *q == '\t') q++;
+    const char* q = src + strspn(src, " \t\r\n");   /* the parser's blanks: value text continues across lines */
     if (strncmp(q, p, nl) != 0) return 0;
-    q += nl;
-    while (*q == ' ' || *q == '\t') q++;
+    q += nl + strspn(q + nl, " \t\r\n");
     if (q[0] != ':' || q[1] != ':') return 0;
-    q += 2;
-    while (*q == ' ' || *q == '\t') q++;
+    q += 2 + strspn(q + 2, " \t\r\n");
     const char* end = q + strlen(q);
     int instr = 0;
     for (const char* r = q; *r; r++) {

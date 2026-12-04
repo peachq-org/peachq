@@ -146,7 +146,7 @@ static int outline_walk(outline_t *o, ray_t *x, int root) {
 static int outline_stmt(const char *s, size_t n, int64_t line, void *u) {
     (void)n;
     outline_t *o = u;
-    ray_t *pos = NULL, *t = q_parse_at(s, &pos);
+    ray_t *pos = NULL, *t = q_parse_statement(s, &pos);
     if (t && !RAY_IS_ERR(t)) {
         o->line = line;
         o->stmt = s;
