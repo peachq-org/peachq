@@ -780,7 +780,7 @@ static ray_t* not_vec(ray_t* x) {
  * the result tag, the int MIN being that null, and every NaN result is the float null. */
 static double (*libm_of(ray_t* (*f)(ray_t*)))(double) {
     uintptr_t p = (uintptr_t)f;
-    if (p == (uintptr_t)ray_sqrt_fn) return sqrt;
+    if (p == (uintptr_t)q_sqrt_wrap) return sqrt;
     if (p == (uintptr_t)ray_exp_fn) return exp;
     if (p == (uintptr_t)ray_log_fn) return log;
     if (p == (uintptr_t)q_sin_wrap) return sin;
