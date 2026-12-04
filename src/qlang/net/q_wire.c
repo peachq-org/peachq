@@ -120,8 +120,20 @@ static int w_sym_id(q_wire_wbuf_t* b, int64_t id) {
     return w_u8(b, 0);
 }
 
+/* Primitives kdb sends as the calling lambda in context Q "for IPC compatibility" (ref/hopen.md:51), and reads
+ * back by code: kdb 5 wrote these bytes beside the names it prints (kdb-q-ext-vscode corpus.ipc.json:304-305). */
+static const struct { uint8_t cls, code; const char* src; } KDB_LAMBDA_CODES[] = {
+    { 101, 42, "{var x}" }, { 101, 43, "{dev x}" }, { 101, 44, "{hopen x}" },
+    { 102, 35, "{cov[x;y]}" }, { 102, 36, "{cor[x;y]}" },
+};
+#define KDB_LAMBDA_N (sizeof KDB_LAMBDA_CODES / sizeof KDB_LAMBDA_CODES[0])
+
 /* kdb primitive: class byte (101 unary / 102 binary / 103 iterator) + code. */
 static int w_prim(q_wire_wbuf_t* b, uint8_t cls, uint8_t code) {
+    for (size_t i = 0; i < KDB_LAMBDA_N; i++)
+        if (KDB_LAMBDA_CODES[i].cls == cls && KDB_LAMBDA_CODES[i].code == code)
+            return (w_u8(b, 100) || w_cstr(b, "Q", 1) ||
+                    w_charvec(b, KDB_LAMBDA_CODES[i].src, (int64_t)strlen(KDB_LAMBDA_CODES[i].src), 0)) ? -1 : 0;
     return (w_u8(b, cls) || w_u8(b, code)) ? -1 : 0;
 }
 
@@ -1015,13 +1027,6 @@ static ray_t* rd_lambda_text(rcur_t* c, int64_t ns, const char* sp, size_t n) {
     return rd_value_err(c, lam);
 }
 
-/* Primitive codes kdb no longer holds a primitive for: its decoder answers the calling lambda in context Q, as the
- * kdb-written byte tables in community/wire/functions.qcmd show. */
-static const struct { uint8_t cls, code; const char* src; } KDB_LAMBDA_CODES[] = {
-    { 101, 42, "{var x}" }, { 101, 43, "{dev x}" }, { 101, 44, "{hopen x}" },
-    { 102, 35, "{cov[x;y]}" }, { 102, 36, "{cor[x;y]}" },
-};
-
 static ray_t* rd_obj_inner(rcur_t* c) {
     if (!r_need(c, 1)) return trunc_err("type tag");
     uint8_t raw = r_u8(c);
@@ -1256,6 +1261,12 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         const char* sp = ray_str_ptr(src);
         ray_t* known = ctxn ? NULL : dl_call_value(sp, n);
         if (!known && !ctxn) known = kw_template_value(sp, n);
+        for (size_t i = 0; !known && ctxn == 1 && ctx[0] == 'Q' && i < KDB_LAMBDA_N; i++)
+            if (strlen(KDB_LAMBDA_CODES[i].src) == n && memcmp(KDB_LAMBDA_CODES[i].src, sp, n) == 0) {
+                known = q_registry_kdb_op_value(KDB_LAMBDA_CODES[i].code,
+                                                KDB_LAMBDA_CODES[i].cls == 101 ? Q_MONADIC : Q_DYADIC);
+                if (known) ray_retain(known);
+            }
         if (known) { ray_release(src); return known; }
         if (n < 2 || sp[0] != '{') {
             ray_release(src);
@@ -1273,10 +1284,6 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         if (t == 101 && which == 0xff) return Q_HOLE_OBJ;
         ray_t* v = q_registry_kdb_op_value((int)which,
                                            t == 101 ? Q_MONADIC : Q_DYADIC);
-        for (size_t i = 0; !v && i < sizeof KDB_LAMBDA_CODES / sizeof KDB_LAMBDA_CODES[0]; i++)
-            if (KDB_LAMBDA_CODES[i].cls == (uint8_t)t && KDB_LAMBDA_CODES[i].code == which)
-                return rd_lambda_text(c, ray_sym_intern_runtime(".Q", 2), KDB_LAMBDA_CODES[i].src,
-                                      strlen(KDB_LAMBDA_CODES[i].src));
         if (!v) return rd_value_err(c, q_err(QE_NYI));
         ray_retain(v);
         return v;
