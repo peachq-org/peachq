@@ -26,7 +26,8 @@ static size_t tok_dig_run_n(const char *s, size_t n, size_t i) {
 
 static int tok_all_digits(const char *p, size_t len) { return len && tok_dig_run_n(p, len, 0) == len; }
 
-/* THE clock grammar: code literals and every `$` Tok clock read it here, and each caller adds only its policy.
+/* The clock after a day: a timestamp, datetime or day timespan literal and "P"$'s time of day read it here, and each
+ * caller adds only its policy (a bare clock is q_tok_clock's).
  *     H…H[:MM[:SS[:f…]]][.f…]
  * The hour is any digit run (overflow-checked); MM and SS are exactly two digits, < 60, and a field is taken only when
  * its colon is followed by exactly two digits, so the scan stops AT a colon it cannot use and the caller reads that
@@ -87,10 +88,83 @@ static int tok_clock_frac9(const tok_clock *c) { return !(c->dot && !c->fd) && c
  * appears (`0D08:30.5` is 08:30:00.5), and a dot may bring no digit (q 5 reads `0D1.`).  A bare hour is any digit run
  * and normalises into the payload (`0D100` is four days and four hours), but before a colon it is EXACTLY two digits:
  * `D8:30` and `D123:45` are no literal (owner transcript 2026-09-10; q-lint grammar_tokens.json, every boundary
- * here).  Nothing derives that; do not "fix" it. */
-static int tok_clock_tail(const char *s, size_t n, size_t i, tok_clock *c, int64_t *ns) {
-    return tok_clock_scan(s, n, i, c) == n && c->ok && !(c->fields > 1 && c->hd != 2) && c->fd <= 9 &&
+ * here).  Nothing derives that; do not "fix" it.  A final `:` is read past as the clock readers read it: after a
+ * two-digit hour, the seconds, or a fraction of all its `digits` (q 4.1: `0D12:` and `2000.01.01T12:30:45.123:` read,
+ * `0D12:30:`, `0D1:` and `0D12:30:45.5:` do not; q_ls q_oracle.q). */
+static int tok_clock_tail(const char *s, size_t n, size_t i, int digits, tok_clock *c, int64_t *ns) {
+    size_t e = tok_clock_scan(s, n, i, c);
+    int colon = e + 1 == n && s[e] == ':' && c->hd == 2 && c->fields != 2 && (!c->fd || c->fd >= digits);
+    return (e == n || colon) && c->ok && !(c->fields > 1 && c->hd != 2) && c->fd <= 9 &&
            tok_clock_ns(c->secs, c->frac, ns);
+}
+
+static int tok_two(const char *s, size_t n, size_t i, int64_t *v) {
+    if (tok_dig_run_n(s, n, i) < 2) return 0;
+    *v = (s[i] - '0') * 10 + (s[i + 1] - '0');
+    return 1;
+}
+
+/* The hour as read: it must fit 32 bits. */
+static int tok_hour(const char *s, size_t k, int64_t *h) {
+    *h = 0;
+    for (size_t i = 0; i < k; i++)
+        if ((*h = *h * 10 + (s[i] - '0')) > INT32_MAX) return 0;
+    return 1;
+}
+
+static int64_t tok_per_sec(int8_t type) { return type == RAY_TIME ? 1000 : type == RAY_TIMESPAN ? 1000000000 : 1; }
+
+/* THE clock readers, one per type: a clock literal and "U"$ "V"$ "T"$ "N"$ read the text H…H:… here, by position, as
+ * q_ls models q 4.1 (hlowe352/q_ls@bcb79caf crates/lexer/src/clock.rs:1-48; KX is silent).  Minute: the hour and two
+ * minute digits, whatever follows ignored.  The others: `H:` for an hour of up to four digits; in `H:MM` a longer hour
+ * holds its own minutes (`123:45` is the second 01:23:45); else any non-digit separates two-digit seconds, or for t
+ * and n a `.` starts the minute's fraction.  After the seconds v ignores the tail; t and n read a fraction (a `:` then
+ * digits to the end too: kb/faq.md:611 `09:04:59:000`), after which any text needs all 3 or 9 digits; with none, n
+ * refuses a tail.  Where clock.rs claims no reading the same rules hold, but n refuses a long hour (q 5:
+ * '100:00:00.1234, q-lint refusals.cases:98) and t, for a two-digit hour, takes only a tail ending in `:` (q 4.1:
+ * `12:30:45u:` reads, `12:44:53t 5t` does not; q_ls q_oracle.q).  *v is the unwrapped value in the type's unit. */
+int q_tok_clock(int8_t type, const char *s, size_t n, int64_t *v) {
+    size_t hd = tok_dig_run_n(s, n, 0), i = hd + 1;
+    int64_t h, m, x, ps = tok_per_sec(type);
+    if (!hd || i > n || s[hd] != ':') return 0;
+    if (type == RAY_MINUTE) {
+        m = 0;
+        if (!tok_hour(s, hd, &h) || (i < n && (!tok_two(s, n, i, &m) || m >= 60))) return 0;
+        *v = h * 60 + m;
+        return 1;
+    }
+    if ((type == RAY_TIMESPAN && hd > 2) || (type == RAY_TIME && hd > 2 && n == 9 && s[8] != ':')) return 0;
+    if (i == n) return hd <= 4 && tok_hour(s, hd, &h) && (*v = h * 3600 * ps, 1);
+    if (!tok_two(s, n, i, &m)) return 0;
+    if ((i += 2) == n) {
+        int long_hour = hd > 2;
+        x = long_hour ? m : 0;
+        if (long_hour) m = (s[hd - 2] - '0') * 10 + (s[hd - 1] - '0');
+        return tok_hour(s, hd - 2 * long_hour, &h) && m < 60 && x < 60 && (*v = (h * 3600 + m * 60 + x) * ps, 1);
+    }
+    char sep = s[i++];
+    if (!tok_hour(s, hd, &h) || m >= 60 || tok_digit(sep) || !isgraph((unsigned char)sep)) return 0;
+    int64_t secs = h * 3600 + m * 60;
+    if (sep == '.' && type != RAY_SECOND) i--;
+    else {
+        if ((sep == 'D' && type == RAY_TIMESPAN) || !tok_two(s, n, i, &x) || x >= 60) return 0;
+        secs += x;
+        i += 2;
+        if (type == RAY_SECOND) return *v = secs, 1;
+    }
+    int point = i < n && (s[i] == '.' || (s[i] == ':' && i + 1 < n && tok_dig_run_n(s, n, i + 1) == n - i - 1));
+    size_t fd = point ? tok_dig_run_n(s, n, i + 1) : 0, digits = type == RAY_TIME ? 3 : 9;
+    if (i + point + fd < n && (point ? fd < digits : type == RAY_TIMESPAN || (hd == 2 && s[n - 1] != ':'))) return 0;
+    *v = secs * ps + (point ? tok_frac_ns(s, i + 1, fd < 9 ? fd : 9) / (1000000000 / ps) : 0);
+    return 1;
+}
+
+/* q computes a minute, second or time in 32 bits, wrapping; the wrapped 0N is no value (clock.rs: `596523:14:08`). */
+static int tok_clock_value(int8_t type, const char *s, size_t n, int64_t *v) {
+    if (!q_tok_clock(type, s, n, v)) return 0;
+    if (type == RAY_TIMESPAN) return 1;
+    *v = (int32_t)(uint32_t)(uint64_t)*v;
+    return *v != INT32_MIN;
 }
 
 static int64_t tok_int(const char *s, size_t a, size_t b) {
@@ -106,9 +180,6 @@ static int64_t tok_int(const char *s, size_t a, size_t b) {
  *   yyyy.mm.dd            date, zero-padded as every published spelling is; an invalid civil date is no literal
  *   yyyy.mm.dd(D|T)clock  timestamp / datetime (datatypes.md rows 12, 15); a three-digit day only before D
  *                         (`2000.01.010D` is day 10: owner kdb transcript 2026-11-07, TorQ's dataaccess testdata)
- *   HH…:MM[:SS[.f]]       minute, second, time (a fraction of 0..3 digits) or timespan (4..9), basics/syntax.md:89-90;
- *                         the hour is any run of two digits or more (q 5 reads `123:34`), a timespan's exactly two
- *                         (q 5: '100:00:00.1234 beside `100:00:00.123`, q-lint refusals.cases:98, :104)
  *   d…Dclock              timespan (`0D0`, learn/brief-introduction.md:38; the bare `1D` day count is derived) */
 static int tok_temporal(const char *s, size_t n, q_tok_el *out) {
     tok_clock c;
@@ -129,7 +200,7 @@ static int tok_temporal(const char *s, size_t n, q_tok_el *out) {
         out->i = q_calendar_days_from_civil(y, mo, d);
         out->kind = Q_TOK_EL_DATE;
         if (z == n) return 1;
-        if ((sep != 'D' && sep != 'T') || !tok_clock_tail(s, n, z + 1, &c, &ns)) return 0;
+        if ((sep != 'D' && sep != 'T') || !tok_clock_tail(s, n, z + 1, sep == 'D' ? 9 : 3, &c, &ns)) return 0;
         out->kind = sep == 'D' ? Q_TOK_EL_TS : Q_TOK_EL_DT;
         double days = (double)out->i;
         out->i = q_calendar_ts_compose(out->i, ns);
@@ -138,16 +209,10 @@ static int tok_temporal(const char *s, size_t n, q_tok_el *out) {
         out->clocked = c.fields > 1;
         return 1;
     }
-    if (tok_clock_scan(s, n, 0, &c) == n && c.ok && c.hd >= 2 && c.fields >= 2 && tok_clock_ns(c.secs, c.frac, &ns)) {
-        int frac = c.dot || c.sub, span = c.fd > 3;
-        if (frac && (c.fields < 3 || c.fd > 9 || (span && c.hd != 2))) return 0;
-        out->kind = !frac ? (c.fields == 2 ? Q_TOK_EL_MINUTE : Q_TOK_EL_SECOND) : span ? Q_TOK_EL_TIMESPAN : Q_TOK_EL_TIME;
-        out->i = !frac ? c.secs / (c.fields == 2 ? 60 : 1) : span ? ns : ns / 1000000;
-        return 1;
-    }
     size_t dg = tok_dig_run_n(s, n, 0);
     int64_t days;
-    if (!dg || dg == n || s[dg] != 'D' || ray_parse_i64(s, dg, &days) != dg || !tok_clock_tail(s, n, dg + 1, &c, &ns)) return 0;
+    if (!dg || dg == n || s[dg] != 'D' || ray_parse_i64(s, dg, &days) != dg || !tok_clock_tail(s, n, dg + 1, 9, &c, &ns))
+        return 0;
     out->kind = Q_TOK_EL_TIMESPAN;
     out->i = q_calendar_ts_compose(days, ns);
     out->sep = 1;
@@ -378,9 +443,49 @@ static int lit_magnitude(const char *s, size_t n, q_tok_el *out) {
     return lit_number(s, n, out);
 }
 
+static int lit_clock_word(const char *s, size_t n) {
+    size_t neg = n && s[0] == '-', hd = tok_dig_run_n(s, n, neg);
+    return hd >= 2 && neg + hd < n && s[neg + hd] == ':';
+}
+
+/* A clock word's length, sign included, picks its reader (q_ls clock.rs of_word). */
+static const lit_ctx *lit_clock_len(size_t n) {
+    return lit_ctx_of_kind(n <= 6    ? Q_TOK_EL_MINUTE
+                           : n <= 9  ? Q_TOK_EL_SECOND
+                           : n <= 13 ? Q_TOK_EL_TIME
+                                     : Q_TOK_EL_TIMESPAN);
+}
+
+/* The reader of a clock word: a final u/v/t/n picks its own (*letter set); another type's letter, or a D or T with no
+ * letter, makes no clock (`12:30p`, `12:30D45`); else its length picks.  NULL for no clock word. */
+static const lit_ctx *lit_clock_reader(const char *s, size_t n, int *letter) {
+    char c = n ? s[n - 1] : 0;
+    *letter = c && strchr("uvtn", c);
+    if (!lit_clock_word(s, n - *letter)) return NULL;
+    for (size_t k = 0; *letter && k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
+        if (c == q_type_char(LIT_CTX[k].type)) return &LIT_CTX[k];
+    return strchr("bcdefghijmpsz", c) || memchr(s, 'D', n) || memchr(s, 'T', n) ? NULL : lit_clock_len(n);
+}
+
+/* The clock word s[0..n) read by c's reader: the reader's value, negated by a sign, or refused. */
+static int lit_clock(const char *s, size_t n, const lit_ctx *c, q_tok_el *out) {
+    size_t neg = s[0] == '-';
+    *out = (q_tok_el){ .at = out->at, .kind = c->kind };
+    if (!tok_clock_value(c->type, s + neg, n - neg, &out->i)) return 0;
+    out->i = neg ? -out->i : out->i;
+    return 1;
+}
+
 /* THE reader: one word read whole, as a magnitude or as a magnitude and the type letter it admits (b/h/i/j/e/f
- * always; `g` on a null only, basics/datatypes.md §Guid), or refused. */
+ * always; `g` on a null only, basics/datatypes.md §Guid), or refused.  A clock word is its reader's. */
 static int lit_word(const char *s, size_t n, q_tok_el *out) {
+    int letter;
+    const lit_ctx *c = lit_clock_reader(s, n, &letter);
+    if (c) {
+        if (!lit_clock(s, n - letter, c, out)) return 0;
+        out->letter = letter ? s[n - 1] : 0;
+        return 1;
+    }
     if (lit_magnitude(s, n, out)) return 1;
     if (n < 2 || !lit_magnitude(s, n - 1, out) || !lit_letter_ok(s[n - 1], out)) return 0;
     out->letter = s[n - 1];
@@ -580,7 +685,33 @@ static int lit_glyph_starts(const char *src, int p) {
     return verb && verb->lex == QLEX_GLYPH;
 }
 
-/* The words of one literal, a blank gap between each, every one read whole, or as text under the last one's `c`. */
+/* A strand of clocks is read by ONE reader, its type's: the last word's letter's, else the finest type its words name,
+ * a clock word before the last typed by its length with any letter of its own part of its text.  Every clock word is
+ * then that reader's text (q 4.1: `12:30u 12:44:53` is refused, as the second reader refuses `12:30u`, while
+ * `12:44:53t 5u` reads; `12:30: 12:00` reads and `12:30: 12:44:53` does not; q_ls q_oracle.q).  NULL for no clock. */
+static const lit_ctx *lit_strand_reader(const char *src, q_tok_el *e, int m) {
+    int letter;
+    for (int i = 0; i < m; i++) {
+        size_t n = (size_t)(q_tok_word(src, e[i].at) - e[i].at);
+        lit_word(src + e[i].at, n, &e[i]);
+        if (i < m - 1 && lit_clock_reader(src + e[i].at, n, &letter)) e[i].kind = lit_clock_len(n)->kind;
+    }
+    const lit_ctx *c = lit_ctx_for(e, m, e[m - 1].letter);
+    return c && strchr("uvtn", q_type_char(c->type)) ? c : NULL;
+}
+
+/* The word at e->at read by its strand's reader; only the last word's letter is a letter. */
+static int lit_strand_word(const char *src, q_tok_el *e, int last, const lit_ctx *strand) {
+    int letter, n = q_tok_word(src, e->at) - e->at;
+    if (!strand || !lit_clock_reader(src + e->at, (size_t)n, &letter)) return lit_word(src + e->at, (size_t)n, e);
+    letter &= last;
+    if (!lit_clock(src + e->at, (size_t)(n - letter), strand, e)) return 0;
+    e->letter = letter ? src[e->at + n - 1] : 0;
+    return 1;
+}
+
+/* The words of one literal, a blank gap between each, every one read whole, or as text under the last one's `c`.  A
+ * word ending in `:` starts no later item (q 4.1: `1 12:44:53:` is 1 applied to 12:44:53:, q_ls q_oracle.q). */
 ray_t* q_tok_literal(const char *src, int *p, int *bad) {
     int at = *p, w = q_tok_word(src, at), badi = -1;
     if (q_tok_byte_lit_starts(src, at)) return lit_byte(src, p, w, bad);
@@ -590,12 +721,14 @@ ray_t* q_tok_literal(const char *src, int *p, int *bad) {
         q_tok_el *e = lit_push(&els);
         if (!e) { free(els.e); return q_err(QE_OOM); }
         e->at = at;
-        if (!lit_word(src + at, (size_t)(w - at), e) && badi < 0) badi = els.n - 1;
         *p = w;
         at = lit_strand_gap(src, w);
         if (at == w || !q_tok_word_starts(src, at) || lit_glyph_starts(src, at)) break;
-        if (lit_alone(src, at, w = q_tok_word(src, at))) break;
+        if (lit_alone(src, at, w = q_tok_word(src, at)) || src[w - 1] == ':') break;
     }
+    const lit_ctx *strand = lit_strand_reader(src, els.e, els.n);
+    for (int i = 0; i < els.n && badi < 0; i++)
+        if (!lit_strand_word(src, &els.e[i], i == els.n - 1, strand)) badi = i;
     ray_t *v = src[*p - 1] == 'c' ? lit_chars(src, &els) : badi < 0 ? lit_build(els.e, els.n, &badi) : NULL;
     if (!v) {
         *p = els.e[badi].at;
@@ -767,106 +900,44 @@ static int tok_ip_guid(const char* p, size_t len, uint8_t out[16]) {
     return tok_ipv6(p, len, out);
 }
 
-/* "T"$ time-string scan (ref/tok.md).  Two forms, both -> i32 ms of day:
- *   - PACKED digits HHMMSSmmm (doc-pinned): "T"$"123456789" -> 12:34:56.789,
- *     "T"$"123456123987654" -> 12:34:56.123 (>=6 digits: HH MM SS then up to 3
- *     fractional; extra fractional digits ignored), or exactly HHMM.
- *   - COLON: the shared clock grammar (derived — the natural literal
- *     spelling) from hh:mm up, and only after the seconds a fraction, a bare
- *     dot or any number of digits, of which only the first 3 (millis) are
- *     used.  The hour field is UNCAPPED
- *     (derived: time is a duration and q's own display writes 596:31:23.647 for
- *     0Wt) — past the i32 ms domain is out-of-domain.
- * hh:mm and hhmm read as U/V/N read them (KxSystems/ml nlp/tests/nlptest.t:82).
- * mm/ss must be < 60, else out-of-domain.  Returns 1 and fills *ms on success,
- * 0 on any shape/range mismatch (caller -> typed null 0Nt). */
-int q_tok_time(const char* p, size_t len, int32_t* ms) {
-    if (memchr(p, ':', len)) {
-        tok_clock c;
-        int64_t total;
-        if (tok_clock_scan(p, len, 0, &c) != len || !c.ok || c.fields < 2 || (c.dot && c.fields < 3) ||
-            __builtin_mul_overflow(c.secs, (int64_t)1000, &total) ||
-            __builtin_add_overflow(total, c.frac / 1000000, &total) || total > INT32_MAX) return 0;
-        *ms = (int32_t)total;
-        return 1;
-    }
-    /* packed HHMM[SS[mmm]]: first 4 = HHMM, then SS, then up to 3 = millis */
-    if ((len == 4 || len >= 6) && tok_all_digits(p, len)) {
-        int64_t h  = (p[0] - '0') * 10 + (p[1] - '0');
-        int64_t mi = (p[2] - '0') * 10 + (p[3] - '0');
-        int64_t s  = len == 4 ? 0 : (p[4] - '0') * 10 + (p[5] - '0');
-        int64_t frac = len == 4 ? 0 : tok_frac_ns(p, 6, len < 9 ? len - 6 : 3) / 1000000;
-        if (mi >= 60 || s >= 60) return 0;
-        *ms = (int32_t)(h * 3600000 + mi * 60000 + s * 1000 + frac);
-        return 1;
-    }
-    return 0;
-}
-
-/* Clock scan for the duration Toks "U"$/"V"$/"N"$ -> (seconds, fractional ns).
- * Two forms (the q_tok_time scheme generalised):
- *   - PACKED digits HHMMSS + up to 9 fractional digits right-padded
- *     (doc-pinned for "N": tok.md:200 "N"$"123456123987654" ->
- *     0D12:34:56.123987654); >=4 digits HHMM accepted with SS=0 (derived).
- *   - COLON: the shared clock grammar (derived — the literal spellings) from
- *     H…H:MM up, with 1..9 fraction digits only after the seconds; the hour field is
- *     UNCAPPED, derived from q's own duration display writing 35791394:07 for
- *     0Wu, whose ns exceeds i64 — hence the split return: each caller composes
- *     in ITS unit and applies its payload domain.
- * mm/ss must be < 60.  Returns 1 and fills secs + frac_ns, else 0 (-> null). */
-int q_tok_clock(const char* p, size_t len, int64_t* secs, int64_t* frac_ns) {
-    if (memchr(p, ':', len)) {
-        tok_clock c;
-        if (tok_clock_scan(p, len, 0, &c) != len || !c.ok || c.fields < 2 || (c.dot && c.fields < 3) ||
-            !tok_clock_frac9(&c)) return 0;
-        *secs = c.secs;
-        *frac_ns = c.frac;
-        return 1;
-    }
-    if (len < 4 || !tok_all_digits(p, len) || len == 5) return 0;
-    int64_t h  = (p[0] - '0') * 10 + (p[1] - '0');
-    int64_t mi = (p[2] - '0') * 10 + (p[3] - '0');
-    int64_t s = 0, frac = 0;
-    if (len >= 6) {
-        s = (p[4] - '0') * 10 + (p[5] - '0');
-        size_t fd = len - 6;
-        if (fd > 9) return 0;
-        frac = tok_frac_ns(p, 6, fd);
-    }
-    if (mi >= 60 || s >= 60) return 0;
-    *secs = h * 3600 + mi * 60 + s;
-    *frac_ns = frac;
+/* Packed digits HHMM[SS[f…]], at most nine fraction digits but for t (tok.md: "T"$"123456789" is 12:34:56.789,
+ * "N"$"123456123987654" 0D12:34:56.123987654), and for "U"$ a bare hour of one or two digits (qYaml's zone offset). */
+static int tok_packed(int8_t type, const char* p, size_t len, int64_t* v) {
+    if (type == RAY_MINUTE && len && len <= 2 && tok_all_digits(p, len)) return *v = tok_int(p, 0, len) * 60, 1;
+    if (len < 4 || len == 5 || !tok_all_digits(p, len) || (len > 15 && type != RAY_TIME)) return 0;
+    int64_t m = tok_int(p, 2, 4), s = len > 4 ? tok_int(p, 4, 6) : 0, ps = tok_per_sec(type);
+    int64_t secs = tok_int(p, 0, 2) * 3600 + m * 60 + s, ns = len > 6 ? tok_frac_ns(p, 6, len < 15 ? len - 6 : 9) : 0;
+    if (m >= 60 || s >= 60) return 0;
+    *v = type == RAY_MINUTE ? secs / 60 : secs * ps + ns / (1000000000 / ps);
     return 1;
 }
 
-int q_tok_clock_ns(const char* p, size_t len, int64_t* ns) {
-    int64_t secs, frac;
-    return q_tok_clock(p, len, &secs, &frac) && tok_clock_ns(secs, frac, ns);
+/* "U"$ "V"$ "T"$ and a day-less "N"$: the clock reader, or the packed digits. */
+static int tok_duration(int8_t type, const char* p, size_t len, int64_t* v) {
+    return memchr(p, ':', len) ? tok_clock_value(type, p, len, v) : tok_packed(type, p, len, v);
 }
 
-/* "N"$ timespan scan: an optional `<days>D` prefix (1D02:03:04.005006007)
- * then the q_tok_clock_ns clock/packed form; days*86400e9 + tod via the
- * checked compose home.  Bare clock = 0 days (tok.md:200).  Unsigned: the
- * sign is the caller's (Tok's entry, the loader's cell).  Returns 1 + *ns else 0. */
+/* "N"$ timespan scan: an optional `<days>D` prefix (1D02:03:04.005006007) then the duration; days*86400e9 + tod via
+ * the checked compose home.  Bare clock = 0 days (tok.md:200).  Unsigned: the sign is the caller's (Tok's entry, the
+ * loader's cell).  Returns 1 + *ns else 0. */
 int q_tok_timespan_ns(const char* p, size_t len, int64_t* ns) {
-    size_t i = 0;
-    while (i < len && p[i] >= '0' && p[i] <= '9') i++;
+    size_t i = tok_dig_run_n(p, len, 0);
     if (i > 0 && i < len && p[i] == 'D') {
         int64_t days = 0, tod;
         for (size_t k = 0; k < i; k++)                /* checked: a long run must not UB-overflow */
             if (__builtin_mul_overflow(days, (int64_t)10, &days) ||
                 __builtin_add_overflow(days, (int64_t)(p[k] - '0'), &days))
                 return 0;
-        if (!q_tok_clock_ns(p + i + 1, len - i - 1, &tod)) return 0;
+        if (!tok_duration(RAY_TIMESPAN, p + i + 1, len - i - 1, &tod)) return 0;
         return q_calendar_ts_compose_checked(days, tod, ns);
     }
-    return q_tok_clock_ns(p, len, ns);
+    return tok_duration(RAY_TIMESPAN, p, len, ns);
 }
 
 /* tod scan for "P"$ -> ns of day: the shared clock grammar with a two-digit
  * hour, the seconds required and 1..9 fraction digits (colon form only; the
  * packed date form is split off by the caller).  Returns 1/0. */
-static int tok_tod_ns(const char* p, size_t len, int64_t* ns) {
+int q_tok_tod_ns(const char* p, size_t len, int64_t* ns) {
     tok_clock c;
     return tok_clock_scan(p, len, 0, &c) == len && c.ok && c.hd == 2 && c.fields == 3 && tok_clock_frac9(&c) &&
            tok_clock_ns(c.secs, c.frac, ns);
@@ -909,7 +980,7 @@ int q_tok_ts(const char* p, size_t len, int64_t* out) {
     if (len > dl) {
         char sep = p[dl];
         if (!(sep == 'D' || sep == 'T' || sep == '-' || sep == ' ')) return 0;
-        if (!tok_tod_ns(p + dl + 1, len - dl - 1, &tod)) return 0;
+        if (!q_tok_tod_ns(p + dl + 1, len - dl - 1, &tod)) return 0;
     }
     return q_calendar_ts_compose_checked(q_calendar_days_from_civil(y, mo, d), tod, out);
 }
@@ -993,12 +1064,6 @@ static ray_t* tok_value(int8_t tag, const char* p, size_t len) {
             return ray_typed_null(-RAY_MONTH);
         return ray_month(mo);
     }
-    case RAY_TIME: {
-        int32_t ms;
-        if (!q_tok_time(p, len, &ms))
-            return ray_typed_null(-RAY_TIME);
-        return ray_time(ms);
-    }
     case RAY_TIMESTAMP: {
         int64_t ns;
         if (!tok_ts_bare_d(p, len, &ns))
@@ -1046,22 +1111,9 @@ static ray_t* tok_value(int8_t tag, const char* p, size_t len) {
             return ray_typed_null(-RAY_GUID);
         return ray_guid(bytes);
     }
-    case RAY_MINUTE: {
-        /* FLOOR to the containing minute (ref/tok.md:61 "U"$"12:13:14" ->
-         * 12:13; cast.md:168-170 truncation rule); past the i32 payload
-         * domain -> null (the tok.md out-of-domain contract).  A bare 1-2 digit hour is qYaml's zone offset. */
-        tok_clock c;
-        if (len && len <= 2 && tok_clock_scan(p, len, 0, &c) == len && c.hd == (int)len) return ray_minute(c.secs / 60);
-        int64_t secs, frac;
-        if (!q_tok_clock(p, len, &secs, &frac) || secs / 60 > INT32_MAX)
-            return ray_typed_null(-RAY_MINUTE);
-        return ray_minute(secs / 60);
-    }
-    case RAY_SECOND: {
-        int64_t secs, frac;
-        if (!q_tok_clock(p, len, &secs, &frac) || secs > INT32_MAX)
-            return ray_typed_null(-RAY_SECOND);
-        return ray_second(secs);
+    case RAY_MINUTE: case RAY_SECOND: case RAY_TIME: {
+        int64_t v;
+        return tok_duration(tag, p, len, &v) ? make_typed_int((int8_t)-tag, v) : ray_typed_null((int8_t)-tag);
     }
     case RAY_TIMESPAN: {
         int64_t ns, days;
