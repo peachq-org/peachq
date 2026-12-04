@@ -713,17 +713,20 @@ static void guid_tok(const uint8_t* b16, char* out, size_t n) {
     out[pos < n ? pos : n - 1] = '\0';
 }
 
-/* Datetime (f64 — Q_TTOK width 0): float-backed, so its infinity is the lowercase
- * `0w` (basics/datatypes.md:30); out-of-range -> 0000.00.00T00:00:00.000; ms (tok.md:227). */
+/* Datetime (f64 — Q_TTOK width 0): float-backed, so its infinity is the lowercase `0w` (basics/datatypes.md:30).
+ * The days round to the microsecond, half away from zero, and the microseconds are then dropped (q 5,
+ * kdb-q-ext-vscode test/fixtures/corpus.ipc.json:42-45); a day outside the civil range zeroes the time too. */
 static int datetime_tok(double v, char* out, size_t n) {
     if (v != v) { snprintf(out, n, "0N"); return 1; }
     if (isinf(v)) { snprintf(out, n, v < 0 ? "-0w" : "0w"); return 1; }
-    if (v < (double)q_calendar_days_from_civil(1, 1, 1) ||
-        v >= (double)(q_calendar_days_from_civil(9999, 12, 31) + 1)) {
-        snprintf(out, n, "0000.00.00T00:00:00.000");
-        return 0;
-    }
-    tok_via_atom(ray_datetime(v), out, n);
+    int64_t first = q_calendar_days_from_civil(1, 1, 1), end = q_calendar_days_from_civil(9999, 12, 31) + 1;
+    int64_t ms = v < (double)first || v >= (double)end ? end * 86400000LL
+                                                       : floor_div64(llround(v * 86400e6), 1000);
+    int64_t day = floor_div64(ms, 86400000LL);
+    char date[16], time[16];
+    date_payload(day, date, sizeof date);
+    tok_via_atom(ray_time(day < end ? ms - day * 86400000LL : 0), time, sizeof time);
+    snprintf(out, n, "%sT%s", date, time);
     return 0;
 }
 
