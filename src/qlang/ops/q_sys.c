@@ -20,6 +20,7 @@
 #include "qlang/q_count.h"
 #include "qlang/ops/q_sys.h"
 #include "qlang/base/q_err.h"
+#include "qlang/base/q_type.h"  /* q_type_is_char_atom — setenv refuses a char atom */
 #include "qlang/eval/q_profile.h"
 #include "qlang/eval/q_eval.h" /* q_eval / q_eval_dot_wrap — timing + .Q.ts */
 #include "qlang/q_fmt.h"      /* q_fmt_set_prec/q_fmt_prec (`\P`) */
@@ -1667,10 +1668,11 @@ ray_t* q_getenv_wrap(ray_t* x) {
  * name), y is a string.  Sets the environment variable and returns generic
  * null (kdb: setenv's result displays as nothing in the console).  The base
  * ray_setenv_fn takes two -RAY_STR args and echoes y retained; coerce the sym
- * name to a string, discard that echo, and return :: to match kdb. */
+ * name to a string, discard that echo, and return :: to match kdb.  A char
+ * atom is not a string: it reaches setenv_impl as NULL, so 'type (Dkuehz). */
 static ray_t* setenv_impl(ray_t* x, ray_t* y);
 ray_t* q_setenv_wrap(ray_t* x, ray_t* y) {
-    ray_t* ys = q_str_in(y);
+    ray_t* ys = q_type_is_char_atom(y) ? NULL : q_str_in(y);
     ray_t* r = setenv_impl(x, ys);
     ray_release(ys);
     return r;
