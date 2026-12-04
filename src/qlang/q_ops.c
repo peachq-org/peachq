@@ -171,9 +171,6 @@
  * metadata).  ss/ssr consume a whole string as a search domain -> `none`.
  * Over a symbol or enumeration vector the lift calls string/upper/lower once per distinct id (the apply module's
  * choice, q_str_sym_domain_map the law): no family says a kernel only reads, and `~:` deletes files.
- * rlike -> `none` for the same reason like is: a string IS a char vector, so no
- * lift law can tell one subject from a collection of them, and the verb owns its
- * own iteration (a string-boundary exception-catalogue member, q_regex.c).
  * Self-distributing exception: `$` is family `none` because it is MULTI-CONCEPT
  * (Cast/Tok/Pad/mmu/enum) — one glyph, no one lift law.  It receives WHOLE args
  * and each overload recurses with its OWN boundary (Cast leaves at typed
@@ -452,9 +449,6 @@ static const q_op_t Q_OPS[] = {
     { "like",    QLEX_KW,        QR_NONE,                      QR_FN2("like", q_like_wrap), NULL, 1, 0, "none", NULL, QKOP(25) },
     { "ss",      QLEX_KW,        QR_NONE,                      QR_FN2("ss", q_ss_wrap), NULL, 1, 0, "none", NULL, QKOP(27) },
     { "ssr",     QLEX_KW,        QR_ENV("ssr"),                QR_NONE,           NULL, 1, 0, "none", NULL },
-    /* a peachq extension, so no kdb primitive code: RE2 partial match
-     * `.regexp.*` is stdlib q and has no row. */
-    { "rlike",   QLEX_KW,        QR_NONE,                      QR_FN2("rlike", q_rlike_wrap), NULL, 1, 0, "none", NULL },
     { "show",    QLEX_KW,        QR_ENV("show"),               QR_NONE,           NULL, 1, 1, "none", NULL },
     { "system",  QLEX_KW,        QR_ENV("system"),             QR_NONE,           NULL, 0, 1, "none", NULL },
     /* `exit` is capability-gated so doctest/wasm runtimes survive it. */

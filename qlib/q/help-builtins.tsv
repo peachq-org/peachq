@@ -101,7 +101,6 @@ key	key `:.	list the files in a directory
 keys	keys ([a:1 2]b:3 4)	name a table's primary-key columns
 xkey	`a xkey ([]a:1 2;b:3 4)	make the named columns a table's primary key
 like	"quick" like "qu*"	match text against a glob pattern
-rlike	`AAPL`MSFT`IBM rlike "^[AM]"	test whether text contains a match for a regular expression
 lj	([]a:1 2)lj([a:1 2]b:`x`y)	left join: add y's columns to x, matching on y's key
 ljf	([]a:1 2)ljf([a:1 2]b:`x`y)	left join that keeps x's values where y is null
 load	load `:trade	read a binary file or splayed table into a global
@@ -315,7 +314,7 @@ while	i:0;while[i<3;i+:1];i	repeat expressions while a condition holds
 .Q.opt	.Q.opt .z.x	read command-line arguments as a dictionary
 .Q.def	.Q.def[`p!enlist 80;()!()]	apply defaults and types to parsed command-line arguments
 .Q.x	.Q.x	list the command-line arguments that were not options
-.Q.res	.Q.res	list the reserved words and control words
+.Q.res	.Q.res	list kdb's keywords: the control words and the primitives spelled as words
 .Q.s	.Q.s til 3	format a value as the console would print it
 .Q.s1	.Q.s1 til 3	format a value on one line, as 0N! does
 .Q.S	.Q.S[5 40;0] ([]a:til 9)	format a value as console lines within a size, from a row
@@ -442,6 +441,7 @@ while	i:0;while[i<3;i+:1];i	repeat expressions while a condition holds
 .pq.cancolor	.pq.cancolor[]	tell whether stdout should carry ANSI colour
 .pq.render_modern	.pq.render_modern ([]a:1 2)	render a value as the modern console display, a string
 .pq.dr	.pq.dr `neg	print a verb's domain and range grid, one row per type
+.pq.rlike	.pq.rlike[`AAPL`MSFT`IBM;"^[AM]"]	test whether text contains a match for a regular expression
 .pq.load	.pq.load`regexp	load the standard-library files not already loaded ([] = every file)
 .pq.load_natives	.pq.load_natives`regexp	bind the C functions a standard-library file calls, by file name
 .j.j	.j.j `a`b!1 2	render a value as JSON text

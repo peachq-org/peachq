@@ -1623,7 +1623,7 @@ static P parse_query(Parser *p, QCtx ctx) {
 static P parse_base_q(Parser *p, QCtx ctx) {
     Token *tk = cur(p);
     if (qtok_query_verb(tk) >= 0) {
-        /* reserved in every context (`.Q.res`, ref/dotq.md:1911-1916; owner ruling 2026-11-08), unlike `from:` */
+        /* reserved in every context (a syntax word; owner ruling 2026-11-08), unlike `from:` */
         if (assign_target_at(p, p->pos + 1)) die_err(QE_ASSIGN);
         P q = parse_query(p, ctx);
         if (qtok_sym_is(cur(p), "from") && (ctx == Q_NONE || ctx == Q_FROM)) {

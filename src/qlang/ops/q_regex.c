@@ -1,5 +1,4 @@
-/* q_regex — the RE2 verb surface: the `rlike` keyword and the `.regexp.c.*`
- * natives `.regexp` is written over.
+/* q_regex — the RE2 verb surface: the `.regexp.c.*` natives `.regexp` is written over.
  *
  * Regex verbs join the STRING-BOUNDARY exception catalogue beside like/ss/ssr
  * rather than declaring a family: a string IS a char vector, so no lift law can
@@ -16,7 +15,6 @@
  * as `'type` in the leaf, without a guard: rejecting is reversible, accepting is
  * the one-way door. */
 #include "qlang/q_count.h"
-#include "qlang/q_registry_internal.h" /* q_rlike_wrap's decl — the manifest wrap */
 #include "qlang/base/q_err.h"
 #include "qlang/eval/q_eval.h"     /* q_eval_apply_truthy — THE truthiness home */
 #include "qlang/io/q_re2.h"
@@ -224,15 +222,11 @@ static ray_t* regex_escape_one(ray_t* x, void* c) {
     return out;
 }
 
-/* ---- the verb surface ----------------------------------------------------- */
-
-/* rlike is `.regexp.matches`, spelled infix. */
-ray_t* q_rlike_wrap(ray_t* x, ray_t* pattern) {
-    ray_t*            err;
-    const q_re2_prog* prog = regex_prog(pattern, &err);
-    if (!prog) return err;
-    regex_ctx c = { prog, NULL, 0 };
-    return q_str_subject_map(x, regex_test_one, &c, RAY_BOOL);
+/* An enumeration reads as its values: the apply module decays one for a manifest verb only, never for a native. */
+static ray_t* regex_decayed(ray_t* x) {
+    if (!q_enum_is(x)) { ray_retain(x); return x; }
+    ray_t* v = q_enum_decay(x);
+    return v ? v : q_err(QE_TYPE);
 }
 
 /* Every native below is: compile the pattern once, then hand the subject WHOLE to
@@ -241,11 +235,17 @@ ray_t* q_rlike_wrap(ray_t* x, ray_t* pattern) {
  * the rest, never a bare () where a type is knowable. */
 static ray_t* regex_run(ray_t** args, ray_t* (*one)(ray_t*, void*), int8_t empty_tag,
                         ray_t* arg, int flag) {
+    ray_t* subject = regex_decayed(args[0]);
+    if (RAY_IS_ERR(subject)) return subject;
+    ray_t* pattern = regex_decayed(args[1]);
+    if (RAY_IS_ERR(pattern)) { ray_release(subject); return pattern; }
     ray_t*            err;
-    const q_re2_prog* prog = regex_prog(args[1], &err);
-    if (!prog) return err;
-    regex_ctx c = { prog, arg, flag };
-    return q_str_subject_map(args[0], one, &c, empty_tag);
+    const q_re2_prog* prog = regex_prog(pattern, &err);
+    regex_ctx         c = { prog, arg, flag };
+    ray_t*            out = prog ? q_str_subject_map(subject, one, &c, empty_tag) : err;
+    ray_release(subject);
+    ray_release(pattern);
+    return out;
 }
 
 /* An internal flag argument still goes through THE truthiness home, so `1` reads

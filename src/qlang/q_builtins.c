@@ -370,7 +370,7 @@ void q_builtins_register(void) {
     bind_unary(".Q.c.Ll", q_dbg_ll_fn);      /* the live stack's frame records (SO 76408267) */
     bind_unary(".Q.c.btx", q_dbg_btx_fn);
     bind_vary (".Q.c.bt",  1, q_dbg_bt_fn);     /* dump backtrace (ref/dotq.md) */
-    bind_value(".Q.c.res", q_registry_name_reserved_words());
+    bind_value(".Q.c.res", q_registry_name_keywords());
     /* `.Q.c.rd` — the hardened docroot read h.q's default `.z.ph` serves through.
      * It sits in THIS tier, not under `.h`, because binding an `.h.*` name here
      * would create `.h` ahead of `.q` and reorder `key `` ` ``. */
