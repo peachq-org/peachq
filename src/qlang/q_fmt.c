@@ -84,7 +84,6 @@ static RAY_TLS struct {
     char    line0[2048];
     size_t  llen;         /* buffered physical chars (<= cols) */
     size_t  llog;         /* LOGICAL chars on the line, incl. swallowed overflow */
-    size_t  ltrail;       /* trailing-space run at the logical end (qe_trim) */
 } g_clip;
 static RAY_TLS int g_clip_active;
 
@@ -116,7 +115,7 @@ static void qe_flush_line(qe_tgt* t) {
     } else {
         qe_raw(t, g_clip.line, g_clip.llen);
     }
-    g_clip.llen = g_clip.llog = g_clip.ltrail = 0;
+    g_clip.llen = g_clip.llog = 0;
 }
 
 static int qe_line_grow(qe_tgt* t) {
@@ -141,7 +140,7 @@ static void qe_putc(char c) {
     if (c == '\n') {
         if (g_clip.nlines + 1 >= g_clip.rows - 2) {
             /* output never ends in '\n', so more follows: this line becomes `..` */
-            g_clip.llen = g_clip.llog = g_clip.ltrail = 0;
+            g_clip.llen = g_clip.llog = 0;
             qe_raw(t, "..", 2);
             g_clip.stop = 1;
             return;
@@ -152,7 +151,6 @@ static void qe_putc(char c) {
         return;
     }
     g_clip.llog++;
-    g_clip.ltrail = (c == ' ') ? g_clip.ltrail + 1 : 0;
     if (g_clip.llen < (size_t)g_clip.cols && (g_clip.llen < g_clip.lcap || qe_line_grow(t)))
         g_clip.line[g_clip.llen++] = c;
 }
@@ -187,7 +185,7 @@ static int qe_fits(size_t need) {
     return 0;
 }
 
-/* qe_done: height cap hit; qe_line_done: line over width, or an unclipped sink full — never before qe_trim. */
+/* qe_done: height cap hit; qe_line_done: line over width, or an unclipped sink full. */
 static int qe_done(void) {
     qe_tgt* t = qe_top();
     return t->clip && g_clip.stop;
@@ -201,20 +199,6 @@ static int qe_line_done(void) {
 static void qe_pad(const char* s, int w) {
     int l = (int)strlen(s);
     for (int i = 0; i < w; i++) qe_putc(i < l ? s[i] : ' ');
-}
-
-static void qe_trim(void) {
-    qe_tgt* t = qe_top();
-    if (!t->clip) {
-        if (!t->buf) return;
-        while (t->pos > 0 && t->buf[t->pos - 1] == ' ') t->pos--;
-        t->buf[t->pos] = '\0';
-        return;
-    }
-    if (g_clip.stop) return;
-    g_clip.llog -= g_clip.ltrail;
-    if (g_clip.llen > g_clip.llog) g_clip.llen = g_clip.llog;
-    g_clip.ltrail = 0;
 }
 
 static void qe_pop(void) {
@@ -463,35 +447,44 @@ static int dict_is_tabular(ray_t* val) {
     return (q_type_is_table(k) || q_type_is_table(v)) && q_type_is_iter(k) && q_type_is_iter(v);
 }
 
-/* A column of same-length simple vectors is a matrix: its per-position widths, else n == 0 and cells render alone. */
-typedef struct { int64_t n; int* w; int st[16]; int gaps; } col_mx;
+/* A list of cells that is itself a matrix: its first n cells laid out as lines, else `line` is NULL and cells render
+ * alone. */
+typedef struct { int64_t n; char** line; int gaps; } col_mx;
 
-static int is_matrix(ray_t** e, int64_t n);   /* fwd */
-static int* matrix_widths(ray_t** e, int64_t nr, int64_t nc, int blank_null, int64_t lim, int64_t* nw,
-                          int* stackw, int64_t stackn);   /* fwd */
-static int matrix_row_str(ray_t* row, int64_t nc, const int* w, char* out, size_t outsz);   /* fwd */
+static int is_matrix(ray_t** e, int64_t n);        /* fwd */
+static char** matrix_lines(ray_t** e, int64_t nr);  /* fwd */
 
-static void col_mx_init(col_mx* m, ray_t* col, int64_t nr, size_t lim) {
-    m->n = 0; m->w = NULL; m->gaps = cell_gaps(col);
+/* Lays out col's first nr cells.  A table column aligns simple vectors only; `boxed` admits general-list cells (a
+ * dict's value rows, a list's own items). */
+static void col_mx_init(col_mx* m, ray_t* col, int64_t nr, int boxed) {
+    m->n = 0; m->line = NULL; m->gaps = cell_gaps(col);
     int64_t n = col && col->type == RAY_LIST ? q_count(col) : 0;
     ray_t** e = n > 0 ? (ray_t**)ray_data(col) : NULL;
-    for (int64_t i = 0; i < n; i++)
+    for (int64_t i = 0; i < n && !boxed; i++)
         if (!e[i] || e[i]->type <= 0 || e[i]->type == RAY_LIST) return;
     if (!e || !is_matrix(e, n)) return;
-    int64_t nw;
-    m->w = matrix_widths(e, nr, q_count(e[0]), 1, (int64_t)lim, &nw, m->st, 16);
-    if (m->w) m->n = nw;
+    if (nr > n) nr = n;
+    m->line = matrix_lines(e, nr);
+    if (m->line) m->n = nr;
 }
 
 static void col_mx_free(col_mx* m, int64_t nc) {
-    for (int64_t c = 0; c < nc; c++)
-        if (m[c].w != m[c].st) free(m[c].w);
+    for (int64_t c = 0; c < nc; c++) {
+        for (int64_t r = 0; r < m[c].n; r++) free(m[c].line[r]);
+        free(m[c].line);
+    }
 }
 
+/* A table cell and a dict's value row end at their last character; only a list's own lines keep the padding. */
+static void col_mx_trim(col_mx* m) {
+    for (int64_t r = 0; r < m->n; r++)
+        for (size_t l = strlen(m->line[r]); l && m->line[r][l - 1] == ' ';) m->line[r][--l] = '\0';
+}
+
+/* A cell past the laid-out lines is past what the page or the line shows. */
 static const char* col_cell(ray_t* col, const col_mx* m, int64_t r, qcell* b) {
-    if (!m->n) return cell_text(col, r, m->gaps, b);
-    while (matrix_row_str(((ray_t**)ray_data(col))[r], m->n, m->w, b->s, b->cap) && qcell_grow(b)) {}
-    return b->s;
+    if (!m->line) return cell_text(col, r, m->gaps, b);
+    return r < m->n ? m->line[r] : "";
 }
 
 /* Sizes nc columns over nr rows and stages their names in hdr[0..nc), which table_grid_done frees. */
@@ -503,7 +496,8 @@ static void table_widths(ray_t* tbl, int64_t nc, int64_t nr, int* widths, qcell*
         side_name(tbl, c, &hdr[c]);
         int w = (int)strlen(hdr[c].s);
         ray_t* col = side_col(tbl, c);
-        col_mx_init(&mx[c], col, nr, cb.lim);
+        col_mx_init(&mx[c], col, nr, 0);
+        col_mx_trim(&mx[c]);
         for (int64_t r = 0; r < nr; r++) {
             int l = (int)strlen(col_cell(col, &mx[c], r, &cb)); if (l > w) w = l;
         }
@@ -946,193 +940,66 @@ static void qe_qstring(ray_t* val) {
     qe_putc('"');
 }
 
-/* Alignable = space-separated element types; bool/byte rows print whole. */
-static int matrix_alignable(int8_t type) {
-    return type == RAY_I16 || type == RAY_I32 || type == RAY_I64 ||
-           type == RAY_F32 || type == RAY_F64 || type == RAY_SYM ||
-           type == RAY_CHARV ||
-           type == RAY_DATE || type == RAY_TIME || type == RAY_TIMESTAMP ||
-           type == RAY_MINUTE || type == RAY_SECOND || type == RAY_TIMESPAN ||
-           type == RAY_DATETIME;
-}
-
-/* A row of syms prints BARE (`2 4#`Arthur..`); a sym inside a MIXED row keeps
- * its backtick — there it is the only thing telling `x from a char. */
-static int row_all_sym(ray_t* v) {
-    if (!v) return 0;
-    if (v->type == RAY_SYM) return 1;
-    if (v->type != RAY_LIST) return 0;
-    int64_t n = q_count(v);
-    if (n == 0) return 0;
-    ray_t** e = (ray_t**)ray_data(v);
-    for (int64_t i = 0; i < n; i++)
-        if (!e[i] || e[i]->type != -RAY_SYM) return 0;
-    return 1;
-}
-
-/* One cell of an aligned row.  A TYPED row's cell IS a column cell — same owner.
- * Only the BOXED row differs: `bare` (row_all_sym, once per row by the caller)
- * decides a sym's backtick, and a boxed atom keeps its suffix. */
-static int matrix_cell(ray_t* rv, int64_t c, int bare, int blank_null,
-                       char* out, size_t outsz) {
-    if (rv->type != RAY_LIST) return cell_into(rv, c, blank_null, out, outsz);
-    out[0] = '\0';
-    ray_t* a = ((ray_t**)ray_data(rv))[c];
-    if (!a) return 0;
-    if (a->type == -RAY_SYM) {
-        ray_t* s = ray_sym_str(a->i64);   /* borrowed */
-        const char* tick = bare ? "" : "`";
-        return s && (size_t)snprintf(out, outsz, "%s%.*s", tick, (int)ray_str_len(s), ray_str_ptr(s)) >= outsz;
-    }
-    if (a->type == -RAY_STR) {
-        if (ray_str_len(a) != 1 || outsz <= 1) return fmt_qstring(a, out, outsz);
-        out[0] = ',';
-        return fmt_qstring(a, out + 1, outsz - 1);
-    }
-    if (a->type == -RAY_CHARV) return fmt_qtext((const char*)&a->u8, 1, out, outsz);
-    if (a->type == RAY_CHARV) {
-        if (q_count(a) != 1 || outsz <= 1) return fmt_qtext((const char*)ray_data(a), (size_t)q_count(a), out, outsz);
-        out[0] = ',';
-        return fmt_qtext((const char*)ray_data(a), 1, out + 1, outsz - 1);
-    }
-    return fmt_elem_inline(a, out, outsz);
-}
-
-static const char* matrix_cell_text(ray_t* rv, int64_t c, int bare, int blank_null, qcell* b) {
-    while (matrix_cell(rv, c, bare, blank_null, b->s, b->cap) && qcell_grow(b)) {}
-    return b->s;
-}
-
-/* A boxed row aligns when its cells agree on ONE display class — all collections,
- * or all atoms.  `((1 2;3);4 5)` agrees on neither and prints whole
- * (math/atomic_nested), where `2 3 4#til 5` is all collections and grids
- * (ref/take.md:86).  A char atom or a string joins either class: both print
- * string-shaped, so `(2;10;"a")` (joins/cross), `("a";"dog ")` (ref/trim.md) and
- * `(`.z.pg;"1+1")` (owner 2026-09-18) align. */
-static int matrix_row_ok(ray_t* r) {
-    if (!r || RAY_IS_ERR(r)) return 0;
-    if (r->type > 0 && ray_is_vec(r) && matrix_alignable(r->type)) return 1;
-    if (r->type != RAY_LIST) return 0;
-    ray_t** it = (ray_t**)ray_data(r);
-    int64_t n = q_count(r);
-    int row_nested = -1;
-    for (int64_t i = 0; i < n; i++) {
-        ray_t* c = it[i];
-        if (!c || RAY_IS_ERR(c)) return 0;
-        if (c->type == -RAY_CHARV || c->type == RAY_CHARV || c->type == -RAY_STR) continue;
-        int nested = is_collection(c);
-        if (!nested && (!ray_is_atom(c) || Q_IS_GENERIC_NULL(c))) return 0;
-        if (row_nested < 0) row_nested = nested;
-        else if (row_nested != nested) return 0;
-    }
-    return 1;
-}
-
-/* One row into a buffer: cells space-joined, each padded to w[c] (w NULL =
- * unpadded); trailing pad trimmed.  THE row renderer for the dict value column,
- * which IS a column — hence blank_null.  Non-zero = cut for want of room. */
-static int matrix_row_str(ray_t* row, int64_t nc, const int* w,
-                          char* out, size_t outsz) {
-    size_t pos = 0;
-    int bare = row_all_sym(row), cut = 0;
-    qcell cb;
-    qcell_init(&cb, qe_clip_cols());
-    for (int64_t c = 0; c < nc && !cut; c++) {
-        const char* s = matrix_cell_text(row, c, bare, 1, &cb);
-        int l = (int)strlen(s);
-        int pad = w ? w[c] : l;
-        if (c && pos + 1 < outsz) out[pos++] = ' ';
-        for (int k = 0; k < pad && !cut; k++) {
-            if (pos + 1 < outsz) out[pos++] = (k < l) ? s[k] : ' ';
-            else cut = 1;
-        }
-    }
-    qcell_done(&cb, &qe_top()->trunc);
-    while (pos > 0 && out[pos - 1] == ' ') pos--;
-    out[pos] = '\0';
-    return cut;
-}
-
-/* e[0..n) is >=1 same-length alignable rows: a LEFT-aligned matrix (ref/mmu.md).
- * One row grids by SHAPE like any other (ref/value.md:63 `enlist a:til 5` -> 0 1 2 3 4)
- * when its cells are data atoms or strings; a function or nested cell keeps the
- * enlist k-repr `,(<:;`price)` / `,((>;`qty;200);(=;`p;,`p1))` (basics/funsql.md). */
+/* Lists of one count are a matrix (kdb 5.0's console text, kdb-q-ext-vscode corpus.ipc.json): each item is a COLUMN
+ * of cells laid across its line.  Items all of ONE type whose vector form has no spaces (boolean, byte, char) keep a
+ * line each: `(101b;010b)`, `("ab";"cd")`.  A lone item is a row only when its cells are data atoms or strings
+ * (ref/value.md:63); otherwise it keeps its enlist k-repr (Dpeefe). */
 static int is_matrix(ray_t** e, int64_t n) {
-    if (n < 1) return 0;
-    if (!matrix_row_ok(e[0])) return 0;
+    if (n < 1 || !is_collection(e[0])) return 0;
     int64_t w = q_count(e[0]);
-    if (w == 0) return 0;
+    if (n == 1 && w == 0 && e[0]->type != RAY_LIST) return 0;   /* `enlist 0#0` is `long$() (peachq#88) */
     if (n == 1 && e[0]->type == RAY_LIST)
         for (int64_t c = 0; c < w; c++) {
             ray_t* x = ((ray_t**)ray_data(e[0]))[c];
             if (x->type >= 0 && x->type != RAY_CHARV) return 0;
         }
-    int all_charv = e[0]->type == RAY_CHARV;
+    int solid = e[0]->type == RAY_BOOL || ray_is_bytelike(e[0]->type);
     for (int64_t i = 1; i < n; i++) {
-        if (!matrix_row_ok(e[i]) || q_count(e[i]) != w) return 0;
-        if (e[i]->type != RAY_CHARV) all_charv = 0;
+        if (!is_collection(e[i]) || q_count(e[i]) != w) return 0;
+        if (e[i]->type != e[0]->type) solid = 0;
     }
-    /* all-charv is the STRING-LIST idiom, not a char matrix: `("Gfg";"is")`
-     * stays quoted per row (.Q.opt, .j.k), while a charv MIXED with another
-     * row is cells (ref/sublist.md:36 `b| x y z`). */
-    return !all_charv;
+    return !solid;
 }
 
-/* Column widths over nr rows, left to right while a column starts before `lim` (0 = all); *nw = columns sized.
- * NULL on OOM.  Caller frees unless == stackw.  `blank_null` must match the render pass or the grid misaligns. */
-static int* matrix_widths(ray_t** e, int64_t nr, int64_t nc, int blank_null, int64_t lim, int64_t* nw,
-                          int* stackw, int64_t stackn) {
-    int64_t cap = (lim && lim < nc) ? lim : nc;   /* column c starts at >= c */
-    int* w = (cap <= stackn) ? stackw : malloc((size_t)(cap > 0 ? cap : 1) * sizeof(int));
-    char bst[256];
-    char* bare = (nr <= 256) ? bst : malloc((size_t)nr);
-    if (!w || !bare) {
-        if (w != stackw) free(w);
-        if (bare != bst) free(bare);
-        return NULL;
-    }
-    for (int64_t r = 0; r < nr; r++) bare[r] = (char)row_all_sym(e[r]);
-    int64_t c = 0, start = 0;
+/* The first nr rows of a matrix as lines.  A row's cells are what it shows as a column, laid across its line.  Pass
+ * one lays each row's own cells out, once, and sizes the columns; pass two pads every column to its widest cell,
+ * the last included, while a column starts inside the staged line (column c starts at >= c).  The lines and their
+ * array are the caller's (col_mx_free); NULL on OOM. */
+static char** matrix_lines(ray_t** e, int64_t nr) {
     qcell cb;
     qcell_init(&cb, qe_clip_cols());
-    for (; c < cap && (!lim || start < lim); c++) {
-        w[c] = 0;
-        for (int64_t r = 0; r < nr; r++) {
-            int l = (int)strlen(matrix_cell_text(e[r], c, bare[r], blank_null, &cb)); if (l > w[c]) w[c] = l;
+    int64_t nc = q_count(e[0]), cap = (int64_t)cb.lim < nc ? (int64_t)cb.lim : nc, nw = 0;
+    char**  line = calloc((size_t)nr + 1, sizeof *line);
+    col_mx* mx = calloc((size_t)nr + 1, sizeof *mx);
+    int*    w = calloc((size_t)cap + 1, sizeof *w);
+    size_t  len = 0;
+    int     ok = line && mx && w;
+    for (int64_t r = 0; ok && r < nr; r++) {
+        col_mx_init(&mx[r], e[r], cap, 1);
+        for (int64_t c = 0; c < cap; c++) {
+            int l = (int)strlen(col_cell(e[r], &mx[r], c, &cb)); if (l > w[c]) w[c] = l;
         }
-        start += w[c] + 1;
     }
-    qcell_done(&cb, &qe_top()->trunc);
-    *nw = c;
-    if (bare != bst) free(bare);
-    return w;
-}
-
-/* A general list is not a column, so its null cells keep their token (no doc in
- * the corpus blanks one) — blank_null 0 throughout. */
-static void fmt_matrix(ray_t** e, int64_t nr) {
-    int64_t nc = q_count(e[0]), nw;
-    int  stackw[64];
-    int* widths = matrix_widths(e, size_rows(nr), nc, 0, qe_clip_cols(), &nw, stackw, 64);
-    if (!widths) return;
-    qcell cb;
-    qcell_init(&cb, qe_clip_cols());
-    for (int64_t r = 0; r < nr; r++) {
-        if (qe_done()) break;                    /* height cap hit — early exit */
-        if (r) qe_putc('\n');
-        int bare = row_all_sym(e[r]);
+    for (; ok && nw < cap && len < cb.lim; nw++) len += (size_t)w[nw] + 1;
+    for (int64_t r = 0; ok && r < nr; r++) {
+        line[r] = malloc(len + 1);
+        ok = line[r] != NULL;
+        if (!ok) break;
+        qe_push(line[r], len + 1, 0);
         for (int64_t c = 0; c < nw; c++) {
             if (c) qe_putc(' ');
-            qe_pad(matrix_cell_text(e[r], c, bare, 0, &cb), widths[c]);   /* left-align */
+            qe_pad(col_cell(e[r], &mx[r], c, &cb), w[c]);
         }
-        for (int64_t c = nw; c < nc; c++) {          /* unsized columns start past the edge: only the `..` asks */
-            const char* s = matrix_cell_text(e[r], c, bare, 0, &cb);
-            if (s[strspn(s, " ")]) { qe_putc(' '); qe_puts(s); break; }
-        }
-        qe_trim();                                    /* no trailing spaces */
+        qe_pop();
     }
+    if (mx) col_mx_free(mx, nr);
+    free(mx);
+    free(w);
     qcell_done(&cb, &qe_top()->trunc);
-    if (widths != stackw) free(widths);
+    if (ok) return line;
+    for (int64_t r = 0; line && r < nr; r++) free(line[r]);
+    free(line);
+    return NULL;
 }
 
 static void q_fmt_body(ray_t* val);   /* fwd */
@@ -1580,7 +1447,7 @@ static void fmt_sized_into(ray_t* val, int32_t rows, int32_t cols, char* buf, si
     g_clip_active = 1;
     g_clip.rows = rows;   g_clip.cols = cols;
     g_clip.nlines = 0;    g_clip.stop = 0;
-    g_clip.llen = g_clip.llog = g_clip.ltrail = 0;
+    g_clip.llen = g_clip.llog = 0;
     g_clip.line = g_clip.line0; g_clip.lcap = sizeof g_clip.line0;
     qe_push(buf, bufsz, 1);
     fmt_render(val);
@@ -1643,10 +1510,12 @@ static int fmt_fn_spelling(ray_t* v, int mark) {
     return 1;
 }
 
-/* A composition's part: a primitive by its bare spelling, so kdb's `'[not;=]` prints `~=` and `'[neg;abs]` `-abs`
- * (owner kdb transcript 2026-11-08); anything else as itself. */
-static void fmt_comp_part(ray_t* p) {
-    if (!q_eval_apply_is_fnval(p) || !fmt_fn_spelling(p, 0)) fmt_render(p);
+/* A composition's part: a primitive by its spelling, so kdb's `'[not;=]` prints `~=` and `'[neg;abs]` `-abs`
+ * (owner kdb transcript 2026-11-08); anything else as itself.  Only the LAST part keeps a monadic glyph's colon,
+ * `{x}-:`, and the identity is the monadic `:`, so `'[::;neg]` is `:-:` (kdb 5.0, kdb-q-ext-vscode corpus). */
+static void fmt_comp_part(ray_t* p, int last) {
+    if (Q_IS_GENERIC_NULL(p)) qe_puts(last ? "::" : ":");
+    else if (!q_eval_apply_is_fnval(p) || !fmt_fn_spelling(p, last)) fmt_render(p);
 }
 
 static void fmt_bound_arg(ray_t* a);   /* fwd — over fmt_grow, below */
@@ -1708,8 +1577,8 @@ static void carrier_fmt(ray_t* v) {
         return;
     }
     case Q_EVAL_CAR_COMP:
-        fmt_comp_part(head);
-        fmt_comp_part(q_eval_apply_comp_inner(v));
+        fmt_comp_part(head, 0);
+        fmt_comp_part(q_eval_apply_comp_inner(v), 1);
         return;
     case Q_EVAL_CAR_NONE: case Q_EVAL_CAR_PROJ: break;
     }
@@ -2022,24 +1891,12 @@ static void q_fmt_body(ray_t* val) {
         size_t maxk = 0;
         int64_t n_size = size_rows(n);   /* clip-armed: size showable rows only */
         /* value rows column-align like a matrix (compare/lesser.qcmd `d&5`) */
-        int  dstackw[64];
-        int* dw = NULL;
-        int64_t dnc = 0;
         qcell kb, vb;
+        col_mx vm;
         qcell_init(&kb, qe_clip_cols());
         qcell_init(&vb, qe_clip_cols());
-        if (v && v->type == RAY_LIST && q_count(v) == n &&
-            is_matrix((ray_t**)ray_data(v), n)) {
-            dnc = q_count(((ray_t **)ray_data(v))[0]);
-            dw  = matrix_widths((ray_t**)ray_data(v), n_size, dnc, 1, (int64_t)vb.lim, &dnc, dstackw, 64);
-        } else if (v && v->type == RAY_LIST && q_count(v) == n && n > 0) {
-            /* UNIFORM zero-length rows are zero padded columns — blank, where
-             * the ragged dict keeps `()` (ref/dotq.md:1322 vs :1655) */
-            ray_t** ve = (ray_t**)ray_data(v);
-            int64_t i = 0;
-            while (i < n && ve[i] && ve[i]->type == RAY_LIST && q_count(ve[i]) == 0) i++;
-            if (i == n) { dnc = 0; dw = dstackw; }
-        }
+        col_mx_init(&vm, v && q_count(v) == n ? v : NULL, n_size, 1);
+        col_mx_trim(&vm);
         for (int pass = 0; pass < 2; pass++) {
             int64_t n_pass = (pass == 0) ? n_size : n;
             for (int64_t i = 0; i < n_pass; i++) {
@@ -2055,9 +1912,7 @@ static void q_fmt_body(ray_t* val) {
                 }
                 ray_t* ve = NULL;
                 vb.s[0] = '\0';
-                if (dw) {
-                    while (matrix_row_str(((ray_t**)ray_data(v))[i], dnc, dw, vb.s, vb.cap) && qcell_grow(&vb)) {}
-                } else {
+                if (!vm.line) {
                     ray_t* ja = ray_i64(i);
                     ve = v ? ray_at_fn(v, ja) : NULL;
                     ray_release(ja);
@@ -2065,13 +1920,14 @@ static void q_fmt_body(ray_t* val) {
                     /* len-1 strings render "c" NOT ,"c" (list/first pins `c| "h"`); a carrier renders after the bar */
                     while (ve && ve->type != RAY_QFN && fmt_dict_elem(v, ve, vb.s, vb.cap) && qcell_grow(&vb)) {}
                 }
-                int fits = qe_fits((i ? 1 : 0) + (kl > maxk ? kl : maxk) + 2 + strlen(vb.s));
+                const char* vs = vm.line ? col_cell(v, &vm, i, &vb) : vb.s;
+                int fits = qe_fits((i ? 1 : 0) + (kl > maxk ? kl : maxk) + 2 + strlen(vs));
                 if (fits) {
                     if (i) qe_putc('\n');
                     qe_puts(kb.s);
                     for (size_t j = kl; j < maxk; j++) qe_putc(' ');
                     qe_puts("| ");
-                    qe_puts(vb.s);
+                    qe_puts(vs);
                     if (ve && ve->type == RAY_QFN) fmt_render(ve);
                 }
                 if (ve) ray_release(ve);
@@ -2080,7 +1936,7 @@ static void q_fmt_body(ray_t* val) {
         }
         qcell_done(&kb, &qe_top()->trunc);
         qcell_done(&vb, &qe_top()->trunc);
-        if (dw && dw != dstackw) free(dw);
+        col_mx_free(&vm, 1);
         for (int s = 0; s < 2; s++) if (img[s]) ray_release(img[s]);
         return;
     }
@@ -2106,7 +1962,15 @@ static void q_fmt_body(ray_t* val) {
             else if (tb) ray_release(tb);
             if (is_tb) return;
         }
-        if (is_matrix(e, n)) { fmt_matrix(e, n); return; }
+        col_mx m;
+        col_mx_init(&m, val, size_rows(n), 1);
+        for (int64_t r = 0; r < m.n && !qe_done(); r++) {
+            if (r) qe_putc('\n');
+            qe_puts(m.line[r]);
+        }
+        int laid = m.line != NULL;
+        col_mx_free(&m, 1);
+        if (laid) return;
         if (n == 1 && item_shows_nothing(e[0])) return;
         if (n == 1 && e[0] && e[0]->type != RAY_CHARV && !q_type_is_fn(e[0])
             && !(ray_is_vec(e[0]) && q_count(e[0]) == 0)) {   /* enlist: ,x */
@@ -2137,7 +2001,7 @@ static size_t krepr_at(char* buf, size_t bufsz, size_t pos, ray_t* e, int* tr) {
     return pos + strlen(buf + pos);
 }
 
-/* Single-line k-repr (kdb `0N!x`, `-3!`, every list ITEM above): lists
+/* Single-line k-repr (kdb `0N!x`, `-3!`, every item of a list that is not a matrix): lists
  * inline `(a;b;c)` / `,x`; len-1 string conflation `,"c"`; else q_fmt.
  * `tr` answers whether anything was dropped for want of room — EVERY write below reports, so a
  * caller growing the buffer never has to guess from the rendered length. */
@@ -2188,20 +2052,26 @@ static void krepr_into(ray_t* val, char* buf, size_t bufsz, int* tr) {
     }
     if (val->type == RAY_DICT) {
         /* dict inline `keys!vals` (`(,`a)!,1`); a KEYED TABLE falls out as `(+K)!+V` off the table arm
-         * (kb/pivoting-tables.md:86). */
+         * (kb/pivoting-tables.md:86).  A sorted dict shows its own `s# before its key's: `s#`s#`a`b!1 2. */
         ray_t* kk = ray_dict_keys(val);
         ray_t* vv = ray_dict_vals(val);
         if (kk && vv) {
+            if (q_attr_letter(val)) {
+                if (bufsz <= 3) { *tr = 1; return; }
+                memcpy(buf, "`s#", 3);
+                buf += 3; bufsz -= 3;
+            }
             /* boxed homogeneous runs collapse to typed vectors (`1 2`) */
             ray_t* ck = q_list_collapse(kk);   /* owned */
             ray_t* cv = q_list_collapse(vv);   /* owned */
-            /* left operand of `!` needs parens when compound so the string re-parses: an enlist `,x`, a flip
-             * `+x` (`(+(,`k)!,1 2 3)!+..`, kb/pivoting-tables.md:86), or a `$`-form typed empty `` `long$() ``
-             * (else RTL binds `$` wrong).  The key lands ONE byte in, so its own rendered text answers that
-             * without a staging buffer that could not grow with the destination; unparenthesised, it shifts down. */
+            /* left operand of `!` takes parens when compound: a one-item VECTOR `,x`, a flip `+x`
+             * (`(+(,`k)!,1 2 3)!+..`, kb/pivoting-tables.md:86), or a `$`-form typed empty `` `long$() ``; kdb 5.0
+             * leaves a one-item GENERAL list bare, `,1 2!,3` (kdb-q-ext-vscode corpus).  The key lands ONE byte in,
+             * so its own rendered text answers that without a staging buffer; unparenthesised, it shifts down. */
             size_t kp = krepr_at(buf, bufsz, 1, ck, tr), kl = kp - 1, pos;
+            int boxed = ck && ck->type == RAY_LIST;
             ray_release(ck);
-            if (kl && (buf[1] == ',' || buf[1] == '+' || memchr(buf + 1, '$', kl))) {
+            if (kl && ((buf[1] == ',' && !boxed) || buf[1] == '+' || memchr(buf + 1, '$', kl))) {
                 buf[0] = '(';
                 pos = kp;
                 if (pos + 1 < bufsz) buf[pos++] = ')'; else *tr = 1;
@@ -2308,7 +2178,8 @@ static char* fmt_grow(void (*render)(ray_t*, char*, size_t, int*), ray_t* val, s
 char* q_fmt_console_alloc(ray_t* val, size_t* len) { return fmt_grow(fmt_console_into, val, len); }
 
 bool q_fmt_shows_nothing(ray_t* val) {
-    return Q_IS_GENERIC_NULL(val) || (val && val->type == RAY_LIST && q_count(val) == 0);
+    return Q_IS_GENERIC_NULL(val) || (val && val->type == RAY_LIST && q_count(val) == 0)
+        || (val && val->type == RAY_DICT && !dict_is_tabular(val) && q_count(val) == 0);
 }
 
 ray_t* q_fmt_display_charv(ray_t* val, int modern) {
