@@ -1202,14 +1202,8 @@ static ray_t *parse_paren(Parser *p) {
     return w;
 }
 
-/* a parameter is a binding position, so a reserved name or a user `.q` keyword is refused */
-static void sig_name_check(int64_t id, void *ctx) {
-    (void)ctx;
-    if (q_registry_is_reserved(id) || q_registry_dotq_ext(id)) die_err(QE_ASSIGN);
-}
-
 /* A lambda signature `[a;b:`j;(c;d);;…]`, the cursor on its `[`: each slot is a pattern (basics/pattern.md:32), the
- * tree an assignment target parses to (an indexed name is no slot), an elided slot the null pattern.  Into the parked
+ * tree the one matcher reads (an indexed name is none), an elided slot the null pattern.  Into the parked
  * *params go the names the arguments are known by, the null symbol on a slot with none (as `{[]}` has), and into
  * *pats the pattern of every slot that is more than a name (the generic null on the others; NULL while there is
  * none).  A slot reads no implicit x/y/z, declares nothing in the enclosing lambda, and its leading `:` is a filter,
@@ -1231,12 +1225,11 @@ static void parse_signature(Parser *p, ray_t **params, ray_t **pats) {
     *pats = ray_list_new(n);
     for (int64_t i = 0; i < n; i++) {
         ray_t *slot = ((ray_t **)ray_data(*sig))[i], *pat = slot ? slot : Q_HOLE_OBJ;
-        q_assign_target_t k = slot ? q_parse_assign_target(slot) : Q_TARGET_PATTERN;
-        /* a reserved word binds nowhere (D554a); any other slot that is no pattern is q 5's own 'nyi */
-        if (k != Q_TARGET_NAME && k != Q_TARGET_PATTERN) die_err(q_eval_apply_is_fn(slot) ? QE_ASSIGN : QE_NYI);
-        q_pattern_names(pat, sig_name_check, NULL);
+        /* a keyword is its value, so its slot is a constant pattern, and a syntax word binds (kdb 5: scoping.json
+         * cases 11-12); a slot that is no pattern is q 5's own 'nyi */
+        if (!q_pattern_supported(pat)) die_err(QE_NYI);
         ray_t *name = q_pattern_slot_name(pat);
-        int simple = !slot || k == Q_TARGET_NAME;
+        int simple = !slot || slot->type == -RAY_SYM;
         plain += simple;
         *params = ray_vec_append(*params, name ? &name->i64 : &nul);
         *pats = ray_list_append(*pats, simple ? RAY_NULL_OBJ : pat);
