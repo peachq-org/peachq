@@ -19,7 +19,7 @@
 #include "qlang/q_builtins.h"   /* q_ty_char — meta column letters */
 #include "qlang/q_env.h"
 #include "qlang/ops/q_table.h"
-#include "qlang/ops/q_bang.h"   /* q_bang_enkey — xkey's keying primitive */
+#include "qlang/ops/q_bang.h"   /* q_bang_enkey — xkey's keying primitive; q_bang — the dicts flip's K!T arm builds */
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — the row-append home's int<->long leniency */
 #include "qlang/ops/q_index.h"  /* q_index_at / q_index_elem_at — group's key gathers */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — plain `,` joins a column with q's own `,` */
@@ -831,6 +831,21 @@ static ray_t* flip_vecs(ray_t** e, int64_t n, int64_t L) {
     return out;
 }
 
+/* K!T transposes its two symbol axes: (cols T)!flip K!value each T, so flip flip d ~ d; a 0-row T is 'length */
+static ray_t* flip_dict_of_table(ray_t* k, ray_t* t) {
+    ray_t* cd = q_table_to_dict(t);
+    if (!cd || RAY_IS_ERR(cd)) return cd ? cd : q_err(QE_OOM);
+    ray_t* rows = q_flip_wrap(ray_dict_vals(cd));
+    ray_t* inner = RAY_IS_ERR(rows) ? rows : q_bang(k, rows);
+    if (inner != rows) ray_release(rows);
+    ray_t* tbl = RAY_IS_ERR(inner) ? inner : q_flip_wrap(inner);
+    if (tbl != inner) ray_release(inner);
+    ray_t* r = RAY_IS_ERR(tbl) ? tbl : q_bang(ray_dict_keys(cd), tbl);
+    if (r != tbl) ray_release(tbl);
+    ray_release(cd);
+    return r;
+}
+
 /* q `flip x` / monadic `+` — transpose.
  *   table         -> dict (colnames ! list-of-columns)      [flip flip t ~ t]
  *                    a MAPPED splay -> `cols!`:dir/` (ref/flip-splayed.md: the table IS the flip of that dict)
@@ -839,6 +854,7 @@ static ray_t* flip_vecs(ray_t** e, int64_t n, int64_t L) {
  *                    broadcast to L; mismatched vector length -> 'length);
  *                    `cols!`:dir/` -> the deferred table, `cols!`:pq:duckdb:db:t/` the bound provider pointer,
  *                    `cols!`name` the unresolved partitioned table
+ *                    a TABLE value K!T -> (cols T)!flip K!value each T
  *   list of lists -> transposed list (atom items broadcast; a table item is its list of rows)
  * Keyed tables, atoms, and an ALL-ATOM list are 'rank.  An ALL-ATOM dict is 'rank
  * under classic only: "to define a 1-row table, enlist at least one of the column
@@ -867,6 +883,7 @@ ray_t* q_flip_wrap(ray_t* x) {
             if (!t) t = q_provider_flip(k, v->i64);       /* `:pq:duckdb:db:t/ -> the bound pointer */
             if (t) return t;
         }
+        if (v->type == RAY_TABLE) return flip_dict_of_table(k, v);
         int64_t nc = q_count(k);
         if (!(v->type == RAY_LIST || ray_is_vec(v)) || q_count(v) != nc)
             return q_err(QE_LENGTH);
