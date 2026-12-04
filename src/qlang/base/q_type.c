@@ -159,6 +159,11 @@ static const char* const Q_COMMON[18] = {
     "t.ttttttt.t..tnttt",   /* t */
 };
 
+char q_type_row(const char* row, int8_t tag) {
+    const char* c = memchr(Q_COMMON_ORDER, q_type_char(tag), 18);
+    return c ? row[c - Q_COMMON_ORDER] : 0;
+}
+
 static int8_t g_common[RAY_TYPE_COUNT][RAY_TYPE_COUNT];
 
 void q_type_init(void) {

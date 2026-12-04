@@ -19,25 +19,16 @@
 #include <stdlib.h>        /* malloc, free */
 
 
-/* q monadic `_` — floor to LONG (kdb `_ 3.7` is 3j; rayfall floor keeps f64).
- * Ints/bools pass through; f64 null -> long null.  RAY_FN_ATOMIC maps it
- * element-wise over float vectors. */
+/* q monadic `_` / `floor` (ref/floor.md:70-71): a float answers the long at or below it, a float null the long
+ * null; every other admitted type answers itself. */
+static const char FLOOR_ROW[] = "...hijjjcs........";
+
 ray_t* q_floor_wrap(ray_t* x) {
-    if (!x) return q_err(QE_TYPE);
-    if (x->type == -RAY_F64) {
-        if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_I64);
-        return ray_i64((int64_t)floor(x->f64));
-    }
-    if (x->type == -RAY_F32) {
-        if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_I64);
-        return ray_i64((int64_t)floorf((float)x->f64));
-    }
-    if (x->type == -RAY_I64 || x->type == -RAY_I32 || x->type == -RAY_I16 ||
-        x->type == -RAY_BOOL) {
-        ray_retain(x);
-        return x;
-    }
-    return q_err(QE_TYPE);
+    char r = x ? q_type_row(FLOOR_ROW, x->type) : 0;
+    if (!r || r == '.') return q_err(QE_TYPE);
+    if (r == q_type_char(x->type)) { ray_retain(x); return x; }
+    if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_I64);
+    return ray_i64((int64_t)floor(as_f64(x)));
 }
 
 /* ---- atomic unary math (feat/q-math-atomic) — implement-via-libm ----
@@ -117,41 +108,38 @@ ray_t* q_ceiling_wrap(ray_t* x) {
     return q_err(QE_TYPE);
 }
 
-/* q `neg` / monadic `-` (ref/neg.md domain b g x h i j e f c s p m d z n u v t):
- * negate any temporal type-PRESERVING and a bool promoting to INT (range b->i),
- * by reading the lane, negating, and letting the ONE cast home rebuild the
- * range type (neg 2000.01.01 2012.01.01 -> 2000.01.01 1988.01.01; 0Wd <-> -0Wd;
- * neg 12:00:00.000 -> -12:00:00.000).  The whole temporal domain is admitted by
- * ONE predicate — the six-arm gate is gone: TIME/TIMESTAMP were OUR deferral,
- * not kdb's (ref/neg.md's range pins t->t, p->p).  ints/floats/nulls delegate
- * to the base kernel (its INT_MIN->null width guards).  Registered ATOMIC, so a
- * vector arrives element-wise.  Two lanes: f64-backed (DATETIME, bool) vs
- * i64-backed (the int temporals); a temporal's only INT64_MIN is its null,
- * caught first.  A `:pq:` handle sym negs to its async form (a peachq extension). */
-ray_t* q_neg_wrap(ray_t* x) {
-    if (x && (is_temporal(x) || RAY_IS_TEMPORALF(-x->type) || q_type_is_bool(x))) {
-        if (RAY_ATOM_IS_NULL(x)) { ray_retain(x); return x; }
-        int8_t tag = -x->type;
-        int8_t out = q_type_is_bool(x) ? RAY_I32 : tag;
-        ray_t* p = (q_type_is_bool(x) || RAY_IS_TEMPORALF(tag)) ? ray_f64(-as_f64(x))
-                                                                : ray_i64(-q_type_as_i64(x));
-        if (RAY_IS_ERR(p)) return p;
-        ray_t* r = q_dollar_cast(out, p);
-        ray_release(p);
-        return r;
-    }
-    if (q_type_is_char_atom(x)) return ray_i32(-(int32_t)x->u8);   /* ref/neg.md range c -> i */
-    if (x && x->type == -RAY_SYM) {
-        ray_t* r = q_handles_pq_neg(x);
-        return r ? r : q_err(QE_TYPE);
-    }
-    return ray_neg_fn(x);
+/* the range type a row names, built from the lane p (owned) by the one cast home */
+static ray_t* row_cast(char r, ray_t* p) {
+    if (RAY_IS_ERR(p)) return p;
+    ray_t* out = q_dollar_cast(q_type_of_char(r), p);
+    ray_release(p);
+    return out;
 }
 
-/* q `abs` (ref/abs.md:49-50, range keeps p m d z n u v t): a temporal with a negative count is its neg, any other
- * is itself; the numbers stay the base kernel's.  A char is its numeric value in range i, the blank 32 as neg reads
- * it, never a null returned as itself (Dwkqvh). */
+/* ref/neg.md:43-44, and ref/abs.md:49-50 prints the same row */
+static const char NEG_ROW[] = "i.ihijefi.pmdznuvt";
+
+/* q `neg` / monadic `-`: a temporal keeps its type and a bool, byte or char answers an int, each rebuilt from its
+ * negated lane (0Wd <-> -0Wd); the ints and floats are the base kernel's (its INT_MIN->null width guards).  A
+ * temporal's only INT64_MIN is its null, caught first.  A `:pq:` handle sym negs to its async form (a peachq
+ * extension). */
+ray_t* q_neg_wrap(ray_t* x) {
+    if (x && x->type == -RAY_SYM) {
+        ray_t* h = q_handles_pq_neg(x);
+        return h ? h : q_err(QE_TYPE);
+    }
+    char r = x ? q_type_row(NEG_ROW, x->type) : 0;
+    if (r == '.') return q_err(QE_TYPE);
+    int costume = r && temporal_tag((int8_t)-x->type);
+    if (!r || (r == q_type_char(x->type) && !costume)) return ray_neg_fn(x);
+    if (costume && RAY_ATOM_IS_NULL(x)) { ray_retain(x); return x; }
+    return row_cast(r, RAY_IS_TEMPORAL(-x->type) ? ray_i64(-q_type_as_i64(x)) : ray_f64(-as_f64(x)));
+}
+
+/* q `abs`: a temporal with a negative count is its neg, any other is itself; the numbers stay the base kernel's.
+ * A char is its numeric value in range i, the blank 32 as neg reads it, never a null returned as itself (Dwkqvh). */
 ray_t* q_abs_wrap(ray_t* x) {
+    if (x && q_type_row(NEG_ROW, x->type) == '.') return q_err(QE_TYPE);
     if (x && temporal_tag((int8_t)-x->type)) {
         if (as_f64(x) < 0) return q_neg_wrap(x);
         ray_retain(x);
@@ -159,6 +147,15 @@ ray_t* q_abs_wrap(ray_t* x) {
     }
     if (q_type_is_char_atom(x)) return ray_i32((int32_t)x->u8);
     return ray_abs_fn(x);
+}
+
+/* q `sqrt` (ref/sqrt.md:70-71): the root of the lane, a temporal read as its count; a datetime's root is a datetime */
+static const char SQRT_ROW[] = "f.fffffff.fffzffff";
+
+ray_t* q_sqrt_wrap(ray_t* x) {
+    char r = x ? q_type_row(SQRT_ROW, x->type) : 0;
+    if (!r || r == '.') return q_err(QE_TYPE);
+    return row_cast(r, RAY_ATOM_IS_NULL(x) ? ray_typed_null(-RAY_F64) : make_f64(sqrt(as_f64(x))));
 }
 
 /* q `x xexp y` — C pow(), the kdb 4.0 2020.07.15 law (embedPy tests/curvefit.t), not ref/exp.md's older exp y * log x:

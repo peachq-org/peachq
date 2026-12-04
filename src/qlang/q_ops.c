@@ -467,7 +467,7 @@ static const q_op_t Q_OPS[] = {
     { "dev",     QLEX_KW,        QR_ENV("dev"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_COLUMNS },
     { "exp",     QLEX_KW,        QR_ENV("exp"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(34) },
     { "log",     QLEX_KW,        QR_ENV("log"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(33) },
-    { "max",     QLEX_KW,        QR_ENV("max"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(28) },
+    { "max",     QLEX_KW,        QR_FN1("max", q_max_wrap),    QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(28) },
     { "min",     QLEX_KW,        QR_ENV("min"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(27) },
     /* rank == iasc iasc (ref/rank.md) — the grade family, rowid. */
     { "raze",    QLEX_KW,        QR_COVER("raze", q_raze_wrap), QR_NONE,          NULL, 1, 0, "structural", NULL },
@@ -476,7 +476,7 @@ static const q_op_t Q_OPS[] = {
      * the recipe must build a UNIQUE object: reusing `,`-monadic's env snapshot
      * would alias both rows out of q_registry_row_of and cost BOTH their codes. */
     { "enlist",  QLEX_KW,        QR_FNV("enlist", q_enlist_wrap), QR_NONE,        NULL, 1, 0, "structural", NULL, QKOP(41) },
-    { "sqrt",    QLEX_KW,        QR_ENV("sqrt"),               QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(32) },
+    { "sqrt",    QLEX_KW,        QR_FN1A("sqrt", q_sqrt_wrap), QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(32) },
     /* ---- atomic unary math: implement-via-libm, no rayfall counterpart ----
      * `ceiling` is the floor-wrapper twin (float->LONG), NOT rayfall `ceil`. */
     { "sin",       QLEX_KW,        QR_FN1A("sin", q_sin_wrap),   QR_NONE, NULL, 1, 0, "atomic", NULL, QKOP(35) },

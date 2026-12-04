@@ -52,6 +52,11 @@ int8_t q_type_of_qname(const char* nm, size_t len);
  * which every caller must reject.  O(1); q_type_init must have run. */
 int8_t q_type_common(int8_t a, int8_t b);
 
+/* A monadic verb's published "domain and range" row read at one tag: `row` is the page's 18 range letters in the
+ * domain order b g x h i j e f c s p m d z n u v t.  Answers the range letter, '.' where the page refuses the type,
+ * 0 for a tag off that axis (a list, a dict). */
+char q_type_row(const char* row, int8_t tag);
+
 /* The tag `a` is cast to before it compares with `b`, 0 = as it stands (basics/comparison.md:78-87,132). */
 int8_t q_type_cmp_as(int8_t a, int8_t b);
 

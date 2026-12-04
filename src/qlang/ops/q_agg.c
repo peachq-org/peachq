@@ -181,10 +181,9 @@ static ray_t* runscan(ray_t* x, q_rs_kind k) {
         return runscan_bytes(x, k);
     if ((k == RS_MAXS || k == RS_MINS) && ray_is_vec(x) && x->type == RAY_GUID) return guid_window(x, 0, k == RS_MAXS);
     /* a char is not a number in arithmetic: `sums "abc"` is 'type (sum.md:113, owner ruling 2026-10-09);
-     * a temporal is ordered, so maxs/mins keep it (max.md:65-66), and sums takes the temporals sum takes */
-    int ordered = (k == RS_MAXS || k == RS_MINS) && ray_is_vec(x) && temporal_tag(x->type);
-    int summed = k == RS_SUMS && ray_is_vec(x) && RAY_IS_TEMPORAL(x->type) && agg_type_admitted(OP_SUM, x->type);
-    if (!ray_is_vec(x) || !(q_type_is_num_tag(x->type) || ordered || summed)) return q_err(QE_TYPE);
+     * a temporal keeps its type under maxs/mins (max.md:66-67) and sums (sum.md:217-218) */
+    int costume = (k == RS_MAXS || k == RS_MINS || k == RS_SUMS) && ray_is_vec(x) && temporal_tag(x->type);
+    if (!ray_is_vec(x) || !(q_type_is_num_tag(x->type) || costume)) return q_err(QE_TYPE);
     int64_t n = q_count(x);
     if (k == RS_AVGS) {
         ray_t* out = agg_vec_out(RAY_F64, n); if (RAY_IS_ERR(out)) return out;
@@ -578,9 +577,21 @@ ray_t* q_first_wrap(ray_t* x) { return end_item(x, 0, ray_first_fn); }
 ray_t* q_last_wrap(ray_t* x)  { return end_item(x, -1, ray_last_fn); }
 
 /* q `sum x` — LIST arm sums the items (kdb: `sum(2013.03.15;18:55:40.686)`
- * is a timestamp; Load Fixed pins `sum("DT";8 9)0:enlist"…"`).  Non-lists
- * keep the base vector aggregate. */
+ * is a timestamp; Load Fixed pins `sum("DT";8 9)0:enlist"…"`).  A temporal
+ * vector sums in its own type (ref/sum.md:217-218, p m d z n u v t); the
+ * numbers keep the base vector aggregate, which refuses g and s. */
 ray_t* q_sum_wrap(ray_t* x) {
+    if (x && ray_is_vec(x) && RAY_IS_TEMPORAL(x->type)) return ray_reduce_vec(OP_SUM, x, false);
+    if (x && ray_is_vec(x) && RAY_IS_TEMPORALF(x->type)) {   /* a datetime sums on its float lane */
+        ray_t* f = q_dollar_cast(RAY_F64, x);
+        if (RAY_IS_ERR(f)) return f;
+        ray_t* s = ray_reduce_vec(OP_SUM, f, false);
+        ray_release(f);
+        if (RAY_IS_ERR(s)) return s;
+        ray_t* out = q_dollar_cast(x->type, s);
+        ray_release(s);
+        return out;
+    }
     if (x && x->type == RAY_LIST && q_count(x) > 0) {
         /* fold q `+` over the items via call_fn2 (the ATOMIC dispatch —
          * ray_add_fn alone is the atom kernel; vectors broadcast in eval). */
@@ -598,6 +609,14 @@ ray_t* q_sum_wrap(ray_t* x) {
         return acc;
     }
     return ray_sum_fn(x);
+}
+
+/* q `max x`: the base aggregate over the vectors the page's row admits; an atom is itself */
+static const char MAX_ROW[] = "bgxhijefc.pmdznuvt";   /* ref/max.md:36-37; g by the KDB-X 5.0.20261015 release notes */
+
+ray_t* q_max_wrap(ray_t* x) {
+    if (x && ray_is_vec(x) && q_type_row(MAX_ROW, x->type) == '.') return q_err(QE_TYPE);
+    return ray_max_fn(x);
 }
 
 /* q `avg x` — a general LIST counts its nulls in the divisor ("If x is a mixed
@@ -618,7 +637,7 @@ ray_t* q_avg_wrap(ray_t* x) {
     return ray_avg_fn(x);
 }
 
-/* sum and avg hand a vector to the base aggregate (their wrappers above); min and max ARE the base ones; first and
+/* sum and avg hand a vector to the base aggregate (their wrappers above); max too, and min IS the base one; first and
  * last of a run are the items at its two ends — one index.  A string column's items are not atoms: declined. */
 ray_t* q_agg_runs(ray_t* f, ray_t* x, ray_t* lens) {
     if (f->type != RAY_UNARY) return NULL;
@@ -635,6 +654,7 @@ ray_t* q_agg_runs(ray_t* f, ray_t* x, ray_t* lens) {
         return r;
     }
     if (k == q_sum_wrap) k = ray_sum_fn;
+    else if (k == q_max_wrap) k = ray_max_fn;
     else if (k == q_avg_wrap) k = ray_avg_fn;
     return ray_agg_runs(k, x, len, n);
 }
