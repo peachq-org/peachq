@@ -103,8 +103,8 @@
 .Q.fu:{[f;y] $[0>type y;f y;{[f;y;u]f[u]u?y}[f;y]distinct y]};
 / .Q.fc: f y, cut into one chunk per secondary thread for peach (ref/dotq.md §fc).
 .Q.fc:{[x;y] n:abs"j"$system"s"; $[(n<2)|n>count y;x y;raze x peach(n;0N)#y]};
-/ .Q.ft: apply f to a keyed table's simple (0!) form, re-key on the original key cols.
-.Q.ft:{[f;t] k:keys t; $[count k;k xkey f 0!t;f t]};
+/ .Q.ft: apply f to a keyed table's simple (0!) form, re-key by the key COUNT, so a rename keeps the key (ref/dotq.md §ft).
+.Q.ft:{[f;t] n:count keys t; $[n;n!f 0!t;f t]};
 / .Q.ff: append y's missing columns to table x as count[x] typed nulls (via column dicts).
 .Q.ff:{[x;y] dx:.Q.V x; dy:.Q.V y; nc:key[dy] except key dx; flip dx,nc!{[n;v](type v)$n#0N}[count x]each dy nc};
 / .Q.s1: single-line string repr, a thin wrapper over the `-3!` internal fn.

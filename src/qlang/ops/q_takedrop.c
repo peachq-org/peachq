@@ -123,7 +123,7 @@ static ray_t* reshape_law(ray_t* y, const int64_t* d, int64_t r) {
             return reshape_split(y, (total + d[1] - 1) / d[1], d[1], total, 0);
         }
         if (d[1] == NULL_I64) {
-            if (d[0] <= 0) return q_err(QE_LENGTH);
+            if (d[0] < 0) return q_err(QE_LENGTH);
             return reshape_split(y, d[0], 0, total, 1);
         }
         if (d[0] < 0 || d[1] < 0) return q_err(QE_LENGTH);

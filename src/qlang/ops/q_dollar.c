@@ -589,12 +589,31 @@ static ray_t* cast_sym(ray_t* x) {
     return q_err(QE_TYPE);
 }
 
+/* `$`'s one structure lift: a dict maps its values and a table its columns
+ * through leaf, keys and names kept, so a dict or table alone and one held in a
+ * general list take the same path.  NULL: x is neither. */
+static ray_t* dollar_lift(ray_t* (*leaf)(void* ctx, ray_t* x), void* ctx, ray_t* x) {
+    if (x && x->type == RAY_TABLE) return q_table_map_cols(leaf, ctx, x);
+    if (!x || x->type != RAY_DICT) return NULL;
+    ray_t* nv = leaf(ctx, ray_dict_vals(x));
+    if (!nv || RAY_IS_ERR(nv)) return nv ? nv : q_err(QE_TYPE);
+    ray_t* keys = ray_dict_keys(x);
+    ray_retain(keys);
+    return ray_dict_new(keys, nv);                     /* consumes both */
+}
+
+static ray_t* cast_leaf(void* ctx, ray_t* x) {
+    return q_dollar_cast(*(int8_t*)ctx, x);
+}
+
 /* The ONE cast home (contract: q_dollar.h).  Dispatch is on the TARGET tag:
  * every target gets an arm naming the helper that owns it (the SOURCE types
  * live in that helper), or delegates to base ray_cast_fn where kdb and rayfall
  * already agree.  The switch has NO `default:`, so -Wall (=> -Wswitch) +
  * -Werror refuse to build a target no arm states. */
 ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
+    ray_t* lifted = dollar_lift(cast_leaf, &tag, x);
+    if (lifted) return lifted;
     if (q_type_is_empty_list(x)) return q_type_empty(tag);   /* () has no item to infer from: the tag names the domain */
     /* enum SOURCE: int-family targets read the POSITIONS ("i"$e is unchanged
      * by a domain edit — ref/enumerate.md); every other target sees the
@@ -1009,16 +1028,16 @@ static ray_t* component_extract(ray_t* t, ray_t* x) {
     return component_leaf(x, c);
 }
 
-/* `$` over a table: q_table_map_cols walks the columns; this colfn re-enters
- * q_dollar so each column re-classifies against the designator carried in ctx. */
-static ray_t* dollar_col(void* ctx, ray_t* col) {
+/* dollar_lift's leaf for `$` itself: each dict value or table column re-enters
+ * q_dollar, re-classifying against the designator carried in ctx. */
+static ray_t* dollar_leaf(void* ctx, ray_t* col) {
     return q_dollar((ray_t*)ctx, col);
 }
 
 /* q `t$x` — the `$` verb (contract: q_dollar.h).  Family "none": receives
- * WHOLE args and self-distributes.  DICT/TABLE are UNIFORM structure — handled
- * once here by re-entering q_dollar per value/column (keys/colnames kept), so
- * every overload inherits them.  Then LEFT-operand dispatch: a LONG width is
+ * WHOLE args and self-distributes.  DICT/TABLE are UNIFORM structure — dollar_lift
+ * re-enters q_dollar per value/column (keys/colnames kept), so every overload
+ * inherits them.  Then LEFT-operand dispatch: a LONG width is
  * PAD; mmu-shaped float operands (both sides) are matrix multiply; a LONG
  * width vector or a multi-designator LHS ("fiij", `int`float, 5 6h, (`int;"i";6h)) zips over x,
  * RE-ENTERING q_dollar per pair (ref/cast.md pins (`int;"i";6h)$10 -> 10 10
@@ -1027,14 +1046,8 @@ static ray_t* dollar_col(void* ctx, ray_t* col) {
  * own string/list boundary; a non-designator sym is a temporal component or
  * Enumerate.  LIST stays inside the leaves so it cannot preempt the mmu form. */
 ray_t* q_dollar(ray_t* t, ray_t* x) {
-    if (x && x->type == RAY_DICT) {
-        ray_t* nv = q_dollar(t, ray_dict_vals(x));
-        if (!nv || RAY_IS_ERR(nv)) return nv ? nv : q_err(QE_TYPE);
-        ray_t* keys = ray_dict_keys(x);
-        ray_retain(keys);
-        return ray_dict_new(keys, nv);                 /* consumes both */
-    }
-    if (x && x->type == RAY_TABLE) return q_table_map_cols(dollar_col, t, x);
+    ray_t* lifted = dollar_lift(dollar_leaf, t, x);
+    if (lifted) return lifted;
     if (t && t->type == -RAY_I64) return q_dollar_pad(t->i64, x);
     int64_t k;
     if (q_mmu_class(t, &k) != QMMU_BAD && q_mmu_class(x, &k) != QMMU_BAD)
