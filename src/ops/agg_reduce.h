@@ -59,6 +59,11 @@ ray_t* reduction_result(ray_op_t* op, ray_t* input, const reduce_acc_t* acc, int
  * as a null even where x's null flag is clear. */
 ray_t* ray_reduce_vec(uint16_t op, ray_t* x, bool sentinels);
 
+/* op (OP_SUM, OP_PROD, OP_AVG, OP_MIN, OP_MAX) of rows [start, end) of a fixed-width vector x, sentinels off, as an
+ * owned atom: the one serial fold and finish ray_reduce_vec runs on a vector of those rows.  NULL: a range long enough
+ * that the runner would cut it into tasks. */
+ray_t* ray_reduce_range(uint16_t op, ray_t* x, int64_t start, int64_t end);
+
 /* ray_reduce_vec, sentinels off, once per RUN of x — run j is the lens[j] rows after run j-1 — as an owned LIST of n atoms.  NULL: a
  * run long enough that ray_reduce_vec would cut it into tasks, whose merge is not one scan. */
 ray_t* ray_reduce_runs(uint16_t op, ray_t* x, const int64_t* lens, int64_t n);
