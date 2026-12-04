@@ -12,10 +12,9 @@
 #include "qlang/ops/q_bang.h"  /* q_bang_enkey — keyed-result construction; q_bang — a table reference read as a dict */
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — Append's int/long pair cast to the vector's type */
 #include "qlang/ops/q_index.h" /* q_index_grow* — a parked vector grows where it stands; q_index_rank — the `,:` rank rule */
-#include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+` */
-#include "qlang/q_builtins.h"    /* q_builtins_type_num — the time columns' q type */
-#include "lang/eval.h"     /* ray_left_join_fn, ray_window_join*_fn */
-#include "lang/internal.h" /* ray_asof_join_fn, ray_concat_fn, ray_vec_set_null, ray_error */
+#include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+`; q_eval_apply_call_name/_concrete — .Q.i.wj */
+#include "qlang/q_builtins.h"    /* q_builtins_type_num — the time and aggregated columns' q types */
+#include "lang/internal.h" /* ray_left_join_fn, ray_window_join*_fn, ray_asof_join_fn, ray_concat_fn, ray_vec_set_null, ray_error */
 #include "vec/vec.h"
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 */
 #include <stdio.h>         /* snprintf */
@@ -1131,16 +1130,15 @@ ray_t* q_asof_wrap(ray_t* t, ray_t* d) {
  * ref/wj.md: `wj[w;f;t;(q;(f0;c0);(f1;c1)...)]` — per-t-row time windows
  * w = (lo-vec;hi-vec), aggregating q's columns over each window (wj seeds
  * the window with the prevailing quote; wj1 is strict).  The engine special
- * form IS this join — (window-join [keys] intervals L R {aggdict}) — so the
- * wrapper only reshapes the q spec:
+ * form IS this join — (window-join [keys] intervals L R {aggdict}) — so for the
+ * aggregates it answers as q does the wrapper only reshapes the q spec:
  *   - aggdict: keys = output col names (= source col names), vals =
  *     (opname-sym; col-sym) lists; op names recovered from the embedded fn
  *     VALUES via registry provenance.
  *   - the intervals arg reaches the special form UNevaluated-shaped: a bare
  *     RAY_LIST would be APPLIED by its arg-eval, so it is wrapped as a
  *     (list-constructor; lo; hi) application (the paren-literal head).
- * The `(::;`c)` raw-window form is 'nyi: the engine's bare-column arm emits
- * null placeholders — an error beats a wrong answer. */
+ * Any other aggregate, the identity included, takes the general path (ref/wj.md: f0, f1 are aggregation functions). */
 static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, int mode);
 
 typedef struct { ray_t* qt; ray_t* spec; ray_t* keys; int64_t c; } qj_wj_read_t;
@@ -1219,8 +1217,37 @@ static ray_t* qj_wj_core(ray_t* w, ray_t* f, ray_t* t, ray_t* spec, int mode) {
     return r ? r : q_err(QE_OOM);
 }
 
-/* The engine call over prepared tables: the agg dict, the intervals, the special form.  Consumes kv. */
+/* Does the engine kernel answer every (f;`c) of spec over qt as q does?  Only on a long or float column (its sum of
+ * an int is a long, and it refuses a char), and not var (it answers the sample variance) nor last (it skips a trailing
+ * null). */
+static int qj_wj_kernel_answers(ray_t* qt, ray_t* spec) {
+    static const char* const known[] = { "avg", "dev", "max", "min", "sum" };
+    ray_t** se = (ray_t**)ray_data(spec);
+    for (int64_t a = 1; a < q_count(spec); a++) {
+        ray_t** pe = se[a] && se[a]->type == RAY_LIST && q_count(se[a]) == 2 ? (ray_t**)ray_data(se[a]) : NULL;
+        q_provenance_t p;
+        if (!pe || !pe[1] || pe[1]->type != -RAY_SYM || !q_registry_provenance(pe[0], &p) || p.valence != Q_MONADIC)
+            return 0;
+        int8_t ct = q_builtins_type_num(ray_table_get_col(qt, pe[1]->i64));
+        if (ct != 7 && ct != 9) return 0;                 /* 7h long, 9h float */
+        size_t k = 0;
+        while (k < sizeof known / sizeof *known && strcmp(p.spelling, known[k])) k++;
+        if (k == sizeof known / sizeof *known) return 0;
+    }
+    return 1;
+}
+
+/* The engine call over prepared tables: the agg dict, the intervals, the special form; any other aggregate is applied
+ * to each window by .Q.i.wj.  Consumes kv. */
 static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, int mode) {
+    if (!qj_wj_kernel_answers(qt, spec)) {
+        ray_t* m = ray_i64(mode);
+        ray_t* args[6] = { m, kv, w, t, qt, spec };
+        ray_t* r = q_eval_apply_concrete(q_eval_apply_call_name(".Q.i.wj", 7, args, 6));
+        ray_release(m);
+        ray_release(kv);
+        return r;
+    }
     ray_t** se = (ray_t**)ray_data(spec);
     /* agg dict from the (fnvalue; `col) pairs */
     int64_t na = q_count(spec) - 1;
@@ -1229,18 +1256,9 @@ static ray_t* qj_wj_run(ray_t* kv, ray_t* w, ray_t* t, ray_t* qt, ray_t* spec, i
     ray_t* dv = ray_list_new(na > 0 ? na : 1);
     if (RAY_IS_ERR(dv)) { ray_release(dk); ray_release(kv); return dv; }
     for (int64_t a = 0; a < na; a++) {
-        ray_t* pr = se[a + 1];
-        ray_t** pe = (pr && pr->type == RAY_LIST && q_count(pr) == 2)
-                         ? (ray_t**)ray_data(pr) : NULL;
-        if (!pe || !pe[1] || pe[1]->type != -RAY_SYM) {
-            ray_release(dk); ray_release(dv); ray_release(kv);
-            return q_err(QE_TYPE);
-        }
+        ray_t** pe = (ray_t**)ray_data(se[a + 1]);
         q_provenance_t p;
-        if (!pe[0] || !q_registry_provenance(pe[0], &p) || p.valence != Q_MONADIC) {
-            ray_release(dk); ray_release(dv); ray_release(kv);
-            return q_err(QE_NYI);
-        }
+        q_registry_provenance(pe[0], &p);
         int64_t col_id = pe[1]->i64;
         dk = ray_vec_append(dk, &col_id);
         if (!dk || RAY_IS_ERR(dk)) { ray_release(dv); ray_release(kv); return dk ? dk : q_err(QE_OOM); }

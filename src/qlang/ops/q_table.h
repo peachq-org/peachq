@@ -14,7 +14,7 @@
  * columns.  Fills gid[nrows] with each row's group id and rep[ngroups] with
  * each group's first row; returns the group count, -1 on failure.
  * Dense-hashed through agg_group_keys when every compared column qualifies,
- * the key columns' self-Find otherwise — `group`, `xgroup` and row dedup share it. */
+ * the key columns' self-Find otherwise — `group` and row dedup share it. */
 int64_t q_table_row_groups(ray_t* t, int64_t ncmp, int64_t* gid, int64_t* rep);
 
 /* The distinct keys of an attributed vector read off its index (set-attribute.md:128-130): typed as v, in

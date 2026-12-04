@@ -499,7 +499,7 @@ static const q_op_t Q_OPS[] = {
     { "xcols",  QLEX_KW,        QR_NONE,                       QR_QSRC("xcols"),  NULL, 1, 0, "structural", NULL },
     { "xasc",   QLEX_KW,        QR_NONE,                       QR_QSRC("xasc"),   NULL, 0, 1, "rowid", NULL },
     { "xdesc",  QLEX_KW,        QR_NONE,                       QR_QSRC("xdesc"),  NULL, 0, 1, "rowid", NULL },
-    { "xgroup", QLEX_KW,        QR_NONE,                       QR_FN2("xgroup", q_xgroup_wrap), NULL, 1, 0, "rowid", NULL },
+    { "xgroup", QLEX_KW,        QR_NONE,                       QR_QSRC("xgroup"), NULL, 1, 0, "rowid", NULL },
     { "insert", QLEX_KW,        QR_NONE,                       QR_FN2("insert", q_insert_wrap), NULL, 0, 1, "structural", NULL, QKOP(28) },
     { "upsert", QLEX_KW,        QR_NONE,                       QR_COVER2("upsert", q_upsert_wrap), NULL, 0, 1, "structural", NULL },
     { "any",     QLEX_KW,        QR_COVER("any", q_any_wrap),  QR_NONE,           NULL, 1, 0, "aggregate", NULL },

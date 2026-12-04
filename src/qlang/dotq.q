@@ -130,6 +130,12 @@
 .Q.u:1b;
 .Q.i.absent:()!();
 .Q.i.home:"";
+/ wj (m 0) or wj1 (m 1) over prepared tables, for aggregates the engine kernel does not answer: each t row's window is
+/ the q rows of its key with time in [lo;hi], wj adding the prevailing row (ref/wj.md); each (f;c0;..) is f . c0..cn @ it.
+.Q.i.wj:{[m;k;w;t;q;a]
+  tm:q last k; d:group flip q -1_k; g:({x iasc y x}[;tm] each value d),enlist 0#0; p:key[d]?flip t -1_k;
+  ix:{[m;i;s;lo;hi] b:$[m;s binr lo;0|s bin lo]; i b+til 0|1+(s bin hi)-b}[m]'[g p;tm[g]p;w 0;w 1];
+  t,'flip(last each 1_a)!{[q;ix;x]{[f;c;i]f . c@\:i}[first x;q 1_x]each ix}[q;ix]each 1_a};
 .Q.i.absolute:{[path]("/"=first path)|":"=path 1};
 / .Q.qp: a table's flip names where it lives - a plain symbol for a partitioned table, a directory for a splayed one.
 .Q.qp:{$[98h<>type x;0;-11h<>type v:value flip x;0;not":"=first string v]};
