@@ -187,9 +187,9 @@ static int csv_ts_cell(const char* f, size_t n, int64_t* out) {
     if (!(f[10] == 'D' || f[10] == 'T' || f[10] == ' ' || f[10] == '-')) return 0;
     const char* t = f + 11;
     if (t[2] != ':' || t[5] != ':') return 0;
-    int64_t secs, frac;
-    if (!q_tok_clock(t, n - 11, &secs, &frac) || secs >= 86400) return 0;
-    return q_calendar_ts_compose_checked(dd, secs * 1000000000LL + frac, out);
+    int64_t ns;
+    if (!q_tok_tod_ns(t, n - 11, &ns) || ns >= 86400000000000LL) return 0;
+    return q_calendar_ts_compose_checked(dd, ns, out);
 }
 
 static int csv_month_cell(const char* f, size_t n, int64_t* months) {
@@ -219,34 +219,42 @@ static size_t csv_tz_ns(const char* f, size_t n, int64_t* out) {
     return i;
 }
 
-/* One clock cell -> its lattice class + (secs, frac ns, sign).  The COLON GRID
+/* A clock class's type: CT_MINUTE..CT_TIMESPAN run in RAY order. */
+static int8_t csv_clock_type(ct_t t) {
+    static const int8_t type[] = { RAY_MINUTE, RAY_SECOND, RAY_TIME, RAY_TIMESPAN };
+    return type[t - CT_MINUTE];
+}
+
+/* The writer's clock text: a sign, digits and its separators, only digits after a `.` — the clock readers take more
+ * (`12:30:45.123456789x`, `1D01:02x03`), and detection keeps such a cell text. */
+static int csv_clock_text(const char* f, size_t n) {
+    int frac = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (f[i] == '.' && !frac) frac = 1;
+        else if ((unsigned)(f[i] - '0') > 9 && (frac || !f[i] || !strchr(i ? ":D" : ":D-", f[i]))) return 0;
+    }
+    return 1;
+}
+
+/* One clock cell -> its lattice class + (value in the class's unit, sign).  The COLON GRID
  * and the fraction width are the class law (the writer's forms: h…h:mm minute,
  * h…h:mm:ss second, .f{1,3} time, .f{4,9} the literal grammar's bare-clock
- * timespan — the hour field is >= 2 digits and uncapped, matching the duration
- * display); validity and the split payload are q_tok_clock's.  A leading '-'
+ * timespan — the hour field is >= 2 digits, matching the duration display); the
+ * value is the class's own clock reader's (q_tok_clock).  A leading '-'
  * is the writer's duration sign.  A value past its class's payload domain is
  * not that written form.  CT_STR = not a clock cell. */
-static ct_t csv_clock_class(const char* f, size_t n, int64_t* secs, int64_t* frac_ns, int* neg) {
+static ct_t csv_clock_class(const char* f, size_t n, int64_t* v, int* neg) {
     *neg = n && f[0] == '-';
     if (*neg) { f++; n--; }
     size_t k = 0;
     while (k < n && (unsigned)(f[k] - '0') <= 9) k++;
-    if (k < 2 || k >= n || f[k] != ':') return CT_STR;
+    if (k < 2 || k >= n || f[k] != ':' || !csv_clock_text(f, n)) return CT_STR;
     ct_t t;
     if (n == k + 3) t = CT_MINUTE;
     else if (n == k + 6 && f[k + 3] == ':') t = CT_SECOND;
     else if (n > k + 7 && f[k + 3] == ':' && f[k + 6] == '.') t = n <= k + 10 ? CT_TIME : CT_TIMESPAN;
     else return CT_STR;
-    if (!q_tok_clock(f, n, secs, frac_ns)) return CT_STR;
-    if (t == CT_MINUTE && *secs / 60 > INT32_MAX) return CT_STR;
-    if (t == CT_SECOND && *secs > INT32_MAX) return CT_STR;
-    if (t == CT_TIME &&
-        (*secs > INT32_MAX / 1000 + 1 || *secs * 1000 + *frac_ns / 1000000 > INT32_MAX)) return CT_STR;
-    if (t == CT_TIMESPAN) {
-        int64_t ns;
-        if (__builtin_mul_overflow(*secs, 1000000000LL, &ns) ||
-            __builtin_add_overflow(ns, *frac_ns, &ns)) return CT_STR;
-    }
+    if (!q_tok_clock(csv_clock_type(t), f, n, v) || (t != CT_TIMESPAN && *v > INT32_MAX)) return CT_STR;
     return t;
 }
 
@@ -484,9 +492,9 @@ ct_t q_csv_detect(const q_csv_fmt_t* fmt, const char* f, size_t n) {
         if (csv_month_cell(f, n, &mo)) return CT_MONTH;
     }
     {
-        int64_t secs, frac;
+        int64_t v;
         int neg;
-        ct_t ct = csv_clock_class(f, n, &secs, &frac, &neg);
+        ct_t ct = csv_clock_class(f, n, &v, &neg);
         if (ct != CT_STR) return ct;
     }
     {   /* routing gate: only the D form reaches timespan from detect — bare
@@ -495,7 +503,8 @@ ct_t q_csv_detect(const q_csv_fmt_t* fmt, const char* f, size_t n) {
         size_t d0 = i;
         while (i < n && (unsigned)(f[i] - '0') <= 9) i++;
         int64_t v;
-        if (i > d0 && i < n && f[i] == 'D' && csv_timespan_cell(f, n, &v)) return CT_TIMESPAN;
+        if (i > d0 && i < n && f[i] == 'D' && csv_clock_text(f, n) && csv_timespan_cell(f, n, &v))
+            return CT_TIMESPAN;
     }
     return CT_STR;
 }
@@ -637,12 +646,13 @@ ray_t* q_csv_cell_atom(const q_csv_fmt_t* fmt, char c, const char* f, size_t n) 
             return ray_month(mo);
         }
         case 'u': case 'v': case 't': {
-            int64_t secs, frac;
+            static const int64_t ms[] = { 60000, 1000, 1 };   /* a minute, second and time in ms */
+            int64_t v;
             int neg;
-            ct_t got = csv_clock_class(f, n, &secs, &frac, &neg);
+            ct_t got = csv_clock_class(f, n, &v, &neg);
             ct_t cap = c == 'u' ? CT_MINUTE : c == 'v' ? CT_SECOND : CT_TIME;
             if (got == CT_STR || got > cap) return q_err(QE_CSV);   /* a WIDER class is the miss law */
-            int64_t v = c == 'u' ? secs / 60 : c == 'v' ? secs : secs * 1000 + frac / 1000000;
+            v = v * ms[got - CT_MINUTE] / ms[cap - CT_MINUTE];
             if (neg) v = -v;
             /* a narrower-class value the PROMOTED char's i32 payload cannot
              * hold (a wide minute under 't') is the miss law too */

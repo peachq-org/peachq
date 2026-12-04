@@ -58,12 +58,12 @@ int q_tok_date(const char* p, size_t len, int64_t* y, int64_t* m, int64_t* d);
 void q_tok_date_order_set(int v);
 int q_tok_date_order(void);
 int q_tok_month(const char* p, size_t len, int64_t* months);   /* months since 2000.01 */
-int q_tok_time(const char* p, size_t len, int32_t* ms);
-/* the duration clock, split (secs, frac ns): the hour field is uncapped, so a
- * caller composes in ITS unit — 0Wu's 35791394:07 overflows an ns intermediate */
-int q_tok_clock(const char* p, size_t len, int64_t* secs, int64_t* frac_ns);
-int q_tok_clock_ns(const char* p, size_t len, int64_t* ns);    /* checked ns compose of q_tok_clock */
+/* q's clock reader for a minute, second, time or timespan `type`, the one a clock literal of that type and its `$`
+ * cast use: the unsigned text H…H:… -> 1 and its value in the type's unit, before the 32-bit wrap the literal and the
+ * cast apply, else 0 */
+int q_tok_clock(int8_t type, const char* p, size_t len, int64_t* v);
 int q_tok_timespan_ns(const char* p, size_t len, int64_t* ns);
+int q_tok_tod_ns(const char* p, size_t len, int64_t* ns);    /* "P"$'s time of day: HH:MM:SS[.f{1,9}] */
 int q_tok_ts(const char* p, size_t len, int64_t* out);
 int q_tok_uuid(const char* p, size_t len, uint8_t out[16]);
 int q_tok_ipv4(const char* p, size_t len, uint32_t* out);   /* dotted-quad -> BE int */
