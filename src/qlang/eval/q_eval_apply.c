@@ -2583,7 +2583,7 @@ ray_t* q_eval_dot_wrap(ray_t** args, int64_t n) {
     }
     if (rows) return rows;
     ray_t* a = args[1];
-    if (!a || (!ray_is_vec(a) && a->type != RAY_LIST && a->type != RAY_TABLE))
+    if (!a || (!ray_is_vec(a) && a->type != RAY_LIST && a->type != RAY_TABLE && a->type != RAY_ENUM))
         return q_err(QE_TYPE);
     int64_t k = q_count(a);
     if (k < 1 || k > 8) return q_err(QE_RANK);

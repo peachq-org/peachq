@@ -1494,7 +1494,7 @@ ray_t* q_index_amend_at(ray_t* x, ray_t* i, ray_t* f, ray_t* y) {
 }
 
 ray_t* q_index_amend_dot(ray_t* x, ray_t* i, ray_t* f, ray_t* y) {
-    if (!is_coll(i)) return q_err(QE_TYPE);          /* i must be a list for `.` */
+    if (!i || (!is_coll(i) && i->type != RAY_ENUM)) return q_err(QE_TYPE);   /* i is a list, an enum one too */
     int64_t k = q_count(i);
     if (k > IDX_MAX_DEPTH) return q_err(QE_STACK);
     ray_t* buf[16];

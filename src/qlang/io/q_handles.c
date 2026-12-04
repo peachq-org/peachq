@@ -9,6 +9,7 @@
 #include "qlang/q_prim.h"     /* q_hsym_wrap — a directory read names its file */
 #include "qlang/io/q_handles.h"
 #include "qlang/base/q_err.h"
+#include "qlang/base/q_type.h" /* q_type_elem_tag — a boolean console write */
 #include "qlang/q_registry_internal.h" /* q_str_text_bytes, q_type_strict_i64 */
 #include "qlang/q_console.h" /* q_console_write/_err — the 1 -1 2 -2 console handles */
 #include "qlang/q_dotz.h"   /* q_dotz_now_ns — the portable wall clock; q_dotz_resolve — `.z.h`, hopen's own host */
@@ -418,7 +419,8 @@ ray_t* q_handles_console_eval(ray_t* y) {
 
 /* Console handles (kdb basics/handles.md): 1/-1 stdout, 2/-2 stderr, all through
  * the one console sink; a NEGATIVE handle appends '\n' after each string, in the
- * same write.  NULL on success, else the error. */
+ * same write.  A boolean is written as nothing (what kdb prints is unwitnessed;
+ * owner 2026-12-04); any other value is 'type.  NULL on success, else the error. */
 static ray_t* console_write_h(int64_t qh, ray_t* y) {
     int  nl  = qh < 0;
     int  fd2 = qh == 2 || qh == -2;
@@ -445,7 +447,7 @@ static ray_t* console_write_h(int64_t qh, ray_t* y) {
             ray_release(it);
             if (rc) return q_err(fail);
         }
-    } else
+    } else if (q_type_elem_tag(y) != -RAY_BOOL)
         return q_err(QE_TYPE);
     return NULL;
 }
