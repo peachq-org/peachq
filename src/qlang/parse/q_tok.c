@@ -202,11 +202,13 @@ static int tok_temporal(const char *s, size_t n, q_tok_el *out) {
         if (z == n) return 1;
         if ((sep != 'D' && sep != 'T') || !tok_clock_tail(s, n, z + 1, sep == 'D' ? 9 : 3, &c, &ns)) return 0;
         out->kind = sep == 'D' ? Q_TOK_EL_TS : Q_TOK_EL_DT;
-        double days = (double)out->i;
-        out->i = q_calendar_ts_compose(out->i, ns);
-        out->f = sep == 'D' ? ts_to_datetime(out->i) : days + (double)(ns / 1000000) / 86400000.0;
+        int64_t day = out->i;
+        int exact = q_calendar_ts_compose_checked(day, ns, &out->i);
+        if (!exact) out->i = q_calendar_ts_compose(day, ns);
+        out->f = sep == 'D' && exact ? ts_to_datetime(out->i)   /* a stamp past the timestamp range keeps its day in f */
+                 : (double)day + (sep == 'D' ? (double)ns / NS_PER_DAY : (double)(ns / 1000000) / 86400000.0);
         out->sep = 1;
-        out->clocked = c.fields > 1;
+        out->clocked = memchr(s + z, ':', n - z) != NULL;
         return 1;
     }
     size_t dg = tok_dig_run_n(s, n, 0);
@@ -251,7 +253,8 @@ static int lit_special(const char *s, size_t n, q_tok_el *out) {
 }
 
 /* A number: all digits is an int; anything else is whatever the float parser reads of the whole word, and floats its
- * literal only by a `.` or an `e` of its own (`1E3` and an int past 64 bits are floats only in a float literal). */
+ * literal only by a `.` or an `e` of its own.  An exponent (`1e5`, `1E3`) or an int past 64 bits is read only by a
+ * float reader (q_ls vectors.rs: `1e5 0D` is refused). */
 static int lit_number(const char *s, size_t n, q_tok_el *out) {
     size_t neg = n && s[0] == '-';
     if (n > neg && tok_dig_run_n(s, n, neg) == n - neg && ray_parse_i64(s, n, &out->i) == n) {
@@ -261,6 +264,7 @@ static int lit_number(const char *s, size_t n, q_tok_el *out) {
     }
     out->kind = Q_TOK_EL_FLOAT;
     out->forces_float = memchr(s, '.', n) || memchr(s, 'e', n);
+    out->narrow = !out->forces_float || memchr(s, 'e', n) || memchr(s, 'E', n);
     return n > neg && ray_parse_f64(s, n, &out->f) == n;
 }
 
@@ -310,8 +314,6 @@ typedef struct {
     ray_t        *(*atom)(int64_t);
 } lit_ctx;
 
-/* Finest first on each axis: an unsuffixed strand takes the first context one of its elements names, so a mixed
- * strand promotes to its finest kind (`12:00 12:00:01` is seconds, owner kdb transcript 2026-11-07). */
 static const lit_ctx LIT_CTX[] = {
     { Q_TOK_EL_TS,       RAY_TIMESTAMP, 1, 1, 1, 1,                ray_timestamp },
     { Q_TOK_EL_TIMESPAN, RAY_TIMESPAN,  1, 0, 0, 1,                ray_timespan  },
@@ -344,43 +346,59 @@ static int lit_hours(const lit_ctx *c, const q_tok_el *e) {
     return e->kind == Q_TOK_EL_INT && e->i >= -99 && e->i <= 99 && c->unit && LIT_HOUR_NS % c->unit == 0;
 }
 
-/* An element belongs to context c iff it is c's own shape, a Special, or, under a suffix, a plain int; a fraction
- * belongs only as c's own shape.  A SUFFIXED literal DECLARES its type and converts a magnitude of the
- * same quantity — a calendar point or an amount of time, never one relabelled as the other (`"t"$2000.01.02` is
+/* The magnitudes a type letter takes on its own word: c's own shape, a Special, or a plain int; a fraction only as c's
+ * own shape.  A letter DECLARES its type and converts a magnitude of the same quantity — a calendar point or an amount of time, never one relabelled as the other (`"t"$2000.01.02` is
  * 00:00:00.001): a POINT takes only a finer point, since dropping precision moves the instant (`2000.01.01T06:00:00d`,
  * owner ruling 2026-09-04), while an AMOUNT takes any other amount, coarser included, because kdb is inconsistent
  * there and `$` rescales all four freely (`"u"$00:00:10` is 00:00, owner ruling 2026-09-04).  A magnitude written with
  * a D or T separator is a count of ns, so its letter is n or p alone, which a T stamp takes once it writes a colon
  * clock (q 5: `2024.01.02T12:34n` reads, `2024.01.02T12n` and `0D12:34t` do not; q-lint grammar_tokens.json), and a
- * D stamp with a colon clock also takes z (q 4.1: `2043.05.12D12:00 0Nz`, q_ls q_oracle.q).  An UNSUFFIXED strand
- * only INFERS its type, the finest its elements name, so every element is a coarser-or-equal kind on the same axis. */
-static int lit_el_ok(const q_tok_el *e, const lit_ctx *c, int suffixed) {
+ * D stamp with a colon clock also takes z (q 4.1: `2043.05.12D12:00 0Nz`, q_ls q_oracle.q). */
+static int lit_el_ok(const q_tok_el *e, const lit_ctx *c) {
     if (e->forces_float && !lit_el_special(e) && e->kind != c->kind) return 0;
-    if (e->kind == Q_TOK_EL_INT) return suffixed;   /* `12:00 5` errs, `12:00 5u` reads 5u (owner ruling 2026-11-08) */
-    if (e->kind == c->kind || lit_el_special(e)) return 1;
+    if (e->kind == Q_TOK_EL_INT || e->kind == c->kind || lit_el_special(e)) return 1;
     const lit_ctx *s = lit_ctx_of_kind(e->kind);
     if (!s || !s->unit || !c->unit) return 0;
-    if (suffixed && e->sep) return c->unit == 1 ? s->unit == 1 || e->clocked : e->clocked && c->kind == Q_TOK_EL_DT;
-    return !RAY_IS_TEMPORALF(s->type) && s->point == c->point && ((suffixed && !s->point) || s->unit % c->unit == 0);
+    if (e->sep) return c->unit == 1 ? s->unit == 1 || e->clocked : e->clocked && c->kind == Q_TOK_EL_DT;
+    return !RAY_IS_TEMPORALF(s->type) && s->point == c->point && (!s->point || s->unit % c->unit == 0);
 }
 
-/* The date->timestamp arm keeps the saturating compose (a bare multiply overflows int64 for far dates); a stamp read
- * as n is its time of day and a T stamp read as p its ns twin; every other conversion is the unit ratio — a clock
- * times 1e9 ns was checked at the scan — floored, since narrowing truncates toward -inf (cast.md:168:
- * `"u"$-00:00:10` is -00:01). */
+/* The day of month of a date or a D/T stamp, and the month q's month reader makes of it: the day read as the month
+ * (q_ls vectors.rs: `2020.01.02 2020.01m` reads 2020.01.02 as 2020.02). */
+static int64_t lit_day_month(const q_tok_el *e, int64_t *day) {
+    int64_t m, days = e->kind == Q_TOK_EL_DATE ? e->i : (int64_t)floor(e->f);
+    days = e->neg ? -days : days;
+    q_calendar_month_from_days(days, &m);
+    int64_t year = m / 12 - (m % 12 < 0);
+    *day = days - q_calendar_days_from_civil(2000 + year, m - 12 * year + 1, 1) + 1;
+    return (e->neg ? -1 : 1) * (12 * year + *day - 1);
+}
+
+/* A date read in ns keeps the saturating compose (a bare multiply overflows int64 for far dates), and a fraction's
+ * hours saturate to the type's infinity; a D or T stamp's date and a datetime's time of day come from its days (.f),
+ * which may lie past the timestamp range;
+ * a stamp read as an amount is its time of day; a fraction counts hours as a compact int does (lit_hours); every other
+ * conversion is the unit ratio — a clock times 1e9 ns was checked at the scan — floored, since narrowing truncates
+ * toward -inf (cast.md:168: `"u"$-00:00:10` is -00:01). */
 static int64_t lit_payload(const lit_ctx *c, const q_tok_el *e, int hours) {
-    if (hours && e->kind == Q_TOK_EL_INT) return e->i * (LIT_HOUR_NS / c->unit);
-    if (c->kind == Q_TOK_EL_TS && e->kind == Q_TOK_EL_DATE)
-        return q_calendar_ts_compose(e->i, 0);      /* days -> ns */
-    if (e->kind == Q_TOK_EL_TS && !c->point) return ts_ns_in_day(e->i);
-    if (e->kind == Q_TOK_EL_DT) {
-        int64_t day, tod = e->i;
-        if (!c->point) datetime_to_day_ns(e->f, &day, &tod);
-        return tod;
-    }
     const lit_ctx *s = lit_ctx_of_kind(e->kind);
-    if (!s || s == c) return lit_int(e, ray_type_sizes[c->type]);
-    int64_t v = e->i * s->unit;
+    int w = ray_type_sizes[c->type];
+    int64_t day, v = lit_narrow_special(Q_TOK_EL_PINF, w);
+    if (hours && e->kind == Q_TOK_EL_INT) return e->i * (LIT_HOUR_NS / c->unit);
+    if (s == c || lit_el_special(e) || e->kind == Q_TOK_EL_INT) return lit_int(e, w);
+    if (!s || e->kind == Q_TOK_EL_MONTH) {
+        double h = floor(e->f * (double)(LIT_HOUR_NS / c->unit));
+        return fabs(h) < (double)v ? (int64_t)h : h > 0 ? v : -v;
+    }
+    if (c->kind == Q_TOK_EL_MONTH) return lit_day_month(e, &day);
+    if (e->sep && s->point && c->kind == Q_TOK_EL_DATE) return (int64_t)floor(e->f);
+    if (e->kind == Q_TOK_EL_DT && !c->point) {
+        datetime_to_day_ns(e->f, &day, &v);
+        return v / c->unit - (v % c->unit < 0);
+    }
+    if (c->unit == 1 && e->kind == Q_TOK_EL_DATE) return q_calendar_ts_compose(e->i, 0);
+    v = e->sep ? e->i : e->i * s->unit;              /* a D or T stamp holds ns */
+    if (e->sep && s->point && !c->point) v = ts_ns_in_day(v);
     return v / c->unit - (v % c->unit < 0);
 }
 
@@ -417,7 +435,7 @@ static int lit_temporal_letter(char c, const q_tok_el *last) {
     for (size_t k = 0; c && k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
         if (c == q_type_char(LIT_CTX[k].type))
             return last->kind == Q_TOK_EL_INT ? LIT_CTX[k].int_ok || lit_hours(&LIT_CTX[k], last)
-                                              : lit_el_ok(last, &LIT_CTX[k], 1);
+                                              : lit_el_ok(last, &LIT_CTX[k]);
     return 0;
 }
 
@@ -438,7 +456,7 @@ static int lit_negate(q_tok_el *e) {
 
 static int lit_magnitude(const char *s, size_t n, q_tok_el *out) {
     size_t neg = n && s[0] == '-';
-    *out = (q_tok_el){ .at = out->at };
+    *out = (q_tok_el){ .at = out->at, .neg = (int)neg };
     if (lit_special(s + neg, n - neg, out) || tok_temporal(s + neg, n - neg, out)) return !neg || lit_negate(out);
     return lit_number(s, n, out);
 }
@@ -467,10 +485,14 @@ static const lit_ctx *lit_clock_reader(const char *s, size_t n, int *letter) {
     return strchr("bcdefghijmpsz", c) || memchr(s, 'D', n) || memchr(s, 'T', n) ? NULL : lit_clock_len(n);
 }
 
-/* The clock word s[0..n) read by c's reader: the reader's value, negated by a sign, or refused. */
+/* The clock word s[0..n) read by c's reader: the reader's value, negated by a sign, or refused.  Ending in `:` past its
+ * minutes and too short for a timespan, it is read only by a clock reader (q 4.1: `12:30:45.123: 5p` is refused,
+ * `12:00:00.123456789: 2020.01.01D12:00` reads; q_ls q_oracle.q). */
 static int lit_clock(const char *s, size_t n, const lit_ctx *c, q_tok_el *out) {
     size_t neg = s[0] == '-';
-    *out = (q_tok_el){ .at = out->at, .kind = c->kind };
+    const char *colon = memchr(s, ':', n);
+    *out = (q_tok_el){ .at = out->at, .kind = c->kind, .neg = (int)neg,
+                       .narrow = s[n - 1] == ':' && colon != s + n - 1 && lit_clock_len(n)->type != RAY_TIMESPAN };
     if (!tok_clock_value(c->type, s + neg, n - neg, &out->i)) return 0;
     out->i = neg ? -out->i : out->i;
     return 1;
@@ -590,33 +612,86 @@ static ray_t *lit_bool(const char *src, int *p, int w, int *bad) {
     return v;
 }
 
-/* The context a literal builds in: the one its letter NAMES (`13:30v` would otherwise reach the minute row first and
- * drop the `v`), else, with no letter at all, the first a bare magnitude infers; NULL for a number. */
-static const lit_ctx *lit_ctx_for(const q_tok_el *buf, int m, char letter) {
+static const lit_ctx *lit_ctx_of_type(int8_t t) {
     for (size_t k = 0; k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
-        if (letter == q_type_char(LIT_CTX[k].type)) return &LIT_CTX[k];
-    for (size_t k = 0; !letter && k < sizeof LIT_CTX / sizeof *LIT_CTX; k++)
-        for (int i = 0; LIT_CTX[k].bare && i < m; i++)
-            if (buf[i].kind == LIT_CTX[k].kind) return &LIT_CTX[k];
+        if (LIT_CTX[k].type == t) return &LIT_CTX[k];
     return NULL;
 }
 
-/* The value of m read words, typed by the last one's letter, or NULL with *badi the element that does not fit.  q
- * prints one trailing suffix for the whole vector (basics/datatypes.md:254-259), and an earlier word's letter is read
- * only where the literal's type is that word's own shape: `12:00u 12:30` is 12:00 12:30, `3i 4j` is '3i and
- * `12:30u 12:44:53` is refused (q-lint refusals.cases:830, :892; q_ls q_oracle.q). */
-static ray_t *lit_build(const q_tok_el *buf, int m, int *badi) {
-    char letter = buf[m - 1].letter;
-    const lit_ctx *c = lit_ctx_for(buf, m, letter);
-    ray_t *v = NULL;
-    for (int i = 0; i < m - 1; i++)
-        if (buf[i].letter && !(c && c->bare && buf[i].kind == c->kind)) { *badi = i; return NULL; }
+/* A clock word (no D stamp), and the types whose reader reads one. */
+static int lit_is_clock(const q_tok_el *e) {
+    return !e->sep && (e->kind == Q_TOK_EL_MINUTE || e->kind == Q_TOK_EL_SECOND || e->kind == Q_TOK_EL_TIME ||
+                       e->kind == Q_TOK_EL_TIMESPAN);
+}
+static int lit_clocks(int8_t t) { return t == RAY_MINUTE || t == RAY_SECOND || t == RAY_TIME || t == RAY_TIMESPAN; }
 
-    /* Guid: the null is guid's ONLY literal (basics/datatypes.md §Guid), so every element must be 0N; a multi-0N
-     * run builds an all-null guid vector by the same strand-suffix rule as `1 2h` (derived). */
-    if (letter == 'g') {
-        for (int i = 0; i < m; i++)
-            if (buf[i].kind != Q_TOK_EL_NULL) { *badi = i; return NULL; }
+/* The type an item names without a letter: a temporal's own; a fraction, 0n or 0w a float; else a long, or 0 for 0N. */
+static int8_t lit_el_type(const q_tok_el *e) {
+    const lit_ctx *c = e->kind == Q_TOK_EL_MONTH ? NULL : lit_ctx_of_kind(e->kind);
+    return c ? c->type : e->forces_float ? RAY_F64 : e->kind == Q_TOK_EL_NULL ? 0 : RAY_I64;
+}
+
+/* THE strand law (q_ls vectors.rs:1-31, every pair and triple of literal forms run through q 4.1's parse): the last
+ * item decides the type, by its letter alone, else the last item that is no untyped null by its own type, widened —
+ * a long to a float beside any float, a clock to the finest clock beside it, or to a timespan beside a stamp's time of
+ * day or a timespan's fraction.  An earlier clock word is typed by its length, its letter counted as text.  A signed
+ * date types nothing: 0, no reader (q 5: '-2000.01.01 for it alone or before 0N, while `-2000.01.01 2000.01.02` and
+ * `-2000.01.01 0Wn` read, q-lint refusals.cases:1104-1120; q 4.1 likewise, q_ls q_oracle.q:3835). */
+static int8_t lit_strand_type(const q_tok_el *e, int m) {
+    int d = m - 1;
+    if (e[d].letter) return q_type_of_char(e[d].letter);
+    while (d > 0 && e[d].kind == Q_TOK_EL_NULL && !e[d].neg) d--;
+    if (e[d].kind == Q_TOK_EL_DATE && e[d].neg) return 0;
+    int8_t t = lit_el_type(&e[d]);
+    for (int i = 0; i < m; i++) {
+        if (!t || t == RAY_I64) t = lit_el_type(&e[i]) == RAY_F64 && !(e[i].neg && e[i].kind == Q_TOK_EL_NULL) ? RAY_F64 : t;
+        else if (lit_is_clock(&e[d]) && e[i].clocked) return RAY_TIMESPAN;
+        else if (lit_is_clock(&e[d]) && lit_is_clock(&e[i]) && lit_ctx_of_kind(e[i].kind)->unit < lit_ctx_of_type(t)->unit)
+            t = lit_el_type(&e[i]);
+    }
+    return t ? t : RAY_I64;
+}
+
+/* Is item e read by the reader of type t (q_ls vectors.rs `fits`)?  An untyped null fits every vector, an infinity
+ * every one but a guid's; a letter only the last item, or a clock word whose text a clock reader reads.  A signed 0n
+ * and an exponent are read only as floats (q 5: '-0n for `-0n 1`, q-lint refusals.cases:818), a clock ending in `:`
+ * only as a clock, and a date only by the readers of dates and stamps.  The month reader reads a date's day as the
+ * month, so takes one only up to the 12th. */
+static int lit_fits(int8_t t, const q_tok_el *e, int last) {
+    int clock = lit_is_clock(e), floats = t == RAY_F32 || t == RAY_F64;
+    int8_t own = lit_el_type(e);
+    int64_t day = 0;
+    if (e->letter && !last) return clock && lit_clocks(t);
+    if (e->kind == Q_TOK_EL_NULL) return !e->neg || (!e->letter && floats);
+    if (lit_el_special(e)) return t != RAY_GUID;
+    if (e->narrow) return clock ? lit_clocks(t) : floats;
+    if (e->kind == Q_TOK_EL_DT && !e->clocked && t != RAY_MONTH && t != RAY_DATE && t != RAY_DATETIME) return 0;
+    switch (t) {
+    case RAY_I16: return e->kind == Q_TOK_EL_INT && e->i >= -INT16_MAX && e->i <= INT16_MAX;
+    case RAY_I32: return e->kind == Q_TOK_EL_INT && e->i >= -INT32_MAX && e->i <= INT32_MAX;
+    case RAY_I64: return e->kind == Q_TOK_EL_INT;
+    case RAY_F32: case RAY_F64: return own == RAY_I64 || own == RAY_F64;
+    case RAY_TIMESTAMP: case RAY_TIMESPAN: return 1;
+    case RAY_MONTH:
+        return e->kind == Q_TOK_EL_MONTH || ((e->kind == Q_TOK_EL_DATE || (e->kind == Q_TOK_EL_DT && !e->clocked)) &&
+                                             (lit_day_month(e, &day), day <= 12));
+    case RAY_DATE: case RAY_DATETIME:
+        return e->kind == Q_TOK_EL_DATE || e->kind == Q_TOK_EL_TS || e->kind == Q_TOK_EL_DT;
+    case RAY_MINUTE: case RAY_SECOND: return clock || e->kind == Q_TOK_EL_INT;
+    case RAY_TIME: return clock || own == RAY_I64 || own == RAY_F64;
+    default: return 0;
+    }
+}
+
+/* The value of m words of type t, each read by t's reader (lit_fits), or NULL with *badi the int that mixes an hour
+ * count with a raw one.  q prints one trailing suffix for the whole vector (basics/datatypes.md:254-259). */
+static ray_t *lit_build(int8_t t, const q_tok_el *buf, int m, int *badi) {
+    const lit_ctx *c = lit_ctx_of_type(t);
+    ray_t *v = NULL;
+
+    /* Guid: the null is guid's ONLY literal (basics/datatypes.md §Guid), so a multi-0N run builds an all-null guid
+     * vector by the same strand-suffix rule as `1 2h` (derived). */
+    if (t == RAY_GUID) {
         if (m == 1) return ray_typed_null(-RAY_GUID);
         v = ray_vec_new(RAY_GUID, m);
         if (v && !RAY_IS_ERR(v)) {
@@ -629,34 +704,21 @@ static ray_t *lit_build(const q_tok_el *buf, int m, int *badi) {
     if (c) {
         int hours = -1;
         for (int i = 0; i < m; i++) {
-            if (!lit_el_ok(&buf[i], c, letter != 0)) { *badi = i; return NULL; }
             if (buf[i].kind != Q_TOK_EL_INT) continue;
             if (hours >= 0 && hours != lit_hours(c, &buf[i])) { *badi = i; return NULL; }   /* `12 100 13t` */
             hours = lit_hours(c, &buf[i]);
         }
         return lit_temporal(c, hours > 0, buf, m);
     }
-
-    /* The letter decides; only a letter-free literal is floated by a fraction or a lowercase special.  A number
-     * letter reads numbers alone (q 5: '12:00:00 for `12:00:00f`), a month-shaped one by its float twin. */
-    int is_float = (letter == 'e' || letter == 'f');
-    for (int i = 0; i < m && !letter; i++)
-        if (buf[i].forces_float) is_float = 1;
-    for (int i = 0; i < m; i++) {
-        q_tok_el_kind k = buf[i].kind;
-        int number = !lit_ctx_of_kind(k);
-        if (is_float ? !number && k != Q_TOK_EL_MONTH : !number || k == Q_TOK_EL_FLOAT) { *badi = i; return NULL; }
-    }
-    if (is_float) {
-        if (m > 1) return lit_vec(letter == 'e' ? RAY_F32 : RAY_F64, NULL, 0, buf, m);
-        return letter == 'e' ? ray_f32((float)lit_float(&buf[0])) : ray_f64(lit_float(&buf[0]));
+    if (t == RAY_F32 || t == RAY_F64) {
+        if (m > 1) return lit_vec(t, NULL, 0, buf, m);
+        return t == RAY_F32 ? ray_f32((float)lit_float(&buf[0])) : ray_f64(lit_float(&buf[0]));
     }
 
     /* Integer context: h=i16, i=i32, j/none=i64.  Without HAS_NULLS a reduction cannot tell 0Ni/0Nh from data. */
-    int8_t type = letter == 'h' ? RAY_I16 : letter == 'i' ? RAY_I32 : RAY_I64;
-    if (m > 1) return lit_vec(type, NULL, 0, buf, m);
-    int64_t x = lit_int(&buf[0], ray_type_sizes[type]);
-    return type == RAY_I16 ? ray_i16((int16_t)x) : type == RAY_I32 ? ray_i32((int32_t)x) : ray_i64(x);
+    if (m > 1) return lit_vec(t, NULL, 0, buf, m);
+    int64_t x = lit_int(&buf[0], ray_type_sizes[t]);
+    return t == RAY_I16 ? ray_i16((int16_t)x) : t == RAY_I32 ? ray_i32((int32_t)x) : ray_i64(x);
 }
 
 /* The `c` reader reads each word's TEXT, the run's own letter aside: one character is that character, any other
@@ -685,35 +747,23 @@ static int lit_glyph_starts(const char *src, int p) {
     return verb && verb->lex == QLEX_GLYPH;
 }
 
-/* A strand of clocks is read by ONE reader, its type's: the last word's letter's, else the finest type its words name,
- * a clock word before the last typed by its length with any letter of its own part of its text.  Every clock word is
- * then that reader's text (q 4.1: `12:30u 12:44:53` is refused, as the second reader refuses `12:30u`, while
- * `12:44:53t 5u` reads; `12:30: 12:00` reads and `12:30: 12:44:53` does not; q_ls q_oracle.q).  NULL for no clock. */
-static const lit_ctx *lit_strand_reader(const char *src, q_tok_el *e, int m) {
-    int letter;
-    for (int i = 0; i < m; i++) {
-        size_t n = (size_t)(q_tok_word(src, e[i].at) - e[i].at);
-        lit_word(src + e[i].at, n, &e[i]);
-        if (i < m - 1 && lit_clock_reader(src + e[i].at, n, &letter)) e[i].kind = lit_clock_len(n)->kind;
-    }
-    const lit_ctx *c = lit_ctx_for(e, m, e[m - 1].letter);
-    return c && strchr("uvtn", q_type_char(c->type)) ? c : NULL;
-}
-
-/* The word at e->at read by its strand's reader; only the last word's letter is a letter. */
-static int lit_strand_word(const char *src, q_tok_el *e, int last, const lit_ctx *strand) {
+/* The word at e->at, read by the clock reader `clock` if it is a clock word and there is one, else by its own; only
+ * the last word's letter is a letter to a clock reader (q 4.1: `12:44:53t 5u` reads, `12:30u 12:44:53` does not, as
+ * the second reader refuses `12:30u`; q_ls q_oracle.q). */
+static int lit_strand_word(const char *src, q_tok_el *e, int last, const lit_ctx *clock) {
     int letter, n = q_tok_word(src, e->at) - e->at;
-    if (!strand || !lit_clock_reader(src + e->at, (size_t)n, &letter)) return lit_word(src + e->at, (size_t)n, e);
+    if (!clock || !lit_clock_reader(src + e->at, (size_t)n, &letter)) return lit_word(src + e->at, (size_t)n, e);
     letter &= last;
-    if (!lit_clock(src + e->at, (size_t)(n - letter), strand, e)) return 0;
+    if (!lit_clock(src + e->at, (size_t)(n - letter), clock, e)) return 0;
     e->letter = letter ? src[e->at + n - 1] : 0;
     return 1;
 }
 
-/* The words of one literal, a blank gap between each, every one read whole, or as text under the last one's `c`.  A
- * word ending in `:` starts no later item (q 4.1: `1 12:44:53:` is 1 applied to 12:44:53:, q_ls q_oracle.q). */
+/* The words of one literal, a blank gap between each, typed by lit_strand_type and each read by that type's reader,
+ * or all read as text under the last one's `c`.  A word ending in `:` starts no later item (q 4.1: `1 12:44:53:` is
+ * 1 applied to 12:44:53:, q_ls q_oracle.q). */
 ray_t* q_tok_literal(const char *src, int *p, int *bad) {
-    int at = *p, w = q_tok_word(src, at), badi = -1;
+    int at = *p, w = q_tok_word(src, at), badi = -1, letter;
     if (q_tok_byte_lit_starts(src, at)) return lit_byte(src, p, w, bad);
     if (lit_alone(src, at, w)) return lit_bool(src, p, w, bad);
     lit_els els = { 0 };
@@ -726,10 +776,16 @@ ray_t* q_tok_literal(const char *src, int *p, int *bad) {
         if (at == w || !q_tok_word_starts(src, at) || lit_glyph_starts(src, at)) break;
         if (lit_alone(src, at, w = q_tok_word(src, at)) || src[w - 1] == ':') break;
     }
-    const lit_ctx *strand = lit_strand_reader(src, els.e, els.n);
+    for (int i = 0; i < els.n; i++) {
+        size_t n = (size_t)(q_tok_word(src, els.e[i].at) - els.e[i].at);
+        lit_word(src + els.e[i].at, n, &els.e[i]);
+        if (i < els.n - 1 && lit_clock_reader(src + els.e[i].at, n, &letter)) els.e[i].kind = lit_clock_len(n)->kind;
+    }
+    int8_t t = lit_strand_type(els.e, els.n);
+    const lit_ctx *clock = lit_clocks(t) ? lit_ctx_of_type(t) : NULL;
     for (int i = 0; i < els.n && badi < 0; i++)
-        if (!lit_strand_word(src, &els.e[i], i == els.n - 1, strand)) badi = i;
-    ray_t *v = src[*p - 1] == 'c' ? lit_chars(src, &els) : badi < 0 ? lit_build(els.e, els.n, &badi) : NULL;
+        if (!lit_strand_word(src, &els.e[i], i == els.n - 1, clock) || !lit_fits(t, &els.e[i], i == els.n - 1)) badi = i;
+    ray_t *v = src[*p - 1] == 'c' ? lit_chars(src, &els) : badi < 0 ? lit_build(t, els.e, els.n, &badi) : NULL;
     if (!v) {
         *p = els.e[badi].at;
         *bad = lit_bad_len(src, *p, badi == els.n - 1);
