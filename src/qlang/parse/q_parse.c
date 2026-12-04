@@ -848,8 +848,8 @@ static void xyz_note(int *xyz, const char *nm, size_t nl, int d) {
     if (xyz && nl == 1 && nm[0] >= 'x' && nm[0] <= 'z') xyz[nm[0] - 'x'] += d;
 }
 
-/* A column a phrase list BINDS is not a use (`{t:([] x:til 3)}` has rank 1, Dmjqjn; `{update z:0 from t}` too,
- * Dvxzov): its name token was counted when consumed, so retract it.  A column READ stays a use. */
+/* A column a table literal BINDS is not a use (`{t:([] x:til 3)}` has rank 1, Dmjqjn): its name token was counted
+ * when consumed, so retract it.  A column READ stays a use. */
 static void xyz_unbind(int *xyz, ray_t *phrases) {
     if (!xyz || !phrases || phrases->type != RAY_LIST) return;
     for (int64_t i = 0; i < q_count(phrases); i++) {
@@ -871,19 +871,22 @@ static int keyword_phrase(const ray_t *x) {
  * ``flip `null`b!(1 2;3 4)`` still builds the column and .Q.id keeps its repair
  * job (ref/dotq.md:1308).  A manifest keyword standing alone as a phrase is
  * already its value (the head law), and lends its spelling all the same.
- * Answers rather than dies: each caller owns different refs at the point it can
- * afford to longjmp. */
-static int names_have_reserved(ray_t *phrases) {
-    if (!phrases || phrases->type != RAY_LIST) return 0;
-    int64_t n = q_count(phrases);
-    ray_t **ph = (ray_t **)ray_data(phrases);
+ * A column written `target:e` or `target::e` is named only by a bare name: `a[0]:b`, `(a;c):b`, `"a":1` and `a::b`
+ * are 'parse (q 4.1: q_ls q_oracle.q:3766-3771, 4777-4828); an elided target is a projection (`(:)[;1]`).  A
+ * refusal releases owned, the one ref of the caller's that the pend guard does not hold. */
+static void names_check(ray_t *phrases, ray_t *owned) {
+    int64_t n = phrases && phrases->type == RAY_LIST ? q_count(phrases) : 0;
     for (int64_t i = 0; i < n; i++) {
-        ray_t *name = NULL;
-        if (keyword_phrase(ph[i])) return 1;
-        if (!binding_node(ph[i], &name, NULL) && sym_is_nameref(ph[i])) name = ph[i];
-        if (name && (q_registry_is_reserved(name->i64) || q_registry_dotq_ext(name->i64))) return 1;
+        ray_t *name = NULL, *x = ((ray_t **)ray_data(phrases))[i];
+        int64_t k = x && x->type == RAY_LIST ? q_count(x) : 0;
+        if (!binding_node(x, &name, NULL) && sym_is_nameref(x)) name = x;
+        ray_t **e = k == 3 && !name ? (ray_t **)ray_data(x) : NULL;
+        q_assign_head_t h = e && !Q_IS_HOLE(e[1]) ? q_parse_assign_head(e[0], NULL, NULL) : Q_HEAD_NONE;
+        int cls = keyword_phrase(x) || (name && (q_registry_is_reserved(name->i64) || q_registry_dotq_ext(name->i64)))
+                      ? QE_ASSIGN
+                  : h == Q_HEAD_ASSIGN || h == Q_HEAD_GLOBAL ? QE_PARSE : -1;
+        if (cls >= 0) { ray_release(owned); die_err((q_err_e)cls); }
     }
-    return 0;
 }
 
 /* ===== table literal -> kdb's dict-then-flip parse tree ====================
@@ -933,7 +936,6 @@ static ray_t *bang_tree(ray_t *a, ray_t *b) {
 static ray_t *table_lit_dict(ray_t *defs, int project) {
     ray_t *lv = q_registry_list_value();
     if (!lv) q_die("table literal: registry not initialized");
-    if (names_have_reserved(defs)) { ray_release(defs); die_err(QE_ASSIGN); }
     int64_t n = q_count(defs);
     ray_t **ds = (ray_t **)ray_data(defs);
     int64_t id_x = ray_sym_intern_runtime("x", 1);
@@ -1121,6 +1123,7 @@ static ray_t *table_lit_slots(Parser *p, TKind close, const char *msg) {
     if (n == 1 && !c[0]) cols->len = n = 0;
     for (int64_t i = 0; i < n; i++)
         if (!c[i]) { ray_release(cols); q_die("table literal: empty column slot"); }
+    names_check(cols, cols);
     xyz_unbind(p->xyz, cols);
     return cols;
 }
@@ -1557,9 +1560,8 @@ static P parse_query(Parser *p, QCtx ctx) {
      * item list.  Asked while the raw phrases are still the pend guard's, which keeps
      * the "no q_die past this point" invariant below true.  `where` is exempt —
      * it names no column. */
-    if (names_have_reserved(*a) || names_have_reserved(*b)) die_err(QE_ASSIGN);
-    xyz_unbind(p->xyz, *a);
-    xyz_unbind(p->xyz, *b);
+    names_check(*a, NULL);
+    names_check(*b, NULL);
 
     /* ---- normalize the raw phrase lists into the functional slots ----------
      * No q_die past this point, so the raw refs can be released as they are
@@ -2241,7 +2243,9 @@ static ray_t *parse_phrase_list(Parser *p, QCtx ctx) {
     ray_t **lst = pend_push();
     *lst = ray_list_new(0);
     ray_t **globals = p->globals;   /* a phrase's `n:` labels a column: no assignment for the global-as-local check */
+    int *xyz = p->xyz;              /* x y z in a phrase are no implicit arguments (basics/qsql.md:183) */
     p->globals = NULL;
+    p->xyz = NULL;
     phrase_head_guard(p, 0);
     P first = parse_e(p, ctx);
     if (first.role != R_NONE) {
@@ -2257,6 +2261,7 @@ static ray_t *parse_phrase_list(Parser *p, QCtx ctx) {
         }
     }
     p->globals = globals;
+    p->xyz = xyz;
     ray_t *done = *lst;
     pend_pop();                                 /* success: unlink, keep it */
     return done;
