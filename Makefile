@@ -226,7 +226,7 @@ $(BUILD_DIR)/src/qlang/io/q_ffi.o:     DEFS += $(QFFI_DEF)
 $(BUILD_DIR)/src/qlang/io/q_ffi.win.o: INCLUDES += $(FFI_WIN_INC)
 $(BUILD_DIR)/src/qlang/io/q_ffi.win.o: DEFS += $(QFFI_DEF)
 
-# Header discipline, qlang-scoped: frozen base src/ must not need edits to pass.
+# Header discipline, qlang-scoped.
 $(BUILD_DIR)/src/qlang/%.o: CFLAGS += -Wmissing-prototypes
 $(BUILD_DIR)/src/qlang/%.win.o: WIN_CFLAGS += -Wmissing-prototypes
 
