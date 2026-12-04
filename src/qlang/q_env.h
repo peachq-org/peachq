@@ -142,8 +142,8 @@ int q_env_ctx_ok(const char* p, size_t len);
  * ref/key.md `key `.` beside `key `.q`).  env's representation, so env owns it. */
 int64_t q_env_marker_sym(void);
 
-/* `key ``: the root's namespaces in creation order, `.z` excluded
- * (basics/syscmds.md §`\d`).  OWNED sym vector. */
+/* `key ``: the root's namespaces in creation order, then `z` once `.z` holds an entry the user set
+ * (basics/namespaces.md:71-75 for the fresh session).  OWNED sym vector. */
 ray_t* q_env_ns_roster(void);
 
 /* The SESSION context is what `\d` shows and sets (0 = root): a RELATIVE name IS the context's member — under

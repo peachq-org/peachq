@@ -33,6 +33,10 @@ bool q_dotz_expungeable(const char* name, size_t len);
 void q_dotz_doors_snapshot(void);
 void q_dotz_doors_restore(void);
 
+/* `.z`'s entries the USER set: every member but a door still holding its bootstrap value.  What `` key `.z `` lists,
+ * and what puts `z` in `` key ` ``.  OWNED sym vector (or an owned error), NULL when there is none. */
+ray_t* q_dotz_user_keys(void);
+
 /* The settable `.z.*` handlers (`.z.ts`/`.z.exit`/`.z.ph`/`.z.pp`/`.z.pm`/`.z.ac`/`.z.ws`/`.z.wo`/`.z.wc` and the
  * connection six `.z.po`/`.z.pc`/`.z.pg`/`.z.ps`/`.z.pw`/`.z.bm`) are ORDINARY globals: every write form reaches
  * them through q_env_set, and each fire site resolves the current binding by name (q_env_get) so a re-assign takes

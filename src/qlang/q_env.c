@@ -17,6 +17,7 @@
 #include "qlang/eval/q_view.h"    /* view hooks: set/unbind invalidation, dot-'nyi */
 #include "qlang/io/q_io.h"        /* q_io_set — `set`'s file half */
 #include "qlang/io/q_provider.h"  /* the link seam: q_provider_carrier_is, _link/_unlink — the HOST, never a provider */
+#include "qlang/q_dotz.h"         /* q_dotz_user_keys — `z` joins the roster once the user sets a `.z` entry */
 #include "qlang/q_pq.h"           /* q_pq_autoload / _autoload_ns — a first `.pq` or missed library reference loads its file */
 #include "qlang/q_registry.h"     /* q_registry_sealed, _is_reserved — core-file writes, keyword kernels */
 #include "qlang/q_prim.h"         /* q_enum_deref — FK/link dotted-walk gather */
@@ -1250,7 +1251,7 @@ int q_env_name_cmp(const void* a, const void* b) {
 
 /* d's own names as a fresh sym vector, the marker never among them.  MEMBERS
  * are picked by value kind and sorted (`\v` `\f` `\a`); the NAMESPACE roster
- * keeps creation order and drops `z` (basics/syscmds.md §`\d`) plus `duckdb`
+ * keeps creation order and drops `z` (q_env_ns_roster decides it) plus `duckdb`
  * (C-bound bridge ns — kdb has no counterpart, so `key `` ` `` stays kdb-shaped). */
 static ray_t* env_dict_names(ray_t* d, q_env_ns_kind_t kind, int members) {
     ray_t* dk = ray_dict_keys(d);
@@ -1285,7 +1286,19 @@ ray_t* q_env_ns_names(int64_t ns_sym, q_env_ns_kind_t kind) {
 }
 
 ray_t* q_env_ns_roster(void) {
-    return env_ns ? env_dict_names(env_ns, Q_ENV_NS_VARS, 0) : NULL;
+    ray_t*  out = env_ns ? env_dict_names(env_ns, Q_ENV_NS_VARS, 0) : NULL;
+    ray_t*  zk  = q_dotz_user_keys();
+    int64_t zed = ray_sym_intern_runtime("z", 1);
+    if (!zk || !out || RAY_IS_ERR(out)) {
+        if (zk) ray_release(zk);
+        return out;
+    }
+    if (RAY_IS_ERR(zk)) {
+        ray_release(out);
+        return zk;
+    }
+    ray_release(zk);
+    return ray_vec_append(out, &zed);
 }
 
 /* ---- lifecycle + context ---- */

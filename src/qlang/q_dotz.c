@@ -16,6 +16,7 @@
 #include "qlang/ops/q_sys.h"       /* q_sys_timer_active / q_sys_utc_offset_secs — timer guard, `\o` */
 #include "qlang/q_console.h"   /* q_console_door — .z.ts/.z.exit output is the server console's */
 #include "qlang/io/q_conn.h"   /* q_conn_zW/_zH — `.z.W`/`.z.H` collector views */
+#include "table/sym.h"         /* ray_read_sym — the `.z` directory's keys */
 #include "lang/cal.h"          /* ymd_to_date — build-date -> q date for .z.k */
 #include "lang/env.h"          /* ray_env_get / ray_fn_unary */
 #include "lang/eval.h"         /* RAY_FN_NONE — .z.ts timer thunk attrs */
@@ -104,6 +105,29 @@ void q_dotz_doors_restore(void) {
         if (g_door_boot[i]) (void)q_env_bind(hook_sym(i), g_door_boot[i]);
         else (void)q_env_unbind(hook_sym(i));
     }
+}
+
+ray_t* q_dotz_user_keys(void) {
+    ray_t* z  = q_env_get(ray_sym_intern_runtime(".z", 2));
+    ray_t* dk = z && z->type == RAY_DICT ? ray_dict_keys(z) : NULL;
+    ray_t* dv = dk ? ray_dict_vals(z) : NULL;
+    if (!dk || dk->type != RAY_SYM) return NULL;
+    ray_t** vs  = dv && dv->type == RAY_LIST ? (ray_t**)ray_data(dv) : NULL;
+    ray_t*  out = NULL;
+    int64_t n   = q_count(z);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id   = ray_read_sym(ray_data(dk), i, RAY_SYM, dk->attrs);
+        bool    boot = id == q_env_marker_sym();
+        for (size_t h = 0; h < N_HOOKS && !boot; h++) {
+            const char* nm = HOOKS[h].name + 3;   /* past ".z." */
+            boot = vs && vs[i] == g_door_boot[h] && id == ray_sym_intern_runtime(nm, strlen(nm));
+        }
+        if (boot) continue;
+        if (!out) out = ray_sym_vec_new(RAY_SYM_W64, n);
+        if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_WSFULL);
+        out = ray_vec_append(out, &id);
+    }
+    return out;
 }
 
 /* basics/cmdline.md's options, then peachq's own launcher flags: what q consumes from argv outside -conn mode.
