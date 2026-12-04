@@ -22,11 +22,12 @@ ray_t* q_tok(int8_t tag, const char* p, size_t len);
 /* One scanned literal magnitude (the parser's element).  Q_TOK_EL_MONTH carries
  * BOTH the month payload (.i) and its float twin (.f): bare `2000.01` is the
  * float, only a trailing `m` reads the payload.  Q_TOK_EL_DT carries its days (.f) and its ns stamp (.i).
- * `sep`: written with a D or T separator; `clocked`: and a colon clock after it.  `letter`: the word's type letter. */
+ * `sep`: written with a D or T separator; `clocked`: and a colon after it.  `letter`: the word's type letter.
+ * `neg`: written with a sign; `narrow`: read only by its own family's reader (an exponent float, a clock ending in `:`). */
 typedef enum { Q_TOK_EL_INT, Q_TOK_EL_FLOAT, Q_TOK_EL_NULL, Q_TOK_EL_PINF, Q_TOK_EL_NINF, Q_TOK_EL_DATE, Q_TOK_EL_TIME,
                Q_TOK_EL_TS, Q_TOK_EL_MONTH, Q_TOK_EL_MINUTE, Q_TOK_EL_SECOND, Q_TOK_EL_TIMESPAN,
                Q_TOK_EL_DT } q_tok_el_kind;
-typedef struct { q_tok_el_kind kind; int64_t i; double f; int forces_float, sep, clocked, at /* source offset */; char letter; } q_tok_el;
+typedef struct { q_tok_el_kind kind; int64_t i; double f; int forces_float, sep, clocked, neg, narrow, at /* source offset */; char letter; } q_tok_el;
 
 /* True iff src[p] starts a number-like word: a digit, or a sign or point before one (`-0x0a` starts none: bytes are
  * unsigned).  Whether a sign or point there IS glued to a noun is the scanner's question. */
