@@ -136,6 +136,16 @@
   tm:q last k; d:group flip q -1_k; g:({x iasc y x}[;tm] each value d),enlist 0#0; p:key[d]?flip t -1_k;
   ix:{[m;i;s;lo;hi] b:$[m;s binr lo;0|s bin lo]; i b+til 0|1+(s bin hi)-b}[m]'[g p;tm[g]p;w 0;w 1];
   t,'flip(last each 1_a)!{[q;ix;x]{[f;c;i]f . c@\:i}[first x;q 1_x]each ix}[q;ix]each 1_a};
+/ xasc/xdesc of a name h by keys k (s the in-memory sort, g its grade, a the first key's attribute). A splay (asc.md
+/ "Sorting data on disk") never loads whole: grading one key at a time from the LAST is the stable table grade; then
+/ each column file is gathered alone. Any other name is got, sorted and set back - `:dat/t names a dir without its slash.
+.Q.i.xsort:{[s;g;a;k;h]
+  p:string h; d:$["/"=last p;`$-1_p;h];
+  if[$[":"<>first p;1b;-11h<>type key .Q.dd[d;`.d]]; $[("/"=last p)|":"<>first p;h;11h=type key h;`$p,"/";h] set s[k;get h]; :h];
+  k:$[0h>type k;1#k;k]; if[not all k in cs:get .Q.dd[d;`.d];'domain];
+  if[count k; i:{[g;d;i;c] i g (get .Q.dd[d;c]) i}[g;d]/[g get .Q.dd[d;last k];1_reverse k];
+    {[d;f;a;i;c] .Q.dd[d;c] set $[c=f;a;::] (get .Q.dd[d;c]) i}[d;first k;a;i] each cs];
+  h};
 .Q.i.absolute:{[path]("/"=first path)|":"=path 1};
 / .Q.qp: a table's flip names where it lives - a plain symbol for a partitioned table, a directory for a splayed one.
 .Q.qp:{$[98h<>type x;0;-11h<>type v:value flip x;0;not":"=first string v]};
