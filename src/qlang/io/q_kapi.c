@@ -88,14 +88,14 @@ static signed char k_shim_m(void) {
 }
 static int k_is_shim(K x) { return x && x->m == k_shim_m(); }
 
-/* 100h–111h — a q FUNCTION VALUE on its way through an extension.  The `u` byte of a function shim is
- * ours (a function has no attribute).  kdb hands a function over opaque: py.c
- * only r1s it, capsules it, and hands it back to `k(0;".";f;args)` (py.c:34), so the one slot holds
+/* 100h–112h — a q FUNCTION VALUE on its way through an extension, a `dl` function q hands back (112h)
+ * included.  The `u` byte of a function shim is ours (a function has no attribute).  kdb hands a function
+ * over opaque: py.c only r1s it, capsules it, and hands it back to `k(0;".";f;args)` (py.c:34), so the one slot holds
  * the ray value RAW (never a K, like a foreign's slots) and `u` says which shape this is, because a
  * 101h shim is also how `::` crosses. */
 #define K_UFN 2
 static int k_is_qfn(K x) {
-    return k_is_shim(x) && x->t >= 100 && x->t <= 111 && x->n == 1 && x->u == K_UFN;
+    return k_is_shim(x) && x->t >= 100 && x->t <= 112 && x->n == 1 && x->u == K_UFN;
 }
 
 /* 112h — an extension's FOREIGN object: `knk(2,destructor,payload)` with `xt` overwritten (py.c:7;
@@ -709,8 +709,8 @@ static K k_of_ray(ray_t* v) {
     if (t == RAY_QFN || t == RAY_LAMBDA || t == RAY_UNARY || t == RAY_BINARY || t == RAY_VARY) {
         void* obj = NULL;
         if (t == RAY_QFN && q_eval_apply_foreign_parts(v, &obj)) return r1((K)obj);
-        I qt = q_builtins_type_num(v);   /* lambda 100h, projection 104h, derived 106h+, … */
-        if (qt < 100 || qt > 111) return krr((S) "nyi");
+        I qt = q_builtins_type_num(v);   /* lambda 100h, projection 104h, derived 106h+, dl 112h */
+        if (qt < 100 || qt > 112) return krr((S) "nyi");
         K x = shim_vec(0, 1);
         if (!x) return (K)0;
         x->t = (signed char)qt;

@@ -41,6 +41,8 @@ ray_t* q_wirefile_append(ray_t* x, ray_t* y);
 ray_t* q_wirefile_append_path(ray_t* pathstr, ray_t* y);
 ray_t* q_wirefile_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y,
                               int lbs, int alg, int lvl);
+/* `(dir;dic) set t` (ref/get.md:200-205): each column under dic's triple for its name, else the null symbol's, else `.z.zd`. */
+ray_t* q_wirefile_write_splay_dic(ray_t* dirsym, ray_t* dic, ray_t* y);
 
 /* Rows y appended to the splayed table in directory x (with or without its slash) under the row law `law`
  * (ops/q_table.h Q_ROWS_INSERT / Q_ROWS_JOIN), all or none: every column is checked before anything is written, and

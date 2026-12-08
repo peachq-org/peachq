@@ -23,7 +23,7 @@
 #include "qlang/io/q_conn.h"        /* q_conn_bang38 — `-38!` socket table */
 #include "qlang/io/q_handles.h"     /* q_handles_broadcast/deferred — `-25!` broadcast, `-30!` deferred reply */
 #include "qlang/io/q_log.h"         /* q_log_replay — `-11!` streaming execute */
-#include "qlang/eval/q_eval.h"  /* q_eval + q_eval_frames_suspend — `-6!` (internal.md: eval); q_eval_reval — `-24!` */
+#include "qlang/eval/q_eval.h"  /* q_eval + q_eval_frames_suspend — `-6!` (internal.md: eval); q_eval_reval — `-24!`; get */
 #include "qlang/eval/q_dbg.h"   /* q_dbg_trp_dot — `-105!` */
 #include "qlang/q_fmt.h"        /* q_fmt_krepr_charv — the `-3!` / 0N! / .Q.s1 text */
 #include "qlang/q_console.h"    /* q_console_write — 0N!; q_console_clip — the `-3!` cut */
@@ -267,6 +267,13 @@ static ray_t* bang_show(ray_t* y) {
 }
 
 
+/* a file symbol: a symbol whose name opens with its colon */
+static int bang_is_fsym(ray_t* x) {
+    ray_t* p = x->type == -RAY_SYM ? q_io_file_path(x) : NULL;
+    if (p) ray_release(p);
+    return p && !RAY_IS_ERR(p);
+}
+
 /* Dispatch every INT left operand of `!`.  See q_bang.h for the contract.
  * Borrowed `y`; returns an OWNED value or error. */
 ray_t* q_bang_dispatch(int64_t id, ray_t* y) {
@@ -289,6 +296,19 @@ ray_t* q_bang_dispatch(int64_t id, ray_t* y) {
             return r;
         }
         case -24: return q_eval_reval(y);
+        case -19: {   /* basics/internal.md: -19!(src;tgt;lbs;alg;lvl) is (tgt;lbs;alg;lvl) set get src, answering tgt */
+            if (y->type != RAY_LIST || q_count(y) != 5 || !bang_is_fsym(ray_list_get(y, 0)) ||
+                !bang_is_fsym(ray_list_get(y, 1))) return q_err(QE_TYPE);
+            ray_t* v = q_eval_value_wrap(ray_list_get(y, 0));
+            if (RAY_IS_ERR(v)) return v;
+            ray_t* one = ray_i64(1);
+            ray_t* spec = q_drop_wrap(one, y);
+            ray_t* r = q_io_set(spec, v);
+            ray_release(one);
+            ray_release(spec);
+            ray_release(v);
+            return r;
+        }
         case -7:  return h_hcount(y);
         case -8:  return q_wire_serialize(y, Q_WIRE_ASYNC);
         case -22: return q_wire_serialize_len(y);
@@ -332,7 +352,6 @@ ray_t* q_bang_dispatch(int64_t id, ray_t* y) {
          * (No per-verb string — bare 'nyi, per the no-embedded-error-strings
          * ruling; the comment carries the id's doc name / blocking reason.) */
         case -10:  /* type enum: enumerations                                   */
-        case -19:  /* set / compress file (AMBIGUOUS doc — see PR Deferrals)    */
         case -20:  /* .Q.gc: garbage collect                                    */
         case -23:  /* memory map: mmap-backed objects                          */
         case -36:  /* load master key: OpenSSL/DARE                            */

@@ -2101,12 +2101,14 @@ static ray_t* upd_by_whole(ray_t* tree, ray_t* t, int64_t nm, ray_t* idx, ray_t*
     return cur;
 }
 
-/* the updated columns as names!cols; grouped when b names groups */
-static ray_t* upd_cols(ray_t* a, ray_t* t, ray_t* idx, ray_t* gidxs) {
+/* the updated columns as names!cols; grouped when b names groups.  A Where phrase that reaches no row changes no
+ * column (ref/update.md: it "restricts the scope of updates"), so on an empty table only a phrase-free update is
+ * full (DataIntellectTech/kdbx-modules di/torq/servers/servers.q:182 on an empty `int$() column). */
+static ray_t* upd_cols(ray_t* a, ray_t* t, ray_t* idx, ray_t* gidxs, int where) {
     ray_t* keys = ray_dict_keys(a);
     ray_t* rng = ray_dict_vals(a);
     int64_t nc = q_count(rng);
-    int full = q_count(idx) == q_count(t);
+    int whole = q_count(idx) == q_count(t), full = whole && (q_count(idx) || !where);
     ray_t* rows = NULL;
     ray_t* cols = ray_list_new(nc > 0 ? nc : 1);
     for (int64_t j = 0; j < nc && !RAY_IS_ERR(cols); j++) {
@@ -2118,7 +2120,7 @@ static ray_t* upd_cols(ray_t* a, ray_t* t, ray_t* idx, ray_t* gidxs) {
             err = q_err(QE_TYPE);
         } else if (!gidxs) {                             /* ungrouped */
             ray_t* v = phrase_eval(tree, t, idx);
-            if (v && !RAY_IS_ERR(v) && upd_is_const(v, q_count(idx), full)) v = upd_fill(v, q_count(idx));
+            if (v && !RAY_IS_ERR(v) && upd_is_const(v, q_count(idx), whole)) v = upd_fill(v, q_count(idx));
             if (!v || RAY_IS_ERR(v)) err = v ? v : q_err(QE_TYPE);
             else if (full && (ray_is_vec(v) || v->type == RAY_ENUM || v->type == RAY_LIST) &&
                      q_count(v) == q_count(t)) {
@@ -2175,7 +2177,7 @@ static ray_t* upd_cols(ray_t* a, ray_t* t, ray_t* idx, ray_t* gidxs) {
 
 /* Update on a table (law 20): amended columns then `flip (flip t),newcols` —
  * the dict-join right-override creates absent sel-key columns. */
-static ray_t* update_table(ray_t* a, ray_t* b, ray_t* t, ray_t* idx) {
+static ray_t* update_table(ray_t* a, ray_t* b, ray_t* t, ray_t* idx, int where) {
     ray_t* gidxs = NULL;
     ray_t* kt = NULL;
     int grouped = !(is_bool_atom(b, 0) || is_empty_gen(b));
@@ -2188,7 +2190,7 @@ static ray_t* update_table(ray_t* a, ray_t* b, ray_t* t, ray_t* idx) {
         ray_release(trees);
         if (RAY_IS_ERR(kt)) return kt;
     }
-    ray_t* nd = upd_cols(a, t, idx, gidxs);
+    ray_t* nd = upd_cols(a, t, idx, gidxs, where);
     if (kt) { ray_release(gidxs); ray_release(kt); }
     if (!nd || RAY_IS_ERR(nd)) return nd ? nd : q_err(QE_TYPE);
     ray_t* cd = q_table_to_dict(t);
@@ -2333,7 +2335,7 @@ static ray_t* bang_qsql(ray_t** args) {
             ray_t* idx = where_fold(c, t);
             if (RAY_IS_ERR(idx)) r = idx;
             else if (q_type_is_dict(a)) {           /* UPDATE */
-                r = update_table(a, b, t, idx);
+                r = update_table(a, b, t, idx, !no_where(c));
                 ray_release(idx);
             } else if (is_symvec(a) && q_count(a) == 0) {
                 /* law 19: delete rows ≡ the complement select; () is no name list (funsql.md:570) */

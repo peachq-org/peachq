@@ -8,6 +8,8 @@
 #include "qlang/q_ops.h"        /* q_ops_table — the .Q.ops source */
 #include "qlang/base/q_type.h"       /* q_type_is_keyed — .Q.qt keyed arm */
 #include "qlang/q_fmt.h"        /* .Q.S / .Q.s2 — the q console display lines */
+#include "qlang/io/q_io.h"      /* q_io_module_path — .Q.c.rp */
+#include "qlang/q_prim.h"       /* q_str_text_bytes */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_rank — .Q.ops q-side valence */
 #include "qlang/q_registry.h"   /* q_registry_qsrc_ns — the `.q` roster */
 #include "qlang/io/q_splay.h"   /* q_splay_zblocks/_asks — .Q.c.zblocks, .Q.c.asks */
@@ -27,6 +29,52 @@ ray_t* q_dotq_ty_fn(ray_t* x) {
  * (simple OR keyed), else 0b. */
 ray_t* q_dotq_qt_fn(ray_t* x) {
     return ray_bool(x && (x->type == RAY_TABLE || q_type_is_keyed(x)));
+}
+
+/* (.Q.c.rp x) — text x with its leading `::` resolved beside the loading module; any other text is itself (.Q.rp) */
+static ray_t* dotq_rp(ray_t* x, ray_t* (*beside)(const char*, size_t)) {
+    const char* p; int64_t n;
+    if (!q_str_text_bytes(x, &p, &n)) return q_err(QE_TYPE);
+    ray_t* r = beside(p, (size_t)n);
+    if (!r) ray_retain(x);
+    return r ? q_str_charv_out(r) : x;
+}
+
+ray_t* q_dotq_rp_fn(ray_t* x) { return dotq_rp(x, q_io_module_path); }
+
+/* (.Q.c.beside x) — .Q.c.rp with a plain script standing in when no module loads: a dotted `use` name's start */
+ray_t* q_dotq_beside_fn(ray_t* x) { return dotq_rp(x, q_io_loading_path); }
+
+/* (.Q.c.module f) — f (a file symbol's text as a symbol, ` for none) is the module being loaded; the previous one */
+ray_t* q_dotq_module_fn(ray_t* x) {
+    if (!x || x->type != -RAY_SYM) return q_err(QE_TYPE);
+    int64_t none = ray_sym_intern_runtime("", 0), prev = q_io_module(x->i64 == none ? 0 : x->i64);
+    return ray_sym(prev ? prev : none);
+}
+
+/* (.Q.c.plat[]) — the tag KX's C modules name a library by: the OS letter l, m or w, then a64 on ARM, else i64 */
+ray_t* q_dotq_plat_fn(ray_t** args, int64_t nargs) {
+    (void)args; (void)nargs;
+#if defined(__APPLE__)
+    const char os = 'm';
+#elif defined(_WIN32) || defined(RAY_OS_WINDOWS)
+    const char os = 'w';
+#else
+    const char os = 'l';
+#endif
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    const char tag[4] = { os, 'a', '6', '4' };
+#else
+    const char tag[4] = { os, 'i', '6', '4' };
+#endif
+    return q_str_charv_out(ray_str(tag, 4));
+}
+
+/* (.Q.c.mp x) — the module path of file x: x less its `.q`, a folder module's `/init.q` (.Q.m.mp) */
+ray_t* q_dotq_mp_fn(ray_t* x) {
+    const char* p; int64_t n;
+    if (!q_str_text_bytes(x, &p, &n)) return q_err(QE_TYPE);
+    return q_str_charv_out(ray_str(p, q_io_module_stem(p, (size_t)n)));
 }
 
 /* (.Q.s x) — x as the classic console prints it, `\c`-clipped and line-terminated (ref/dotq.md `.Q.s`), whatever the

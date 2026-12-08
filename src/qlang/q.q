@@ -126,3 +126,5 @@
 .q.dsave:{[x;y] t:.Q.en[first x] get y; (` sv x,y,`) set @[t;first cols t;`p#]; y}/:
 / basics/internal.md: reval is the -24! internal
 .q.reval:(-24!)
+/ ref/dotm.md: KDB-X's module loader, a module by name answered as its export
+.q.use:{.Q.i.provide x}

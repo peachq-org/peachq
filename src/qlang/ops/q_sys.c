@@ -27,8 +27,8 @@
 #include "qlang/q_console.h"  /* q_console_flush (the exit path) */
 #include "qlang/base/q_classic.h"
 #include "qlang/q_ctx.h"           /* the engine context: `\l` source seam, console teardown */
-#include "qlang/io/q_io.h"    /* q_io_mkdir_parents — `\1`/`\2` create the path they name */
-#include "store/fileio.h"     /* ray_mkdir_p — `\cd` creates a missing target */
+#include "qlang/io/q_io.h"    /* q_io_mkdir_parents — `\1`/`\2` create the path they name; `\r`'s write guard */
+#include "store/fileio.h"     /* ray_mkdir_p — `\cd` creates a missing target; ray_file_rename — `\r` */
 #include "qlang/io/q_handles.h" /* q_handles_end_owned — the exit home ends every owned worker */
 #include "qlang/io/q_splay.h" /* q_splay_mapped_bytes — `\w` mmap */
 #include "qlang/io/q_mount.h" /* q_mount_dir / _object — the `\l <dir>` and serialized-object forms */
@@ -354,9 +354,26 @@ static ray_t* h_S(const char* arg, size_t alen) {
     return NULL;                                 /* silent, like `\d ns` */
 }
 
+/* `\r src dst` renames a file as mv does (basics/syscmds.md:607); bare `\r` is replication's */
+static ray_t* h_r(const char* rest, size_t n) {
+    if (!n) return q_err(QE_NYI);
+    size_t a = 0, b, e;
+    while (a < n && rest[a] != ' ' && rest[a] != '\t') a++;
+    for (b = a; b < n && (rest[b] == ' ' || rest[b] == '\t'); b++) {}
+    for (e = b; e < n && rest[e] != ' ' && rest[e] != '\t'; e++) {}
+    if (e == b || a >= PATH_MAX || e - b >= PATH_MAX) return q_err(QE_OS);
+    char src[PATH_MAX], dst[PATH_MAX];
+    memcpy(src, rest, a); src[a] = '\0';
+    memcpy(dst, rest + b, e - b); dst[e - b] = '\0';
+    ray_t* refused = q_io_guard_write(src, a);
+    if (!refused) refused = q_io_guard_write(dst, e - b);
+    if (refused) return refused;
+    return ray_file_rename(src, dst) == RAY_OK ? NULL : q_err(QE_OS);
+}
+
 /* ---- shared handlers for the still-unimplemented commands ------------------
  * After the dedicated handlers, h_getset serves the REMAINING commands whose SETTER / ACTION form
- * (arg present) prints NOTHING in kdb — \r replicate, \_ hide-q-code, \u user-pwd.  We accept the
+ * (arg present) prints NOTHING in kdb — \_ hide-q-code, \u user-pwd.  We accept the
  * arg-form as a silent no-op: the OUTPUT matches kdb's empty setter output, so
  * the frozen ledger rows that bank that silence stay green.  The
  * side-effect is a tracked gap; the GETTER form (no arg, which kdb prints a
@@ -620,6 +637,12 @@ ray_t* q_sys_load(const char* arg, size_t alen) {
     if (q_handles_pq(co, con, NULL)) {
         ray_t* r = q_provider_load(co, con, RAY_NULL_OBJ);
         if (r && !RAY_IS_ERR(r)) { ray_release(r); r = NULL; }
+        return r;
+    }
+    ray_t* beside = q_io_module_path(arg, alen);      /* `\l ::f`: f beside the loading module */
+    if (beside) {
+        ray_t* r = RAY_IS_ERR(beside) ? beside : q_sys_load(ray_str_ptr(beside), ray_str_len(beside));
+        if (r != beside) ray_release(beside);
         return r;
     }
     /* hsym spelling `\l :path.q` (TimeStored pkg.q, qunitSurefire.q emit it);
@@ -1616,9 +1639,9 @@ ray_t* q_sys_run(const char* line, size_t n) {
                 if (rem0 + 1 == n || line[rem0 + 1] == ' ' || line[rem0 + 1] == '\t')
                     return sys_q_launch(line + rem0 + 1, n - rem0 - 1);
                 break;
-            /* Silent setter/action form (arg present) → NULL; getter → 'nyi:
-             * \r replicate, \u user-pwd. */
-            case 'r': case 'u':
+            case 'r': return h_r(rest, restlen);                 /* rename              */
+            /* Silent setter/action form (arg present) → NULL; getter → 'nyi: \u user-pwd. */
+            case 'u':
                 return h_getset(alen);
             /* `\_` with no script: is client write-access blocked (basics/syscmds.md:1013-1016) */
             case '_': return alen ? NULL : ray_bool(q_sys_update_blocked());

@@ -69,7 +69,7 @@
  *   tables views view meta cols attr keys   (tables.md, view.md, meta.md, cols.md, attr.md, keys.md: by name)
  *   hcount getenv gtime ltime reciprocal      file size, the environment, the timezone (gtime.md: both directions)
  *   rand         RNG (rand.md)
- *   system hopen hclose 0: 1: 2: read0 read1 hdel load rload   read the shell, network or disk
+ *   system hopen hclose 0: 1: 2: read0 read1 hdel load rload use   read the shell, network or disk
  *   insert upsert xasc xdesc xkey lj ljf pj aj aj0 ajf ajf0 wj wj1 save rsave dsave   read a target by name
  *
  * sideeffect = 1 iff applying the verb can change state beyond its result; changing a target BY NAME is a side
@@ -82,7 +82,8 @@
  *   value get eval reval   evaluate code, which can do anything (value.md, eval.md: reval blocks only writes)
  *   insert upsert xasc xdesc xkey   update a table named (insert.md, upsert.md, asc.md:181, desc.md:103, keys.md:62)
  *   lj ljf pj aj aj0 ajf ajf0 wj wj1   since 4.1t a table named is updated in place (lj.md, pj.md, aj.md, wj.md)
- *   save rsave dsave load rload   write files, or set the global they load (save.md, dsave.md, load.md)
+ *   save rsave dsave load rload use   write files, or set the global or namespace they load (save.md, dsave.md,
+ *                load.md, dotm.md)
  *   show exit system   console, process exit, shell (show.md, exit.md, system.md)
  *   hopen hclose 0: 1: 2: read0 read1 hdel setenv   IPC, files, dlopen, environment (hopen.md, file-text.md,
  *                file-binary.md, dynamic-load.md, read0.md, read1.md, hdel.md, getenv.md)
@@ -526,6 +527,7 @@ static const q_op_t Q_OPS[] = {
     { "load",   QLEX_KW,        QR_QSRC("load"),               QR_NONE,           NULL, 0, 1, "none", NULL },
     { "rsave",  QLEX_KW,        QR_QSRC("rsave"),              QR_NONE,           NULL, 0, 1, "none", NULL },
     { "rload",  QLEX_KW,        QR_QSRC("rload"),              QR_NONE,           NULL, 0, 1, "none", NULL },
+    { "use",    QLEX_KW,        QR_QSRC("use"),                QR_NONE,           NULL, 0, 1, "none", NULL },
     { "dsave",  QLEX_KW,        QR_NONE,                       QR_QSRC("dsave"),  NULL, 0, 1, "none", NULL },
     /* ---- environment variables ---- Both coerce the q symbol arg to -RAY_STR: a real divergence, so QR_FN
      * wrappers rather than QR_ENV renames.  getenv is atomic over names: ref/getenv.md shows only the atom, the

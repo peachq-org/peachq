@@ -8,6 +8,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"  /* q_type_is_int_vec — the `.z.zd` triple */
 #include "qlang/q_env.h"        /* q_env_get — `.z.zd` lives as a plain global */
+#include "table/dict.h"          /* ray_dict_probe_sym_borrowed — a `(dir;dic) set t` column entry */
 #include "qlang/q_prim.h"       /* q_str_text_bytes — nested CHAR rows; q_attr_* — the disk attribute byte; q_search_find */
 #include "qlang/ops/q_index.h"  /* q_index_elem_at — nested row reads */
 #include "qlang/ops/q_table.h"  /* the row law a splay append types its new rows by */
@@ -1905,7 +1906,21 @@ static ray_t* wf_write_col(ray_t* cp, ray_t* col, ray_t* domsym, ray_t** dompath
     return bad;
 }
 
-static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y,
+/* A column's (lbs;alg;lvl) in a `(dir;dic) set t` dictionary: its own entry, else the null symbol's (ref/get.md:203).
+ * 1 with the cells read, 0 with none for it (the caller's default stands), -1 when the entry is no int triple. */
+static int wf_dic_triple(ray_t* dic, int64_t col, int* lbs, int* alg, int* lvl) {
+    if (ray_dict_vals(dic)->type != RAY_LIST) return -1;
+    ray_t* e = ray_dict_probe_sym_borrowed(dic, col);
+    if (!e) e = ray_dict_probe_sym_borrowed(dic, ray_sym_intern_runtime("", 0));
+    if (!e) return 0;
+    if (!q_type_is_int_vec(e) || q_count(e) != 3) return -1;
+    *lbs = q_io_zip_param(q_type_ivec_get(e, 0));
+    *alg = q_io_zip_param(q_type_ivec_get(e, 1));
+    *lvl = q_io_zip_param(q_type_ivec_get(e, 2));
+    return 1;
+}
+
+static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y, ray_t* dic,
                                  int lbs, int alg, int lvl) {
     if (!y || y->type != RAY_TABLE)
         return q_err(QE_TYPE);                   /* keyed/dict/atom: kb guard */
@@ -1917,6 +1932,11 @@ static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y,
         if (col && col->type == RAY_SYM) return q_err(QE_TYPE);
     }
     if (alg < 0 && !wf_zd(&lbs, &alg, &lvl)) alg = 0;
+    for (int64_t c = 0; dic && c < nc; c++) {        /* every entry is judged before any column file is replaced */
+        int cl, ca = 0, cv;
+        if (wf_dic_triple(dic, ray_table_col_name(y, c), &cl, &ca, &cv) < 0) return q_err(QE_TYPE);
+        if (ca != 0 && ca != 1 && ca != 2 && ca != 4) return q_err(QE_NYI);   /* the codecs q_io_zip_write has */
+    }
     ray_t* dompath = NULL;
     ray_t* names = ray_sym_vec_new(RAY_SYM_W64, nc);
     ray_t* bad = !names || RAY_IS_ERR(names) ? q_err(QE_OOM) : NULL;
@@ -1931,7 +1951,9 @@ static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y,
         ray_t* cp = wf_join(ray_str_ptr(dirstr), ray_str_len(dirstr),
                             ray_str_ptr(nm), ray_str_len(nm));
         if (!cp) { bad = q_err(QE_OOM); break; }
-        bad = wf_write_col(cp, col, domsym, &dompath, lbs, alg, lvl);
+        int cl = lbs, ca = alg, cv = lvl;
+        if (dic) wf_dic_triple(dic, id, &cl, &ca, &cv);
+        bad = wf_write_col(cp, col, domsym, &dompath, cl, ca, cv);
         ray_release(cp);
         if (!bad) {
             names = ray_vec_append(names, &id);
@@ -1953,8 +1975,7 @@ static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y,
     return bad;
 }
 
-ray_t* q_wirefile_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y,
-                              int lbs, int alg, int lvl) {
+static ray_t* wf_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y, ray_t* dic, int lbs, int alg, int lvl) {
     ray_t* dir = q_io_file_path(dirsym);
     if (!dir) return q_err(QE_TYPE);
     ray_t* refused = q_io_guard_write(ray_str_ptr(dir), ray_str_len(dir));
@@ -1963,12 +1984,21 @@ ray_t* q_wirefile_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y,
     if (!n || ray_str_ptr(dir)[n - 1] != '/') { ray_release(dir); return q_err(QE_TYPE); }
     ray_retain(y);
     y = q_eval_apply_concrete(y);
-    ray_t* bad = wf_write_splay_dir(dir, domsym, y, lbs, alg, lvl);
+    ray_t* bad = wf_write_splay_dir(dir, domsym, y, dic, lbs, alg, lvl);
     ray_release(y);
     ray_release(dir);
     if (bad) return bad;
     ray_retain(dirsym);
     return dirsym;
+}
+
+ray_t* q_wirefile_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y,
+                              int lbs, int alg, int lvl) {
+    return wf_write_splay(dirsym, domsym, y, NULL, lbs, alg, lvl);
+}
+
+ray_t* q_wirefile_write_splay_dic(ray_t* dirsym, ray_t* dic, ray_t* y) {
+    return wf_write_splay(dirsym, NULL, y, dic, -1, -1, -1);
 }
 
 /* ---- the splay append (ref/upsert.md:135-150) --------------------------- */
@@ -2207,7 +2237,7 @@ static ray_t* wf_splay_append_dir(ray_t* dir, ray_t* y, int law, int create, int
         if (!fresh) return q_err(QE_TYPE);
         if (!create) return q_err(QE_IO);
         *added = q_count(y);
-        return wf_write_splay_dir(dir, NULL, y, -1, -1, -1);
+        return wf_write_splay_dir(dir, NULL, y, NULL, -1, -1, -1);
     }
     ray_t* names = wf_read_path(dp, 0);
     ray_release(dp);
