@@ -1805,11 +1805,10 @@ static ray_t* io_stdin_read(void) {
     return r;
 }
 
-/* q `read0 x` — ref/read0.md.  read0 IS read1's bytes decoded: a file symbol
- * and `(f;o;n)` split into lines (LF/CRLF delimiters removed; basics/files.md
- * prints `read0 (f;10;20)` as two lines), `(f;o)` gives the chars to EOF minus
- * ONE trailing line break (the doc pins `read0(`:foo;6)` -> "world" on a file
- * ending \n), and `(fifo;n)` gives exactly what was read.
+/* q `read0 x` — ref/read0.md.  read0 IS read1's bytes decoded: a file symbol,
+ * `(f;o)` and `(f;o;n)` split into lines (LF/CRLF delimiters removed; KDB-X
+ * ref/read0, owner-provided 2026-12-08: "Returns the lines in the n bytes of
+ * the file", a one-line range included — Dkqddt), and `(fifo;n)` gives exactly what was read.
  * Handle 0 is stdin: a line on a tty, the whole stream on a pipe.  Offsets accept 0
  * (superset of the doc). */
 static ray_t* read0_wrap_impl(ray_t* x);
@@ -1827,15 +1826,10 @@ static ray_t* read0_wrap_impl(ray_t* x) {
     const char* p = n ? (const char*)ray_data(b) : "";
     ray_t* r;
     ray_t** e = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
-    if (x->type == -RAY_SYM || (e && q_count(x) == 3 && e[0] && e[0]->type == -RAY_SYM)) {
+    if (x->type == -RAY_SYM || (e && e[0] && e[0]->type == -RAY_SYM))
         r = q_str_split_lines(p, (size_t)n);
-    } else {
-        if (e && q_count(x) == 2 && e[0] && e[0]->type == -RAY_SYM) {   /* (f;o): to EOF */
-            if (n && p[n - 1] == '\n') n--;
-            if (n && p[n - 1] == '\r') n--;
-        }
+    else
         r = ray_charv(p, n);
-    }
     ray_release(b);
     return r;
 }
