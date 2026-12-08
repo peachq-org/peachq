@@ -14,7 +14,7 @@
 #include "qlang/ops/q_index.h" /* q_index_grow* — a parked vector grows where it stands; q_index_rank — the `,:` rank rule */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+`; q_eval_apply_call_name/_concrete — .Q.i.wj */
 #include "qlang/q_builtins.h"    /* q_builtins_type_num — the time columns' and an extreme's column's q types */
-#include "lang/internal.h" /* ray_left_join_fn, ray_window_join*_fn, ray_asof_join_fn, ray_concat_fn, ray_vec_set_null, ray_error */
+#include "lang/internal.h" /* ray_left_join_fn, ray_window_join*_fn, ray_asof_rows, ray_concat_fn, ray_vec_set_null */
 #include "vec/vec.h"
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 */
 #include <stdio.h>         /* snprintf */
@@ -25,11 +25,11 @@
  * lj/ljf, ij/ijf, ej, uj/ujf, pj, aj/aj0/ajf/ajf0, asof, wj/wj1 — ported from
  * PR #56's q_join.c (algorithms twice-reviewed there; the parallel-file
  * placement was the failure mode).  THE core rule: the hash/asof MATCHING is
- * ALWAYS the engine's (ray_left_join_fn / ray_asof_join_fn / window-join,
+ * ALWAYS the engine's (ray_left_join_fn / ray_asof_rows / window-join,
  * src/ops/join.c machinery) or row Find's (qj_find_pairs: a nested key, which
  * that hash reads by its pointer, and the typed keys of qj_keys_find_lane);
- * this section only prepares rowid-augmented key
- * tables, reorders the engine's match relation to kdb row order, and
+ * this section only prepares key tables (rowid-augmented for the hash
+ * joins), reorders the engine's match relation to kdb row order, and
  * assembles result columns by vector gather.  Keyed-table primitives are the
  * single-home helpers (q_type_is_keyed in ops/q_table.c, q_bang_enkey in q_bang.c,
  * q_table_flatten) — never redefined.  Refcounts: wrapper args BORROWED, results OWNED;
@@ -884,11 +884,11 @@ ray_t* q_uj_wrap(ray_t* x, ray_t* y)  { return qj_uj_core(x, y, 0); }
 ray_t* q_ujf_wrap(ray_t* x, ray_t* y) { return qj_uj_core(x, y, 1); }
 
 /* ---- aj / aj0 / ajf / ajf0 + asof -------------------------------------------
- * The asof MATCHING is the engine's (ray_asof_join_fn: equality on
- * c0..cn-1, last value <= on cn, ties broken by last-in-row-order).  The
- * right side is reduced to its key columns plus a rowid, so the engine
- * returns a per-t1-row match INDEX into t2 (null=miss) and all column
- * assembly is the same gather/merge machinery as lj. */
+ * The asof MATCHING is the engine's (ray_asof_rows: equality on c0..cn-1,
+ * then on cn the row `bin` lands on among those rows in row order).  Both
+ * sides are reduced to their key columns as they meet, the engine returns a
+ * per-t1-row match INDEX into t2 (-1=miss) and all column assembly is the
+ * same gather/merge machinery as lj. */
 
 /* The time column's q type for the matching-type rule; 0 = left unchecked.  An enum reads as its sym domain, a native
  * string as a char vector; a general list or physical string storage is not ruled on (owner 2026-11-08: storage
@@ -900,9 +900,9 @@ static int8_t qj_time_type(ray_t* col) {
     return t == RAY_LIST || t == RAY_STR ? 0 : t;
 }
 
-/* per-t1-row match index into t2 (or -1), via engine asof-join.  Returns
- * owned malloc'd array of n1 entries or NULL with *err set. */
-static int64_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, ray_t** err) {
+/* per-t1-row match index into t2 (or -1), via the engine's asof match: an owned
+ * I64 vector of n1 entries, or NULL with *err set. */
+static ray_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, ray_t** err) {
     *err = NULL;
     int64_t nk = q_count(keys);
     if (nk > 0) {
@@ -915,28 +915,17 @@ static int64_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, ray_t** err) {
             if (lq && rq && lq != rq) { *err = q_err(QE_TYPE); return NULL; }
         }
     }
-    int64_t rid = qj_tmp_colname("ajr", t1, t2);
+    if (nk < 1 || nk > 256) { *err = q_err(QE_TYPE); return NULL; }
     ray_t* kt[2];
-    *err = qj_key_tables(t1, t2, keys, nk - 1, (int64_t[2]){ -1, rid }, kt);
+    *err = qj_key_tables(t1, t2, keys, nk - 1, (int64_t[2]){ -1, -1 }, kt);
     if (*err) return NULL;
-    ray_t* args[3] = { keys, kt[0], kt[1] };
-    ray_t* res = ray_asof_join_fn(args, 3);
+    int64_t syms[256];
+    for (int64_t i = 0; i < nk; i++) syms[i] = ((ray_t**)ray_data(keys))[i]->i64;
+    ray_t* res = ray_asof_rows(kt[0], kt[1], syms, (uint8_t)(nk - 1), syms[nk - 1]);
     ray_release(kt[0]);
     ray_release(kt[1]);
     if (!res || RAY_IS_ERR(res)) { *err = res ? res : q_err(QE_TYPE); return NULL; }
-    ray_t* rc = ray_table_get_col(res, rid);               /* borrowed */
-    int64_t n1 = q_count(t1);
-    if (!rc || rc->type != RAY_I64 || q_count(rc) != n1) {
-        ray_release(res);
-        *err = q_err(QE_TYPE);
-        return NULL;
-    }
-    int64_t* map = (int64_t*)malloc((size_t)(n1 > 0 ? n1 : 1) * sizeof(int64_t));
-    if (!map) { ray_release(res); *err = q_err(QE_WSFULL); return NULL; }
-    const int64_t* rv = (const int64_t*)ray_data(rc);
-    for (int64_t i = 0; i < n1; i++) map[i] = (rv[i] == NULL_I64) ? -1 : rv[i];
-    ray_release(res);
-    return map;
+    return res;
 }
 
 /* aj family core.  t0mode: result time column (the LAST key) is t2's actual
@@ -953,12 +942,13 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
     ray_t** ke = (ray_t**)ray_data(keys);
     int64_t time_sym = ke[q_count(keys) - 1]->i64;
     ray_t* err;
-    int64_t* map = qj_aj_map(keys, t1, t2, &err);
-    if (!map) { ray_release(keys); return err; }
+    ray_t* mv = qj_aj_map(keys, t1, t2, &err);
+    if (!mv) { ray_release(keys); return err; }
+    const int64_t* map = (const int64_t*)ray_data(mv);
     int64_t n1 = q_count(t1);
     /* the matched t2 rows (sel, nh of them) and each t1 row's place among them (hit, -1 for a miss) */
     int64_t* hit = (int64_t*)malloc((size_t)(n1 > 0 ? 2 * n1 : 1) * sizeof(int64_t));
-    if (!hit) { free(map); ray_release(keys); return q_err(QE_WSFULL); }
+    if (!hit) { ray_release(mv); ray_release(keys); return q_err(QE_WSFULL); }
     int64_t* sel = hit + n1;
     int64_t nh = 0;
     for (int64_t i = 0; i < n1; i++) {
@@ -967,7 +957,7 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
     }
     int64_t nc1 = ray_table_ncols(t1), nc2 = ray_table_ncols(t2);
     ray_t* out = ray_table_new(nc1 + nc2);
-    if (RAY_IS_ERR(out)) { free(hit); free(map); ray_release(keys); return out; }
+    if (RAY_IS_ERR(out)) { free(hit); ray_release(mv); ray_release(keys); return out; }
     for (int64_t col = 0; col < nc1 && !RAY_IS_ERR(out); col++) {
         int64_t nm = ray_table_col_name(t1, col);
         ray_t* xc = ray_table_get_col_idx(t1, col);        /* borrowed */
@@ -1015,7 +1005,7 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
         ray_release(g);
     }
     free(hit);
-    free(map);
+    ray_release(mv);
     ray_release(keys);
     return out;
 }
@@ -1107,12 +1097,13 @@ ray_t* q_asof_wrap(ray_t* t, ray_t* d) {
     ray_t* keys = qj_key_syms(d);
     if (!keys || RAY_IS_ERR(keys)) return keys ? keys : q_err(QE_TYPE);
     ray_t* err;
-    int64_t* map = qj_aj_map(keys, d, t, &err);            /* LEFT = d, RIGHT = t */
-    if (!map) { ray_release(keys); return err; }
+    ray_t* mv = qj_aj_map(keys, d, t, &err);               /* LEFT = d, RIGHT = t */
+    if (!mv) { ray_release(keys); return err; }
+    const int64_t* map = (const int64_t*)ray_data(mv);
     int64_t nd = q_count(d);
     int64_t nct = ray_table_ncols(t);
     ray_t* out = ray_table_new(nct > 0 ? nct : 1);
-    if (RAY_IS_ERR(out)) { free(map); ray_release(keys); return out; }
+    if (RAY_IS_ERR(out)) { ray_release(mv); ray_release(keys); return out; }
     for (int64_t col = 0; col < nct && !RAY_IS_ERR(out); col++) {
         int64_t nm = ray_table_col_name(t, col);
         if (qj_sym_in_list(keys, nm)) continue;            /* remaining cols only */
@@ -1121,7 +1112,7 @@ ray_t* q_asof_wrap(ray_t* t, ray_t* d) {
         out = ray_table_add_col(out, nm, g);
         ray_release(g);
     }
-    free(map);
+    ray_release(mv);
     ray_release(keys);
     return out;
 }

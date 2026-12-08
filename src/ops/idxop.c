@@ -44,7 +44,7 @@ uint64_t ray_idx_hits[IDX_SITE__N];
 static void idx_stats_dump(void) {
     static const char* names[IDX_SITE__N] = {
         "filter-zone", "filter-bloom", "filter-hash", "filter-range",
-        "in", "find", "sort", "distinct",
+        "in", "find", "sort", "distinct", "asof",
     };
     for (int i = 0; i < IDX_SITE__N; i++)
         if (ray_idx_consults[i] || ray_idx_hits[i])
@@ -2997,6 +2997,16 @@ int ray_index_has_key(ray_t* col, int64_t key) {
     for (; rid >= 0; rid = chn[rid] - 1)
         if (key_match(base, col->type, rid, kw, g)) return 1;
     return 0;
+}
+
+int64_t ray_index_key_count(ray_t* col, int64_t key) {
+    ray_index_t* px = part_block(col);
+    if (px) {
+        int64_t lo, hi;
+        int r = part_run(col, px, key, &lo, &hi);
+        return r < 0 ? -2 : r ? hi - lo : 0;
+    }
+    return idx_fresh_nonull(col, RAY_IDX_CODES) ? codes_copy_rows(ray_index_payload(col->index), key, NULL) : -2;
 }
 
 /* Typed batch probes share the attached index. Cap collision/duplicate work

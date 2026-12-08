@@ -26,6 +26,7 @@
 #include "core/ipc.h"          /* ray_ipc_auth_file_load — the `-u`/`-U` password file */
 #include "core/sock.h"         /* ray_sock_recv_plain / _send_plain — the -lsp link */
 #include "core/runtime.h"
+#include "ops/idxop.h"         /* ray_idx_stats_init — RAY_IDX_STATS prints the index routes' consults and hits at exit */
 #include <rayforce.h>
 #include <errno.h>
 #include <limits.h>      /* PATH_MAX — the startup `\l` line */
@@ -361,6 +362,7 @@ static bool option_apply(int argc, char** argv, int i) {
 }
 
 int main(int argc, char** argv) {
+    ray_idx_stats_init();
     /* a peachq mode flag counts only as the first argument; after a script it is the script's own argument, as in kdb */
     const char* mode = q_dotz_mode(argc, argv);
     if (strcmp(mode, "-lint") == 0) return lint_main(argc, argv);

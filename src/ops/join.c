@@ -23,6 +23,7 @@
 
 #include "ops/internal.h"
 #include "ops/hash.h"
+#include "ops/idxop.h"       /* the first eq key's index: ray_index_key_count / _find_row / _group_rows, IDX_SITE_ASOF */
 #include "core/pardbg.h"
 #include "lang/internal.h"  /* sym_id_runtime, sym_domain_rep (sym-domain Phase 2) */
 #include "ops/ops.h"         /* ray_graph_new / ray_join / ray_asof_join / ray_execute */
@@ -1704,9 +1705,8 @@ ray_t* exec_antijoin(ray_graph_t* g, ray_op_t* op,
 
 /* ============================================================================
  * OP_WINDOW_JOIN: ASOF join
- * For each left row, find the most recent right row where right.time <= left.time,
- * optionally partitioned by equality keys: the right rows are classed by their
- * equality keys and each left row binary-searches its class's times.
+ * For each left row, find the right row its time lands on among the right rows
+ * of its equality keys, in row order (asof_match).
  * ============================================================================ */
 
 /* Left-side eq-key reader for the asof match.  Eq keys are MATCHED
@@ -1735,8 +1735,10 @@ static const int64_t g_asof_empty_xlut[1] = { -1 };
 
 /* The match only orders and compares times, so a float lane becomes the
  * order-preserving image of its double bits (sign-magnitude flipped to two's
- * complement).  A numeric integer lane against a float one reaches here from
- * rayfall only: peachq's aj/asof reject that pair first (q_join.c qj_aj_map). */
+ * complement), a NaN the least word as an integer lane's null already is.  A
+ * numeric integer lane against a float one, or against one of another width
+ * (whose null is another word), reaches here from rayfall only: peachq's
+ * aj/asof reject that pair first (q_join.c qj_aj_map). */
 static inline int64_t asof_time_key(ray_t* v, int64_t row, bool as_float) {
     const void* d = ray_data(v);
     if (v->type == RAY_ENUM) return ((const int64_t*)d)[row];   /* read_col_i64 has no enum lane */
@@ -1744,19 +1746,11 @@ static inline int64_t asof_time_key(ray_t* v, int64_t row, bool as_float) {
     double x = v->type == RAY_F32 ? (double)((const float*)d)[row]
              : float_family(v->type) ? ((const double*)d)[row]
              : (double)read_col_i64(d, row, v->type, v->attrs);
+    if (x != x) return INT64_MIN;
     x = clear_neg_zero(x);
     int64_t b;
     memcpy(&b, &x, sizeof b);
     return b < 0 ? b ^ INT64_MAX : b;
-}
-
-typedef struct { int64_t t, row; } asof_ent_t;
-
-static int asof_ent_cmp(const void* a, const void* b) {
-    const asof_ent_t* x = (const asof_ent_t*)a;
-    const asof_ent_t* y = (const asof_ent_t*)b;
-    if (x->t != y->t) return x->t < y->t ? -1 : 1;
-    return x->row < y->row ? -1 : x->row > y->row;
 }
 
 /* One eq-key cell as the words that are equal exactly when two cells are: a float lane its double's bits (-0 as 0),
@@ -1774,201 +1768,349 @@ static inline int asof_cell(ray_t* c, int64_t row, int64_t* w) {
     }
 }
 
+/* A lane whose cell is one word that asof_cell and asof_time_key read alike: the key its column's index takes, and
+ * one a direct table can address. */
+static inline bool asof_word_lane(int8_t t) { return !float_family(t) && t != RAY_GUID && t != RAY_ENUM; }
+
 #define ASOF_KEY_WORDS 512   /* 255 eq keys of at most two words */
 
-static inline int asof_right_key(ray_t* const* eq, uint8_t n_eq, int64_t row, int64_t* v) {
+/* A row's eq key as words, a left row's cross-domain sym cell in the right side's ids (xlut; NULL on the right).
+ * The count written. */
+static inline int asof_key(ray_t* const* eq, const int64_t* const* xlut, const int64_t* xn, uint8_t n_eq,
+                           int64_t row, int64_t* v) {
     int nw = 0;
-    for (uint8_t k = 0; k < n_eq; k++) nw += asof_cell(eq[k], row, v + nw);
+    for (uint8_t k = 0; k < n_eq; k++) {
+        if (xlut && xlut[k]) v[nw++] = asof_eq_lread(eq[k], xlut[k], xn[k], row);
+        else nw += asof_cell(eq[k], row, v + nw);
+    }
     return nw;
 }
 
-static inline bool asof_key_eq(const int64_t* a, const int64_t* b, int nw) {
-    for (int k = 0; k < nw; k++) if (a[k] != b[k]) return false;
-    return true;
-}
+/* The distinct nw-word keys put so far, numbered in arrival order: keys holds them and s, open addressing with -1
+ * for empty, finds a key's number.  lut, when built, is direct over the keys' first words [lmin, lmin + span). */
+typedef struct {
+    int64_t* s, *keys;
+    int32_t* lut;
+    ray_t* hdr, *khdr, *lhdr;
+    uint64_t cap, span;
+    int64_t n, kcap, lmin;
+    int nw;
+} asof_tab_t;
 
-/* An open-addressing table of right classes (-1 empty), each class keyed by its first row's eq cells. */
-typedef struct { int64_t* s; ray_t* hdr; uint64_t cap; } asof_tab_t;
-
-static bool asof_tab_init(asof_tab_t* t, int64_t classes) {
-    if (t->hdr) scratch_free(t->hdr);
-    for (t->cap = 64; t->cap < (uint64_t)classes * 2; t->cap *= 2) {}
-    t->s = (int64_t*)scratch_alloc(&t->hdr, t->cap * sizeof(int64_t));
-    if (t->s) memset(t->s, 0xff, t->cap * sizeof(int64_t));
-    return t->s != NULL;
-}
-
-/* The slot of the nw-word eq key v: its class's, or the empty one v would take. */
-static uint64_t asof_slot(const asof_tab_t* t, ray_t* const* eq, uint8_t n_eq, const int64_t* first,
-                          const int64_t* v, int nw) {
+/* The slot of key v: its own, or the empty one it would take.  One multiply a word: this runs once a right row on
+ * the keys no direct table takes, where ray_hash_i64's two rounds a word were most of the match. */
+static uint64_t asof_slot(const asof_tab_t* t, const int64_t* v) {
     uint64_t h = 0, mask = t->cap - 1;
-    for (int k = 0; k < nw; k++) h = k ? ray_hash_combine(h, ray_hash_i64(v[k])) : ray_hash_i64(v[k]);
-    int64_t w[ASOF_KEY_WORDS];
-    for (h &= mask; t->s[h] >= 0; h = (h + 1) & mask)
-        if (asof_right_key(eq, n_eq, first[t->s[h]], w) == nw && asof_key_eq(v, w, nw)) break;
+    for (int k = 0; k < t->nw; k++) h = (h ^ (uint64_t)v[k]) * 0x9E3779B97F4A7C15ULL;
+    for (h = (h ^ (h >> 32)) & mask; t->s[h] >= 0; h = (h + 1) & mask) {
+        const int64_t* w = t->keys + t->s[h] * t->nw;
+        int k = 0;
+        while (k < t->nw && v[k] == w[k]) k++;
+        if (k == t->nw) break;
+    }
     return h;
 }
 
-static bool asof_tab_index(asof_tab_t* t, ray_t* const* eq, uint8_t n_eq, const int64_t* first, int64_t classes) {
-    if (!asof_tab_init(t, classes)) return false;
-    int64_t v[ASOF_KEY_WORDS];
-    for (int64_t c = 0; c < classes; c++) {
-        int nw = asof_right_key(eq, n_eq, first[c], v);
-        t->s[asof_slot(t, eq, n_eq, first, v, nw)] = c;
-    }
+static bool asof_tab_rehash(asof_tab_t* t, uint64_t cap) {
+    scratch_free(t->hdr);
+    t->cap = cap;
+    t->s = (int64_t*)scratch_alloc(&t->hdr, cap * sizeof(int64_t));
+    if (!t->s) return false;
+    memset(t->s, 0xff, cap * sizeof(int64_t));
+    for (int64_t c = 0; c < t->n; c++) t->s[asof_slot(t, t->keys + c * t->nw)] = c;
     return true;
 }
 
-/* The right rows' classes by hashing their eq cells, for the keys direct grouping does not take (floats, guids,
- * wide ranges); a null-keyed row joins none (UINT32_MAX).  Leaves t indexing the classes. */
-static bool asof_class_hash(ray_t* const* eq, uint8_t n_eq, const uint8_t* r_null, int64_t n, agg_groups_t* g,
-                            asof_tab_t* t) {
-    g->gids = (uint32_t*)ray_alloc_raw((size_t)(n > 0 ? n : 1) * sizeof(uint32_t));
-    g->first_row = (int64_t*)ray_alloc_raw((size_t)(n > 0 ? n : 1) * sizeof(int64_t));
-    if (!g->gids || !g->first_row || !asof_tab_init(t, 0)) return false;
-    int64_t key[2][ASOF_KEY_WORDS], ng = 0;
-    int64_t* v = key[0], *prev = key[1];
-    for (int64_t r = 0; r < n; r++) {
-        g->gids[r] = UINT32_MAX;
-        if (r_null[r]) continue;
-        int nw = asof_right_key(eq, n_eq, r, v);
-        if (r > 0 && g->gids[r - 1] != UINT32_MAX && asof_key_eq(v, prev, nw)) g->gids[r] = g->gids[r - 1];
-        else {
-            uint64_t s = asof_slot(t, eq, n_eq, g->first_row, v, nw);
-            int64_t c = t->s[s];
-            if (c < 0) {
-                g->first_row[ng] = r;
-                if ((uint64_t)(ng + 1) * 2 <= t->cap) t->s[s] = ng;
-                else if (!asof_tab_index(t, eq, n_eq, g->first_row, ng + 1)) return false;
-                c = ng++;
-            }
-            g->gids[r] = (uint32_t)c;
+/* keys' bytes at a capacity of kcap keys, a word over so a key of no words (no eq key) still has a block */
+static size_t asof_tab_bytes(const asof_tab_t* t, int64_t kcap) {
+    return (size_t)(kcap * t->nw + 1) * sizeof(int64_t);
+}
+
+static bool asof_tab_init(asof_tab_t* t, int nw) {
+    *t = (asof_tab_t){ .nw = nw, .kcap = 32 };
+    t->keys = (int64_t*)scratch_alloc(&t->khdr, asof_tab_bytes(t, t->kcap));
+    return t->keys && asof_tab_rehash(t, 64);
+}
+
+static void asof_tab_free(asof_tab_t* t) {
+    scratch_free(t->hdr);
+    scratch_free(t->khdr);
+    scratch_free(t->lhdr);
+}
+
+/* Key v's number, the next one for a key not yet put; -1 on OOM. */
+static int64_t asof_tab_put(asof_tab_t* t, const int64_t* v) {
+    uint64_t h = asof_slot(t, v);
+    if (t->s[h] >= 0) return t->s[h];
+    if (t->n == t->kcap) {
+        int64_t* grown = (int64_t*)scratch_realloc(&t->khdr, asof_tab_bytes(t, t->kcap), asof_tab_bytes(t, t->kcap * 2));
+        if (!grown) return -1;
+        t->keys = grown;
+        t->kcap *= 2;
+    }
+    memcpy(t->keys + t->n * t->nw, v, (size_t)t->nw * sizeof(int64_t));
+    t->s[h] = t->n++;
+    return (uint64_t)t->n * 2 <= t->cap || asof_tab_rehash(t, t->cap * 4) ? t->n - 1 : -1;
+}
+
+/* Build the direct table when the keys' first words (plain ids, the caller's word) span at most `most` of them: a
+ * one-word key's number, else 0 where some key starts with that word, and -1 in the entry past the span for every
+ * word outside it.  Without it the hash answers alone. */
+static void asof_tab_direct(asof_tab_t* t, uint64_t most) {
+    int64_t lmax = t->lmin = t->keys[0];
+    for (int64_t c = 1; c < t->n; c++) {
+        int64_t k = t->keys[c * t->nw];
+        if (k < t->lmin) t->lmin = k;
+        if (k > lmax) lmax = k;
+    }
+    t->span = (uint64_t)lmax - (uint64_t)t->lmin + 1;
+    if (t->span - 1 >= most || t->n >= INT32_MAX) return;
+    t->lut = (int32_t*)scratch_alloc(&t->lhdr, (t->span + 1) * sizeof(int32_t));
+    if (!t->lut) return;
+    memset(t->lut, 0xff, (t->span + 1) * sizeof(int32_t));
+    for (int64_t c = 0; c < t->n; c++)
+        t->lut[(uint64_t)t->keys[c * t->nw] - (uint64_t)t->lmin] = t->nw == 1 ? (int32_t)c : 0;
+}
+
+#define ASOF_BLOCK 1024
+
+/* n rows' cells (rows[i]; row0 + i where rows is NULL) as asof_time_key words: the column's own cells where
+ * consecutive rows of a plain 8-byte lane are asked, else buf filled. */
+static const int64_t* asof_words(ray_t* v, bool as_float, const int64_t* rows, int64_t row0, int64_t n, int64_t* buf) {
+    if (!rows && !as_float && v->type != RAY_ENUM && col_esz(v) == sizeof(int64_t))
+        return (const int64_t*)ray_data(v) + row0;
+    for (int64_t i = 0; i < n; i++) buf[i] = asof_time_key(v, rows ? rows[i] : row0 + i, as_float);
+    return buf;
+}
+
+/* The classes of the same n right rows among the left keys in t, into out: -1 for a null key and for a key no left
+ * row has.  The direct table is asked first, by the first key's words: it answers a one-word key outright, and
+ * spares a longer key the hash wherever no left key starts with that word.  No branch is taken on whether a row is
+ * asked for (the rows left to hash are listed first): on the TAQ day's interleaved syms that branch mispredicted
+ * often enough to double the pass. */
+static void asof_classes(const asof_tab_t* t, ray_t* const* r_eq, uint8_t n_eq, const uint8_t* r_null,
+                         const int64_t* rows, int64_t row0, int64_t n, int32_t* out) {
+    int64_t v[ASOF_KEY_WORDS], wbuf[ASOF_BLOCK];
+    int32_t todo[ASOF_BLOCK];
+    const int32_t* lut = t->lut;
+    uint64_t lmin = (uint64_t)t->lmin, span = t->span;
+    bool hashed = !(lut && t->nw == 1);
+    if (!n_eq) { memset(out, 0, (size_t)n * sizeof(int32_t)); return; }   /* no eq key: the one class holds every row */
+    for (int64_t m; n > 0; n -= m, row0 += m, out += m, rows = rows ? rows + m : NULL) {
+        m = n < ASOF_BLOCK ? n : ASOF_BLOCK;
+        const int64_t* w = lut ? asof_words(r_eq[0], false, rows, row0, m, wbuf) : NULL;
+        for (int64_t i = 0; lut && i < m; i++) {
+            uint64_t u = (uint64_t)w[i] - lmin;
+            out[i] = lut[u < span ? u : span];
         }
-        int64_t* tmp = prev; prev = v; v = tmp;
+        int64_t nh = 0;
+        for (int32_t i = 0; hashed && i < m; i++) {
+            todo[nh] = i;
+            nh += !lut || out[i] >= 0;
+        }
+        for (int64_t h = 0; h < nh; h++) {
+            int32_t i = todo[h];
+            asof_key(r_eq, NULL, NULL, n_eq, rows ? rows[i] : row0 + i, v);
+            out[i] = (int32_t)t->s[asof_slot(t, v)];
+        }
+        for (int64_t i = 0; r_null && i < m; i++) if (r_null[rows ? rows[i] : row0 + i]) out[i] = -1;
     }
-    g->ngroups = ng;
+}
+
+/* The match when both tables ascend in time, in one pass and with nothing laid out: the right rows are walked once
+ * against the left rows, each class remembering its last row (last, a slot per class after a spare one that takes
+ * the rows of no class, so no branch asks which a row is).  False, with match partly written, where a time
+ * descends on either side: the walk reads every right time to know, unless the column is flagged sorted (a sym lane's flag
+ * orders its text, not the ids read here), when it stops with the left rows. */
+static bool asof_merge(const asof_tab_t* t, ray_t* const* r_eq, uint8_t n_eq, const uint8_t* r_null,
+                       ray_t* r_time, bool time_as_float, int64_t right_n,
+                       const int64_t* lt, const int64_t* lc, int64_t left_n, int64_t* last, int64_t* match) {
+    for (int64_t l = 1; l < left_n; l++) if (lt[l] < lt[l - 1]) return false;
+    bool sorted = ray_attr_is_sorted(r_time) && r_time->type != RAY_SYM;
+    int64_t tbuf[ASOF_BLOCK], l = 0, prev = INT64_MIN;
+    int32_t cb[ASOF_BLOCK];
+    for (int64_t c = 0; c <= t->n; c++) last[c] = -1;
+    for (int64_t r0 = 0, n; r0 < right_n && !(l == left_n && sorted); r0 += n) {
+        n = right_n - r0 < ASOF_BLOCK ? right_n - r0 : ASOF_BLOCK;
+        const int64_t* tb = asof_words(r_time, time_as_float, NULL, r0, n, tbuf);
+        if (l < left_n) asof_classes(t, r_eq, n_eq, r_null, NULL, r0, n, cb);
+        int64_t next = l < left_n ? lt[l] : INT64_MAX;                /* the left time the right rows are yet to pass */
+        for (int64_t i = 0; i < n; i++) {
+            if (tb[i] < prev) return false;
+            prev = tb[i];
+            if (prev > next) {
+                for (; l < left_n && lt[l] < prev; l++) match[l] = lc[l] >= 0 ? last[lc[l] + 1] : -1;
+                next = l < left_n ? lt[l] : INT64_MAX;
+            }
+            if (l < left_n) last[cb[i] + 1] = r0 + i;                 /* past the last left row only the order is read */
+        }
+    }
+    for (; l < left_n; l++) match[l] = lc[l] >= 0 ? last[lc[l] + 1] : -1;
     return true;
 }
 
-/* match[l] = the right row left row l joins: of the right rows whose eq keys equal its own, the last in
- * (time, row) order whose time is <= its time; -1 for none, and for a null key on either side (SQL's nulls never
- * match).  The right rows are classed by eq key (direct index where the keys allow, else hashed); only the classes
- * some left row asks for are laid out, in row order — already time order for a right table sorted on time within
- * its keys, sorted here otherwise — and each left row binary-searches its class.  False on OOM. */
+/* A run of candidate right rows: one first key's rows off its column's index, ascending (rows NULL: every right
+ * row), and the class that holds them all (-1: each row is looked up). */
+typedef struct { ray_t* rows; int64_t cls; } asof_seg_t;
+
+/* The index route is taken while the asked keys hold at most one in this many of the right rows, measured on the
+ * TAQ day (9.2M quotes, 10k trades).  A grouped index hands a key's rows out by walking a chain and their cells
+ * sit a cache line apart: it crosses the 11 ms merge near 3%.  Where each key is one run the rows are read in
+ * order and the pass cannot merge (the times restart at every key): the index still won 15 ms to 43 at 24%, the
+ * largest share measured. */
+#define ASOF_IDX_SHARE 32
+#define ASOF_RUN_SHARE 4
+
+/* match[l] = the right row left row l joins, -1 for none: over the right rows whose eq keys equal its own, taken in
+ * row order, the row single-item bin lands on for its time (ray_sorted_bound's upper bound, less one).  A null eq
+ * key on either side matches nothing; a null time is the least time and matches like any other.  The classes are
+ * the LEFT rows' distinct keys, so a right row no left row asks for costs one lookup, and none at all where the
+ * first eq key's index hands out each asked key's rows.  A class whose times ascend has one upper bound, so its
+ * left rows reach it by a merge (asof_merge) or by galloping from the class's last landing.  l_time holds the left
+ * times as asof_time_key words.  False on OOM. */
 static bool asof_match(ray_t* const* l_eq, ray_t* const* r_eq, uint8_t n_eq,
                        const int64_t* const* xlut, const int64_t* xn,
-                       const int64_t* l_time, const uint8_t* l_null, int64_t left_n,
+                       ray_t* l_time, const uint8_t* l_null, int64_t left_n,
                        ray_t* r_time, bool time_as_float, const uint8_t* r_null, int64_t right_n, int64_t* match) {
-    agg_groups_t g = {0};
-    asof_tab_t t = {0};
-    ray_t* lo_hdr = NULL, *ent_hdr = NULL, *need_hdr = NULL;
-    int direct = agg_group_keys_direct((ray_t**)r_eq, n_eq, right_n, &g);
-    bool ok = direct > 0 ? asof_tab_index(&t, r_eq, n_eq, g.first_row, g.ngroups)
-            : direct == 0 && asof_class_hash(r_eq, n_eq, r_null, right_n, &g, &t);
-    int64_t ng = g.ngroups;
-    int64_t* lo = ok ? (int64_t*)scratch_calloc(&lo_hdr, (size_t)(ng + 2) * 3 * sizeof(int64_t)) : NULL;
-    uint8_t* need = ok ? (uint8_t*)scratch_calloc(&need_hdr, (size_t)(ng + 1)) : NULL;
-    ok = ok && lo && need;
-    int64_t* at = ok ? lo + ng + 2 : NULL, *at_t = ok ? at + ng + 2 : NULL;  /* per class: its last probe's landing and time */
-    int64_t key[2][ASOF_KEY_WORDS], pc = -1;
-    int64_t* v = key[0], *prev = key[1];
-    int nw = right_n > 0 ? asof_right_key(r_eq, n_eq, 0, prev) : 0;
-    bool seen = false;
+    asof_tab_t t = {0}, t0 = {0};
+    ray_t* seg_hdr = NULL, *lo_hdr = NULL, *cls_hdr = NULL, *row_hdr = NULL, *tk = NULL;
+    int64_t v[ASOF_KEY_WORDS], ns = 0, nc = 0;
+    const int64_t* lt = (const int64_t*)ray_data(l_time);
+    for (int64_t l = 0; l < left_n; l++) match[l] = -1;
+    if (left_n == 0 || right_n == 0) return true;
+    int nw = asof_key(l_eq, xlut, xn, n_eq, 0, v);
+    if (asof_key(r_eq, NULL, NULL, n_eq, 0, v) != nw) return true;   /* a guid against another lane: no cell of one equals one of the other */
+    bool ok = asof_tab_init(&t, nw);
     for (int64_t l = 0; ok && l < left_n; l++) {
-        match[l] = -1;
-        if (l_null[l]) continue;
-        int lw = 0;
-        for (uint8_t k = 0; k < n_eq; k++) {
-            if (xlut[k]) v[lw++] = asof_eq_lread(l_eq[k], xlut[k], xn[k], l);
-            else lw += asof_cell(l_eq[k], l, v + lw);
-        }
-        if (lw != nw) continue;                    /* a guid against another lane: no cell of one equals one of the other */
-        if (!seen || !asof_key_eq(v, prev, nw)) {
-            pc = t.s[asof_slot(&t, r_eq, n_eq, g.first_row, v, nw)];
-            seen = true;
-            int64_t* tmp = prev; prev = v; v = tmp;
-        }
-        match[l] = pc;
-        if (pc >= 0) need[pc] = 1;
+        if (l_null && l_null[l]) continue;
+        asof_key(l_eq, xlut, xn, n_eq, l, v);
+        ok = (match[l] = asof_tab_put(&t, v)) >= 0;
     }
-    /* Branch-free layout: a null-keyed row goes to class ng, and a class no left row needs writes to one spare entry. */
-    for (int64_t r = 0; ok && r < right_n; r++) {
-        uint32_t c = r_null[r] ? (uint32_t)ng : g.gids[r];
-        g.gids[r] = c;
-        lo[c + 1] += need[c];
+    int64_t ng = t.n;
+    if (ok && ng == 0) { asof_tab_free(&t); return true; }
+    asof_seg_t* seg = ok ? (asof_seg_t*)scratch_alloc(&seg_hdr, (size_t)(ng + 1) * sizeof(asof_seg_t)) : NULL;
+    /* per class: its layout start (two spare); its cursor, then its last landing or, where its times do not ascend,
+     * where bin starts; that landing's time; whether its times ascend; then each left row's class, match itself
+     * taking the answers */
+    int64_t* lo = ok ? (int64_t*)scratch_calloc(&lo_hdr, (size_t)((ng + 2) * 4 + left_n) * sizeof(int64_t)) : NULL;
+    ok = ok && seg && lo;
+    int64_t* at = ok ? lo + ng + 2 : NULL, *at_t = ok ? at + ng + 2 : NULL, *asc = ok ? at_t + ng + 2 : NULL;
+    int64_t* lc = ok ? asc + ng + 2 : NULL;
+    if (ok) memcpy(lc, match, (size_t)left_n * sizeof(int64_t));
+    bool word0 = n_eq && asof_word_lane(l_eq[0]->type) && asof_word_lane(r_eq[0]->type);
+    bool idx = ok && word0 && ray_index_has(r_eq[0]);
+    if (idx) {
+        ray_idx_consults[IDX_SITE_ASOF]++;
+        idx = n_eq == 1 || asof_tab_init(&t0, 1);                     /* classes sharing a first key share its rows */
+        for (int64_t c = 0; idx && n_eq > 1 && c < ng; c++) idx = asof_tab_put(&t0, t.keys + c * nw) >= 0;
+        const asof_tab_t* first = n_eq == 1 ? &t : &t0;
+        for (int64_t k = 0; idx && k < first->n; k++) {
+            int64_t m = ray_index_key_count(r_eq[0], first->keys[k]);
+            idx = m >= 0 && (nc += m) <= right_n / (ray_index_runs(r_eq[0]) ? ASOF_RUN_SHARE : ASOF_IDX_SHARE);
+        }
+        nc = 0;
+        for (int64_t k = 0; idx && k < first->n; k++) {
+            int64_t head = ray_index_find_row(r_eq[0], first->keys[k]);
+            ray_t* rows = head >= 0 ? ray_index_group_rows(r_eq[0], head) : NULL;
+            idx = head == -1 || rows;
+            if (rows) { seg[ns++] = (asof_seg_t){ rows, n_eq == 1 ? k : -1 }; nc += rows->len; }
+        }
+        ray_idx_hits[IDX_SITE_ASOF] += idx;
+        while (!idx && ns > 0) ray_release(seg[--ns].rows);
     }
-    for (int64_t c = 0; ok && c < ng; c++) lo[c + 1] += lo[c];
-    int64_t ne = ok ? lo[ng] : 0;
-    asof_ent_t* ent = ok ? (asof_ent_t*)scratch_alloc(&ent_hdr, (size_t)(ne + 1) * sizeof(asof_ent_t)) : NULL;
-    if (ent) {
-        for (int64_t c = 0; c <= ng; c++) at[c] = c < ng && need[c] ? lo[c] : ne;
-        for (int64_t r = 0; r < right_n; r++) {
-            uint32_t c = g.gids[r];
-            ent[at[c]] = (asof_ent_t){ asof_time_key(r_time, r, time_as_float), r };
-            at[c] += need[c];
+    if (ok && !idx) { seg[0] = (asof_seg_t){ NULL, n_eq ? -1 : 0 }; ns = 1; nc = right_n; }
+    if (ok && word0 && (!idx || n_eq > 1)) asof_tab_direct(&t, (uint64_t)left_n + (uint64_t)right_n + 65536);
+    bool done = ok && !idx
+             && asof_merge(&t, r_eq, n_eq, r_null, r_time, time_as_float, right_n, lt, lc, left_n, at, match);
+    int32_t* cls = ok && !done ? (int32_t*)scratch_alloc(&cls_hdr, (size_t)(nc + 1) * sizeof(int32_t)) : NULL;
+    ok = ok && (done || (cls && ng < INT32_MAX));
+    /* Branch-free layout: a null-keyed row and a row no class holds go to class ng, which writes to one spare entry. */
+    for (int64_t s = 0, ci = 0, m; ok && !done && s < ns; s++, ci += m) {
+        const int64_t* rd = seg[s].rows ? (const int64_t*)ray_data(seg[s].rows) : NULL;
+        m = rd ? seg[s].rows->len : right_n;
+        if (seg[s].cls < 0) asof_classes(&t, r_eq, n_eq, r_null, rd, 0, m, cls + ci);
+        else for (int64_t i = 0; i < m; i++) cls[ci + i] = r_null && r_null[rd ? rd[i] : i] ? -1 : (int32_t)seg[s].cls;
+    }
+    for (int64_t ci = 0; ok && !done && ci < nc; ci++) {
+        cls[ci] = cls[ci] < 0 ? (int32_t)ng : cls[ci];
+        lo[cls[ci] + 1]++;
+    }
+    for (int64_t c = 0; ok && !done && c < ng; c++) lo[c + 1] += lo[c];
+    int64_t ne = ok && !done ? lo[ng] : 0;
+    int64_t* er = ok && !done ? (int64_t*)scratch_alloc(&row_hdr, (size_t)(ne + 1) * sizeof(int64_t)) : NULL;
+    if (ok && !done) tk = ray_vec_new(RAY_I64, ne + 1);
+    ok = ok && (done || (er && tk && !RAY_IS_ERR(tk)));
+    if (ok && !done) {
+        int64_t* et = (int64_t*)ray_data(tk), tbuf[ASOF_BLOCK];
+        tk->len = ne;
+        for (int64_t c = 0; c <= ng; c++) at[c] = c < ng ? lo[c] : ne;
+        for (int64_t s = 0, ci = 0; s < ns; s++) {
+            const int64_t* rd = seg[s].rows ? (const int64_t*)ray_data(seg[s].rows) : NULL;
+            for (int64_t i0 = 0, n, m = rd ? seg[s].rows->len : right_n; i0 < m; i0 += n) {
+                n = m - i0 < ASOF_BLOCK ? m - i0 : ASOF_BLOCK;
+                const int64_t* tb = asof_words(r_time, time_as_float, rd ? rd + i0 : NULL, i0, n, tbuf);
+                for (int64_t i = 0; i < n; i++, ci++) {
+                    int64_t c = cls[ci];
+                    et[at[c]] = tb[i];
+                    er[at[c]] = rd ? rd[i0 + i] : i0 + i;
+                    at[c] += c < ng;
+                }
+            }
         }
         for (int64_t c = 0; c < ng; c++) {
-            asof_ent_t* e = ent + lo[c];
-            int64_t m = lo[c + 1] - lo[c];
-            for (int64_t i = 1; i < m; i++)
-                if (e[i].t < e[i - 1].t) { qsort(e, (size_t)m, sizeof *e, asof_ent_cmp); break; }
+            asc[c] = 1;
+            for (int64_t i = lo[c] + 1; asc[c] && i < lo[c + 1]; i++) asc[c] = et[i] >= et[i - 1];
             at[c] = lo[c];
             at_t[c] = INT64_MIN;
+            if (asc[c] || !time_as_float) continue;
+            /* bin on a float lane (q_search.c bin_lane_search): the NaN prefix, found by bisection, is below every
+             * number, and a NaN past it is below none, so it takes the greatest word */
+            for (int64_t b = lo[c + 1]; at[c] < b;) {
+                int64_t mid = at[c] + (b - at[c]) / 2;
+                if (et[mid] == INT64_MIN) at[c] = mid + 1; else b = mid;
+            }
+            for (int64_t i = at[c]; i < lo[c + 1]; i++) if (et[i] == INT64_MIN) et[i] = INT64_MAX;
         }
         for (int64_t l = 0; l < left_n; l++) {
-            int64_t c = match[l];
+            int64_t c = lc[l];
             if (c < 0) continue;
-            /* a left table sorted on time walks each class forward: gallop from its last landing, then bisect */
-            int64_t a = l_time[l] >= at_t[c] ? at[c] : lo[c], b = lo[c + 1];
-            int64_t step = 1;
-            for (; a + step <= b && ent[a + step - 1].t <= l_time[l]; step *= 2) a += step;
-            if (a + step <= b) b = a + step - 1;
-            while (a < b) {
-                int64_t mid = a + (b - a) / 2;
-                if (ent[mid].t <= l_time[l]) a = mid + 1; else b = mid;
+            int64_t a, b = lo[c + 1];
+            if (!asc[c]) a = lt[l] == INT64_MIN && time_as_float ? at[c] : ray_sorted_bound(tk, at[c], b, l_time, l, 1);
+            else {
+                /* a left table sorted on time walks each class forward: gallop from its last landing, then bisect */
+                a = lt[l] >= at_t[c] ? at[c] : lo[c];
+                int64_t step = 1;
+                for (; a + step <= b && et[a + step - 1] <= lt[l]; step *= 2) a += step;
+                if (a + step <= b) b = a + step - 1;
+                while (a < b) {
+                    int64_t mid = a + (b - a) / 2;
+                    if (et[mid] <= lt[l]) a = mid + 1; else b = mid;
+                }
+                at[c] = a;
+                at_t[c] = lt[l];
             }
-            match[l] = a > lo[c] ? ent[a - 1].row : -1;
-            at[c] = a;
-            at_t[c] = l_time[l];
+            match[l] = a > lo[c] ? er[a - 1] : -1;
         }
     }
-    agg_groups_free(&g);
-    if (t.hdr) scratch_free(t.hdr);
+    while (ns > 0) if (seg[--ns].rows) ray_release(seg[ns].rows);
+    if (tk && RAY_IS_ERR(tk)) ray_error_free(tk);
+    else if (tk) ray_release(tk);
+    asof_tab_free(&t);
+    asof_tab_free(&t0);
+    scratch_free(seg_hdr);
     scratch_free(lo_hdr);
-    scratch_free(need_hdr);
-    scratch_free(ent_hdr);
-    return ent != NULL;
+    scratch_free(cls_hdr);
+    scratch_free(row_hdr);
+    return ok;
 }
 
-ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
-                               ray_t* left_table, ray_t* right_table) {
-    ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
-
-    uint8_t n_eq      = ext->asof.n_eq_keys;
-    uint8_t join_type = ext->asof.join_type;
-
+ray_t* ray_asof_rows(ray_t* left_table, ray_t* right_table, const int64_t* eq_syms, uint8_t n_eq, int64_t time_sym) {
     int64_t left_n  = ray_table_nrows(left_table);
     int64_t right_n = ray_table_nrows(right_table);
 
-    /* Resolve time key */
-    ray_op_ext_t* time_ext = find_ext(g, ext->asof.time_key);
-    if (!time_ext || time_ext->base.opcode != OP_SCAN)
-        return ray_error("nyi", NULL);
-    int64_t time_sym = time_ext->sym;
-
-    /* Resolve equality keys */
-    int64_t eq_syms[256];
-    for (uint8_t k = 0; k < n_eq; k++) {
-        ray_op_ext_t* ek = find_ext(g, ext->asof.eq_keys[k]);
-        if (!ek || ek->base.opcode != OP_SCAN)
-            return ray_error("nyi", NULL);
-        eq_syms[k] = ek->sym;
-    }
-
     /* Get time vectors — use int64 representation for comparison.
      * TIME uses 4-byte i32 (ms), TIMESTAMP uses 8-byte i64 (ns).
-     * The left side expands to an i64 array; a right row is read as it is laid out. */
+     * The left side expands to an i64 vector; a right row is read as it is laid out. */
     ray_t* lt_time_vec = ray_table_get_col(left_table, time_sym);
     ray_t* rt_time_vec = ray_table_get_col(right_table, time_sym);
     if (!lt_time_vec || !rt_time_vec) return ray_error("schema", NULL);
@@ -1977,23 +2119,21 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
     bool time_as_float = float_family(lt_time_vec->type)
                       || float_family(rt_time_vec->type);
 
-    ray_t* lt_time_hdr = NULL;
-    int64_t* lt_time = (int64_t*)scratch_alloc(&lt_time_hdr, (size_t)left_n * sizeof(int64_t));
-    if (!lt_time && left_n > 0) return ray_error("oom", NULL);
-    for (int64_t i = 0; i < left_n; i++) lt_time[i] = asof_time_key(lt_time_vec, i, time_as_float);
-
-    /* Get eq key vectors — stored as ray_t* for type-safe access */
     ray_t* lt_eq[256], *rt_eq[256];
     for (uint8_t k = 0; k < n_eq; k++) {
-        ray_t* lv = ray_table_get_col(left_table, eq_syms[k]);
-        ray_t* rv = ray_table_get_col(right_table, eq_syms[k]);
-        if (!lv || !rv) {
-            if (lt_time_hdr) scratch_free(lt_time_hdr);
-            return ray_error("schema", NULL);
-        }
-        lt_eq[k] = lv;
-        rt_eq[k] = rv;
+        lt_eq[k] = ray_table_get_col(left_table, eq_syms[k]);
+        rt_eq[k] = ray_table_get_col(right_table, eq_syms[k]);
+        if (!lt_eq[k] || !rt_eq[k]) return ray_error("schema", NULL);
     }
+
+    ray_t* lt_time = ray_vec_new(RAY_I64, left_n);
+    if (RAY_IS_ERR(lt_time)) return lt_time;
+    ray_t* out = ray_vec_new(RAY_I64, left_n);
+    if (RAY_IS_ERR(out)) { ray_release(lt_time); return out; }
+    lt_time->len = out->len = left_n;
+    for (int64_t i = 0; i < left_n; i++)
+        ((int64_t*)ray_data(lt_time))[i] = asof_time_key(lt_time_vec, i, time_as_float);
+    bool ok = true;
 
     /* Cross-domain SYM eq keys: per-key LEFT→RIGHT position translation
      * tables, built sequentially HERE — one pass over the LEFT
@@ -2023,13 +2163,10 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
         int64_t* blk = NULL;
         if (xtotal > 0) {
             blk = (int64_t*)scratch_alloc(&eq_xl_hdr, xtotal * sizeof(int64_t));
-            if (!blk) {
-                if (lt_time_hdr) scratch_free(lt_time_hdr);
-                return ray_error("oom", NULL);
-            }
+            ok = blk != NULL;
         }
         size_t xoff = 0;
-        for (uint8_t k = 0; k < n_eq; k++) {
+        for (uint8_t k = 0; ok && k < n_eq; k++) {
             if (xcnt[k] < 0) continue;       /* raw reads */
             if (xcnt[k] == 0) {              /* empty left vocabulary */
                 eq_xlut[k] = g_asof_empty_xlut;
@@ -2050,52 +2187,68 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
         }
     }
 
-    /* Precompute per-row "any key is null" bitsets.  Null-keyed rows must
-     * not match — left rows fall through to the left-outer null fill,
-     * right rows join no class (asof_match).  SQL-style
-     * NULLs-never-match semantics. */
-    ray_t* lt_null_hdr = NULL, *rt_null_hdr = NULL;
-    uint8_t* lt_null = left_n > 0
-        ? (uint8_t*)scratch_alloc(&lt_null_hdr, (size_t)left_n)
-        : NULL;
-    uint8_t* rt_null = right_n > 0
-        ? (uint8_t*)scratch_alloc(&rt_null_hdr, (size_t)right_n)
-        : NULL;
-    if ((!lt_null && left_n > 0) || (!rt_null && right_n > 0)) {
-        if (lt_null_hdr) scratch_free(lt_null_hdr);
-        if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (eq_xl_hdr) scratch_free(eq_xl_hdr);
-        return ray_error("oom", NULL);
-    }
-    if (left_n > 0) memset(lt_null, 0, (size_t)left_n);
-    if (right_n > 0) memset(rt_null, 0, (size_t)right_n);
-    if (lt_time_vec->attrs & RAY_ATTR_HAS_NULLS)
-        for (int64_t i = 0; i < left_n; i++)
-            if (ray_vec_is_null(lt_time_vec, i)) lt_null[i] = 1;
-    if (rt_time_vec->attrs & RAY_ATTR_HAS_NULLS)
-        for (int64_t i = 0; i < right_n; i++)
-            if (ray_vec_is_null(rt_time_vec, i)) rt_null[i] = 1;
+    /* Per-row "an eq key is null" masks, NULL where no key column on that side
+     * flags nulls.  Null-keyed rows must not match — left rows fall through to
+     * the left-outer null fill, right rows join no class (asof_match).
+     * SQL-style NULLs-never-match semantics.  A null TIME is no such row: it
+     * is the least time and matches like any other. */
+    bool l_nulls = false, r_nulls = false;
     for (uint8_t k = 0; k < n_eq; k++) {
-        if (lt_eq[k]->attrs & RAY_ATTR_HAS_NULLS)
+        l_nulls |= left_n > 0 && (lt_eq[k]->attrs & RAY_ATTR_HAS_NULLS);
+        r_nulls |= right_n > 0 && (rt_eq[k]->attrs & RAY_ATTR_HAS_NULLS);
+    }
+    ray_t* lt_null_hdr = NULL, *rt_null_hdr = NULL;
+    uint8_t* lt_null = ok && l_nulls ? (uint8_t*)scratch_calloc(&lt_null_hdr, (size_t)left_n) : NULL;
+    uint8_t* rt_null = ok && r_nulls ? (uint8_t*)scratch_calloc(&rt_null_hdr, (size_t)right_n) : NULL;
+    ok = ok && (!l_nulls || lt_null) && (!r_nulls || rt_null);
+    for (uint8_t k = 0; ok && k < n_eq; k++) {
+        if (lt_null && (lt_eq[k]->attrs & RAY_ATTR_HAS_NULLS))
             for (int64_t i = 0; i < left_n; i++)
                 if (ray_vec_is_null(lt_eq[k], i)) lt_null[i] = 1;
-        if (rt_eq[k]->attrs & RAY_ATTR_HAS_NULLS)
+        if (rt_null && (rt_eq[k]->attrs & RAY_ATTR_HAS_NULLS))
             for (int64_t i = 0; i < right_n; i++)
                 if (ray_vec_is_null(rt_eq[k], i)) rt_null[i] = 1;
     }
 
-    ray_t* mo_hdr = NULL;
-    int64_t* match_orig = (int64_t*)scratch_alloc(&mo_hdr, (size_t)(left_n + 1) * sizeof(int64_t));
-    if (!match_orig || !asof_match(lt_eq, rt_eq, n_eq, eq_xlut, eq_xn, lt_time, lt_null, left_n,
-                                   rt_time_vec, time_as_float, rt_null, right_n, match_orig)) {
-        scratch_free(mo_hdr);
-        if (lt_null_hdr) scratch_free(lt_null_hdr);
-        if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (eq_xl_hdr) scratch_free(eq_xl_hdr);
-        return ray_error("oom", NULL);
+    ok = ok && asof_match(lt_eq, rt_eq, n_eq, eq_xlut, eq_xn, lt_time, lt_null, left_n,
+                          rt_time_vec, time_as_float, rt_null, right_n, (int64_t*)ray_data(out));
+    scratch_free(lt_null_hdr);
+    scratch_free(rt_null_hdr);
+    scratch_free(eq_xl_hdr);
+    ray_release(lt_time);
+    if (ok) return out;
+    ray_release(out);
+    return ray_error("oom", NULL);
+}
+
+ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
+                               ray_t* left_table, ray_t* right_table) {
+    ray_op_ext_t* ext = find_ext(g, op->id);
+    if (!ext) return ray_error("nyi", NULL);
+
+    uint8_t n_eq      = ext->asof.n_eq_keys;
+    uint8_t join_type = ext->asof.join_type;
+
+    int64_t left_n  = ray_table_nrows(left_table);
+
+    /* Resolve time key */
+    ray_op_ext_t* time_ext = find_ext(g, ext->asof.time_key);
+    if (!time_ext || time_ext->base.opcode != OP_SCAN)
+        return ray_error("nyi", NULL);
+    int64_t time_sym = time_ext->sym;
+
+    /* Resolve equality keys */
+    int64_t eq_syms[256];
+    for (uint8_t k = 0; k < n_eq; k++) {
+        ray_op_ext_t* ek = find_ext(g, ext->asof.eq_keys[k]);
+        if (!ek || ek->base.opcode != OP_SCAN)
+            return ray_error("nyi", NULL);
+        eq_syms[k] = ek->sym;
     }
+
+    ray_t* rows = ray_asof_rows(left_table, right_table, eq_syms, n_eq, time_sym);
+    if (RAY_IS_ERR(rows)) return rows;
+    const int64_t* match_orig = (const int64_t*)ray_data(rows);
 
     /* Count output rows */
     int64_t out_n = 0;
@@ -2137,11 +2290,7 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
     if (out_n > 0 && (!lidx || !ridx)) {
         if (lidx_hdr) scratch_free(lidx_hdr);
         if (ridx_hdr) scratch_free(ridx_hdr);
-        scratch_free(mo_hdr);
-        if (lt_null_hdr) scratch_free(lt_null_hdr);
-        if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (eq_xl_hdr) scratch_free(eq_xl_hdr);
+        ray_release(rows);
         return ray_error("oom", NULL);
     }
     {
@@ -2217,11 +2366,7 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
 
     if (lidx_hdr) scratch_free(lidx_hdr);
     if (ridx_hdr) scratch_free(ridx_hdr);
-    scratch_free(mo_hdr);
-    if (lt_null_hdr) scratch_free(lt_null_hdr);
-    if (rt_null_hdr) scratch_free(rt_null_hdr);
-    if (lt_time_hdr) scratch_free(lt_time_hdr);
-    if (eq_xl_hdr) scratch_free(eq_xl_hdr);
+    ray_release(rows);
     return out;
 }
 

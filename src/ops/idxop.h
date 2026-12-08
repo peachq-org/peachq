@@ -218,7 +218,7 @@ static inline uint64_t ray_index_hash_mask(const ray_index_t* ix) {
 typedef enum {
     IDX_SITE_FILTER_ZONE = 0, IDX_SITE_FILTER_BLOOM, IDX_SITE_FILTER_HASH,
     IDX_SITE_FILTER_RANGE, IDX_SITE_IN, IDX_SITE_FIND, IDX_SITE_SORT,
-    IDX_SITE_DISTINCT, IDX_SITE__N
+    IDX_SITE_DISTINCT, IDX_SITE_ASOF, IDX_SITE__N
 } idx_site_t;
 extern uint64_t ray_idx_consults[IDX_SITE__N];
 extern uint64_t ray_idx_hits[IDX_SITE__N];
@@ -309,6 +309,14 @@ static inline bool ray_index_has(const ray_t* v) {
 static inline ray_idx_kind_t ray_index_kind(const ray_t* v) {
     if (!ray_index_has(v)) return RAY_IDX_NONE;
     return (ray_idx_kind_t)ray_index_payload(v->index)->kind;
+}
+
+/* True where the attached index holds each key's rows as one contiguous run (PART, and CODES but its GROUPED
+ * layout), so reading a key's rows is a sequential read. */
+static inline bool ray_index_runs(const ray_t* v) {
+    if (!ray_index_has(v)) return false;
+    const ray_index_t* ix = ray_index_payload(v->index);
+    return ix->kind == RAY_IDX_PART || (ix->kind == RAY_IDX_CODES && ix->u.codes.layout != RAY_CODES_GROUPED);
 }
 
 /* --- Semantic attribute markers (see mem/heap.h: RAY_ATTR_SORTED) --- */
@@ -428,6 +436,9 @@ int64_t ray_index_find_row(ray_t* col, int64_t key);
 bool   ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key);
 ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key, int64_t limit);
 int    ray_index_has_key(ray_t* col, int64_t key);
+/* How many rows carry key (atom_key's), told without listing them: -2 where the kind would have to walk them (HASH),
+ * and where group_rows would decline the column. */
+int64_t ray_index_key_count(ray_t* col, int64_t key);
 
 /* Probe a same-type vector through an attached index. The caller owns a
  * result vector of keys->len rows, I64 for first match (NULL_I64 on miss)
