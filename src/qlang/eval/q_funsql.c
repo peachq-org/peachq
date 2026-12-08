@@ -685,7 +685,7 @@ static ray_t* bang_unique(ray_t* names, ray_t* vals) {
     if (!out) return q_bang(names, vals);
     for (int64_t i = 0; i < n && !RAY_IS_ERR(out); i++) {
         int64_t id = ray_read_sym(ray_data(names), i, RAY_SYM, names->attrs);
-        id = q_name_dedup(id, (const int64_t*)ray_data(out), i, 0);
+        id = q_name_dedup(id, (const int64_t*)ray_data(out), i);
         out = ray_vec_append(out, &id);
     }
     if (RAY_IS_ERR(out)) return out;

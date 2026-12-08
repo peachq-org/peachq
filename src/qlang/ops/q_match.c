@@ -87,7 +87,8 @@ static int match_f64(int tol, double x, double y) {
  * compare equal (`0n~0n` is 1b — non-finites canonicalize to one payload).
  * Unhandled types conservatively mismatch (kdb ~ never errors). */
 static int match_rec(int tol, ray_t* a, ray_t* b) {
-    if (a == b) return 1;
+    /* the hole is a generic null: `(::)~/:1_value {x+y}[;1]` is 10b (kx-auth init.q:337) */
+    if (a == b || (Q_IS_GENERIC_NULL(a) && Q_IS_GENERIC_NULL(b))) return 1;
     if (!a || !b) return 0;
     /* an enum against a non-enum: `~` is type-strict (ref/match.md:30-34); Find's flavour meets the enum by its value
      * image.  An allocation error answers mismatch. */

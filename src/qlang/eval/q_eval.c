@@ -1565,7 +1565,7 @@ ray_t* q_eval(ray_t* node) {
             ray_t* parts[2] = { RAY_NULL_OBJ, argv[0] };
             ret = q_eval_apply_value(q_registry_compose_value(), parts, 2);
         } else {
-            ret = q_eval_apply(fv, row, argv, nap);
+            ret = q_eval_apply_written(fv, row, argv, nap);
         }
 applied:
         release_args(argv, argc);

@@ -323,11 +323,25 @@ int64_t q_registry_name_sanitize(int64_t sym_id) {
     return out;
 }
 
-int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous,
-                     int check_reserved) {
-    int64_t base = sym_id;
-    if (check_reserved && q_registry_is_reserved(base))
-        base = name_append_suffix(base, 1);
+void q_registry_names_id(int64_t* nm, int64_t n) {
+    int64_t row = ray_sym_intern_runtime("i", 1);
+    for (int64_t i = 0; i < n; i++) {
+        nm[i] = q_registry_name_sanitize(nm[i]);
+        if (q_registry_is_reserved(nm[i]) || nm[i] == row) nm[i] = name_append_suffix(nm[i], 1);
+    }
+    for (int moved = 1; moved;) {
+        moved = 0;
+        for (int64_t i = n - 1; i > 0; i--) {   /* last first: the names before i are still this pass's */
+            int64_t k = 0;
+            for (int64_t j = 0; j < i; j++) k += nm[j] == nm[i];
+            int64_t was = nm[i];
+            if (k) nm[i] = name_append_suffix(was, k);
+            moved |= nm[i] != was;   /* a pass that renames nothing is the last */
+        }
+    }
+}
+
+int64_t q_name_dedup(int64_t base, const int64_t* previous, int64_t n_previous) {
     if (!name_prev_contains(previous, n_previous, base)) return base;
     for (int64_t i = 1; i < INT64_MAX; i++) {
         int64_t cand = name_append_suffix(base, i);

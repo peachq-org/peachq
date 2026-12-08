@@ -953,7 +953,7 @@ static ray_t *table_lit_dict(ray_t *defs, int project) {
             ray_retain(ex);
         } else {
             nm = qsql_derive_alias(d);
-            nm = q_name_dedup(nm < 0 ? id_x : nm, (int64_t *)ray_data(keys), i, 0);
+            nm = q_name_dedup(nm < 0 ? id_x : nm, (int64_t *)ray_data(keys), i);
             ex = alias_unbind(d);
         }
         keys = ray_vec_append(keys, &nm);
@@ -2089,7 +2089,7 @@ static ray_t *qsql_alias_dedup(int64_t id, ray_t **aliases, int na) {
     int64_t used[QSQL_MAXCOLS];
     for (int j = 0; j < na; j++) used[j] = aliases[j]->i64;
     if (id < 0) id = ray_sym_intern_runtime("x", 1);
-    return symlit_id(q_name_dedup(id, used, na, 0));
+    return symlit_id(q_name_dedup(id, used, na));
 }
 
 /* A phrase list's columns: an alias phrase keys on its written name (*named

@@ -249,8 +249,8 @@ static int sys_exit_refused(void) { return ray_eval_get_restricted() && ray_ipc_
  * verb is a silent null — the runner survives corpus `exit 0` rows. */
 ray_t* q_exit_wrap(ray_t* x) {
     if (sys_exit_refused()) return q_err(QE_ACCESS);
-    if (!q_type_is_int_atom(x) || RAY_ATOM_IS_NULL(x)) return q_err(QE_TYPE);
-    q_sys_exit((int)q_type_iatom_val(x));
+    if (!(q_type_is_int_atom(x) || q_type_is_bool(x)) || RAY_ATOM_IS_NULL(x)) return q_err(QE_TYPE);
+    q_sys_exit((int)q_type_as_i64(x));
     ray_retain(RAY_NULL_OBJ);
     return RAY_NULL_OBJ;
 }
