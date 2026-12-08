@@ -1455,10 +1455,11 @@ static int part_run(ray_t* col, const ray_index_t* ix, int64_t key, int64_t* lo,
     return 1;
 }
 
-/* The ascending rows of m disjoint runs (lo/hi pairs, sorted by lo) as a rowsel. */
-static ray_t* part_rowsel(int64_t n, const int64_t* runs, int64_t m) {
+/* The ascending rows of m disjoint runs (lo/hi pairs, sorted by lo) as a rowsel; NULL past limit rows. */
+static ray_t* part_rowsel(int64_t n, const int64_t* runs, int64_t m, int64_t limit) {
     int64_t total = 0;
     for (int64_t j = 0; j < m; j++) total += runs[2 * j + 1] - runs[2 * j];
+    if (total > limit) return NULL;
     if (total == 0) return rowsel_from_sorted_ids(n, NULL, 0);
     ray_t* buf = ray_alloc(total * (int64_t)sizeof(int64_t));
     if (!buf) return NULL;
@@ -1470,15 +1471,15 @@ static ray_t* part_rowsel(int64_t n, const int64_t* runs, int64_t m) {
     return block;
 }
 
-static ray_t* part_eq_rowsel(ray_t* col, const ray_index_t* ix, int64_t key) {
+static ray_t* part_eq_rowsel(ray_t* col, const ray_index_t* ix, int64_t key, int64_t limit) {
     int64_t run[2];
     int r = part_run(col, ix, key, &run[0], &run[1]);
-    return r < 0 ? NULL : part_rowsel(col->len, run, r);
+    return r < 0 ? NULL : part_rowsel(col->len, run, r, limit);
 }
 
 /* The set is of the column's own type — a narrower one's null is another bit pattern, the scan's to widen — or an
  * enum's positions as the plain longs its caller resolved (this layer cannot see a domain). */
-static ray_t* part_in_rowsel(ray_t* col, const ray_index_t* ix, ray_t* set_vec) {
+static ray_t* part_in_rowsel(ray_t* col, const ray_index_t* ix, ray_t* set_vec, int64_t limit) {
     if (!set_vec || RAY_IS_ERR(set_vec) || ray_is_atom(set_vec)) return NULL;
     if (set_vec->type != col->type && !(col->type == RAY_ENUM && set_vec->type == RAY_I64)) return NULL;
     ray_t* buf = ray_alloc((set_vec->len > 0 ? set_vec->len : 1) * 2 * (int64_t)sizeof(int64_t));
@@ -1495,13 +1496,14 @@ static ray_t* part_in_rowsel(ray_t* col, const ray_index_t* ix, ray_t* set_vec) 
     int64_t u = 0;
     for (int64_t j = 0; j < m; j++)                   /* a key the set repeats names its run once */
         if (u == 0 || runs[2 * j] != runs[2 * u - 2]) { runs[2 * u] = runs[2 * j]; runs[2 * u + 1] = runs[2 * j + 1]; u++; }
-    ray_t* block = part_rowsel(col->len, runs, u);
+    ray_t* block = part_rowsel(col->len, runs, u, limit);
     ray_release(buf);
     return block;
 }
 
-/* The rows equal to `key`, the column's word (ray_index_atom_key's output; an integer VALUE on the int lanes). */
-static ray_t* hash_eq_rowsel(ray_t* col, int64_t key) {
+/* The rows equal to `key`, the column's word (ray_index_atom_key's output; an integer VALUE on the int lanes); NULL
+ * once the chain passes limit matches. */
+static ray_t* hash_eq_rowsel(ray_t* col, int64_t key, int64_t limit) {
     /* Sanity precheck — idx_fresh validates parted/nulls/kind/staleness;
      * hash_probe_setup also validates key-range, elem-size, and
      * payload pointers, so these checks are complementary. */
@@ -1545,6 +1547,7 @@ static ray_t* hash_eq_rowsel(ray_t* col, int64_t key) {
                 mcap = new_cap;
             }
             matches[mcnt++] = rid;
+            if (mcnt > limit) { ray_release(match_hdr); return NULL; }
         }
         rid = chn[rid] - 1;
     }
@@ -1577,7 +1580,7 @@ static int cmp_u64_plain(const void* a, const void* b) {
 
 static int cmp_guid16(const void* a, const void* b) { return memcmp(a, b, 16); }
 
-static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec);
+static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit);
 
 /* Element i of a probe set as the column's word; false when it can meet no row. */
 static bool set_elem_word(const uint8_t* sb, int8_t st, int64_t i, int8_t col_t, uint64_t* w) {
@@ -1597,10 +1600,10 @@ static bool set_elem_word(const uint8_t* sb, int8_t st, int64_t i, int8_t col_t,
     return true;
 }
 
-ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
+ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit) {
     ray_index_t* px = part_block(col);
-    if (px) return part_in_rowsel(col, px, set_vec);
-    if (idx_fresh(col, RAY_IDX_CODES)) return codes_in_rowsel(col, set_vec);
+    if (px) return part_in_rowsel(col, px, set_vec, limit);
+    if (idx_fresh(col, RAY_IDX_CODES)) return codes_in_rowsel(col, set_vec, limit);
     /* Gate: numeric column with fresh hash index, no nulls; a numeric non-atom set that meets its type. */
     if (!idx_fresh_nonull(col, RAY_IDX_HASH)) return NULL;
     if (!set_vec || RAY_IS_ERR(set_vec) || ray_is_atom(set_vec)) return NULL;
@@ -1669,12 +1672,6 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
     if (!match_hdr) { ray_release(set_hdr); return NULL; }
     int64_t* matches = (int64_t*)ray_data(match_hdr);
 
-    /* Selectivity guard threshold: if total collected > n/4, abandon
-     * (rowsel build + sort overhead approaches scan cost at that point).
-     * For small tables (n <= 64) the guard never fires — the overhead is
-     * trivial regardless of selectivity. */
-    int64_t guard = (n > 64) ? n / 4 : n;
-
     for (int64_t si = 0; si < set_len; si++) {
         const uint8_t* g = guid ? (const uint8_t*)set_scratch + si * 16 : NULL;
         uint64_t kw = guid ? numeric_key_word(g, t, 0) : set_scratch[si];
@@ -1700,8 +1697,7 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec) {
                     mcap      = new_cap;
                 }
                 matches[mcnt++] = rid;
-                /* Selectivity guard: abandon if too many matches. */
-                if (mcnt > guard) {
+                if (mcnt > limit) {
                     ray_release(match_hdr);
                     ray_release(set_hdr);
                     return NULL;
@@ -2327,10 +2323,11 @@ static int64_t codes_copy_rows(const ray_index_t* ix, int64_t id, int64_t* out) 
     }
 }
 
-static ray_t* codes_eq_rowsel(ray_t* col, int64_t key) {
+static ray_t* codes_eq_rowsel(ray_t* col, int64_t key, int64_t limit) {
     if (!idx_fresh(col, RAY_IDX_CODES)) return NULL;
     ray_index_t* ix = ray_index_payload(col->index);
     int64_t m = codes_copy_rows(ix, key, NULL);
+    if (m > limit) return NULL;
     if (m == 0) return rowsel_from_sorted_ids(col->len, NULL, 0);
     ray_t* buf = ray_alloc(m * (int64_t)sizeof(int64_t));
     if (!buf) return NULL;
@@ -2351,14 +2348,27 @@ static int64_t codes_set_key(ray_t* col, ray_t* set_vec, int64_t i) {
     return str ? ray_sym_domain_find(ray_sym_vec_domain(col), ray_str_ptr(str), ray_str_len(str)) : -1;
 }
 
-/* IN over a CODES column: the set's symbols resolve to ids, each id's rows are
- * already ascending, so the union is a k-way merge — no hashing, no sort, no
- * row-selectivity guard.  The merge picks each next row by a linear scan of the
- * k cursors (O(k * matches)) and keys/counts/cursors sit on the stack, so k is
- * capped; 64 is an unbenchmarked cap (four stack arrays, 2 KiB), sets past it
- * take the scan. */
+/* Sift entry i down a min-heap of n (next row, cursor) pairs, ordered by next row. */
+static void codes_heap_sift_down(int64_t* head, int64_t* cur, int64_t n, int64_t i) {
+    for (;;) {
+        int64_t m = i, l = 2 * i + 1, r = l + 1;
+        if (l < n && head[l] < head[m]) m = l;
+        if (r < n && head[r] < head[m]) m = r;
+        if (m == i) return;
+        int64_t h = head[i], c = cur[i];
+        head[i] = head[m]; cur[i] = cur[m];
+        head[m] = h; cur[m] = c;
+        i = m;
+    }
+}
+
+/* IN over a CODES column: the set's symbols resolve to ids, each id's rows are already ascending, so the union is a
+ * k-way merge through a min-heap of the k cursors, O(matches * log k) — no hashing, no sort.  Each id's count is
+ * known before a row is copied, and the merge costs each row about one sift step per bit of k, so a lookup whose
+ * rows times that bit width pass limit declines.  The per-key arrays sit on the stack, so k is capped; 64 is an
+ * unbenchmarked cap (six stack arrays, 3 KiB), sets past it take the scan. */
 #define CODES_IN_STACK_KEYS 64
-static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec) {
+static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit) {
     if (!set_vec || RAY_IS_ERR(set_vec) || set_vec->type != RAY_SYM) return NULL;
     if (set_vec->len > CODES_IN_STACK_KEYS) return NULL;
     ray_index_t* ix = ray_index_payload(col->index);
@@ -2372,25 +2382,30 @@ static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec) {
         if (c == 0) continue;
         ids[ku] = id; cnt[ku] = c; ku++; total += c;
     }
+    if (total > 0 && total * (64 - __builtin_clzll((uint64_t)ku)) > limit) return NULL;
     if (total == 0) return rowsel_from_sorted_ids(n, NULL, 0);
     ray_t* runs = ray_alloc(total * (int64_t)sizeof(int64_t));
     ray_t* out  = ku > 1 ? ray_alloc(total * (int64_t)sizeof(int64_t)) : NULL;
     if (!runs || (ku > 1 && !out)) { if (runs) ray_release(runs); return NULL; }
     int64_t* rb = (int64_t*)ray_data(runs);
-    int64_t off[CODES_IN_STACK_KEYS], end[CODES_IN_STACK_KEYS];
+    int64_t off[CODES_IN_STACK_KEYS], end[CODES_IN_STACK_KEYS], head[CODES_IN_STACK_KEYS], cur[CODES_IN_STACK_KEYS];
     for (int64_t j = 0, o = 0; j < ku; j++) {
         off[j] = o; end[j] = o + cnt[j];
         codes_copy_rows(ix, ids[j], rb + o);
+        head[j] = rb[o]; cur[j] = j;
         o = end[j];
     }
     const int64_t* rows = rb;
     if (ku > 1) {
         int64_t* ob = (int64_t*)ray_data(out);
+        int64_t hn = ku;
+        for (int64_t i = hn / 2 - 1; i >= 0; i--) codes_heap_sift_down(head, cur, hn, i);
         for (int64_t k = 0; k < total; k++) {
-            int64_t best = -1;
-            for (int64_t j = 0; j < ku; j++)
-                if (off[j] < end[j] && (best < 0 || rb[off[j]] < rb[off[best]])) best = j;
-            ob[k] = rb[off[best]++];
+            int64_t j = cur[0];
+            ob[k] = head[0];
+            if (++off[j] < end[j]) head[0] = rb[off[j]];
+            else { hn--; head[0] = head[hn]; cur[0] = cur[hn]; }
+            codes_heap_sift_down(head, cur, hn, 0);
         }
         rows = ob;
     }
@@ -2950,14 +2965,14 @@ bool ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key) {
 /* The rayfall DAG's door hands an integer VALUE, which is no float-family or guid column's key: it declines there. */
 ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key) {
     if (!col || RAY_IS_ERR(col) || float_family(col->type) || col->type == RAY_GUID) return NULL;
-    return hash_eq_rowsel(col, key);
+    return hash_eq_rowsel(col, key, col->len);
 }
 
-ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key) {
+ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key, int64_t limit) {
     ray_index_t* px = part_block(col);
-    if (px) return part_eq_rowsel(col, px, key);
-    if (ray_index_kind(col) == RAY_IDX_HASH)  return hash_eq_rowsel(col, key);
-    if (ray_index_kind(col) == RAY_IDX_CODES) return codes_eq_rowsel(col, key);
+    if (px) return part_eq_rowsel(col, px, key, limit);
+    if (ray_index_kind(col) == RAY_IDX_HASH)  return hash_eq_rowsel(col, key, limit);
+    if (ray_index_kind(col) == RAY_IDX_CODES) return codes_eq_rowsel(col, key, limit);
     return NULL;
 }
 

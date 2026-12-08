@@ -1596,7 +1596,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         if (ray_index_kind(in_col) == RAY_IDX_HASH &&
                             !in_col_is_float) {
                             ray_idx_consults[IDX_SITE_IN]++;
-                            ray_t* sel = ray_index_in_rowsel(in_col, in_set_lit);
+                            /* past a quarter of a column's rows the scan is cheaper; 64 rows are cheap either way */
+                            int64_t n = in_col->len;
+                            ray_t* sel = ray_index_in_rowsel(in_col, in_set_lit, n > 64 ? n / 4 : n);
                             if (sel) {
                                 ray_idx_hits[IDX_SITE_IN]++;
                                 g->selection = sel;

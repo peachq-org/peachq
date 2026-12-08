@@ -389,16 +389,17 @@ ray_t* ray_index_hash_eq_rowsel(ray_t* col, int64_t key);
  *
  * set_vec must be an integer-family typed vec; other set types → NULL.
  * A CODES column takes a RAY_SYM set instead (each cell resolved into the
- * column's domain); its per-id row lists are merged, so that lane has no
- * row-selectivity guard — only the stack cap on distinct keys (idxop.c).
+ * column's domain); its per-id row lists are merged, under the stack cap on
+ * distinct keys (idxop.c).
  *
  * Returns:
  *   - A fresh rowsel block (rc=1) on success — install on g->selection.
  *     An empty set yields a valid all-NONE rowsel (NOT NULL).
  *   - NULL when the column is not eligible (no hash index, stale, float-
- *     family column, unsupported set type, OOM, or selectivity > col->len/4).
+ *     family column, unsupported set type, OOM), or past `limit` matching
+ *     rows (a CODES merge counts each row once per bit of its key count).
  *     Caller falls back to the scan path. */
-ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec);
+ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit);
 
 /* ===== Hash-index find (point lookup) =====
  *
@@ -423,9 +424,9 @@ int64_t ray_index_find_row(ray_t* col, int64_t key);
  * numeric_elem_size gives, a float-family atom (real, float, datetime) as the canonical word the builder hashed
  * (-0.0 is 0.0; a NaN declines — its rows are per-row buckets), a symbol as its id in col's domain, a guid as the
  * address of the atom's 16 bytes (valid while the atom lives).  The three probes below (and find_row) take THAT key
- * and no other; has_key stops at the first hit. */
+ * and no other; has_key stops at the first hit.  eq_rowsel declines past `limit` matching rows. */
 bool   ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key);
-ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key);
+ray_t* ray_index_eq_rowsel(ray_t* col, int64_t key, int64_t limit);
 int    ray_index_has_key(ray_t* col, int64_t key);
 
 /* Probe a same-type vector through an attached index. The caller owns a

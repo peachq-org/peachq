@@ -18,6 +18,7 @@
 #include "ops/idxop.h"     /* .attr.* engine calls: ray_attr_*, RAY_IDX_*, RAY_MARK_* */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS / RAY_ATTR_SORTED, ray_cow */
 #include "table/sym.h"     /* ray_sym_intern_runtime, ray_read_sym */
+#include "vec/vec.h"       /* ray_gather_by_idx — the distinct keys of a non-sym index */
 #include <stdlib.h>        /* qsort — the adopted parts, by key */
 #include <string.h>        /* strcmp — the error remap; strchr — the letter set */
 
@@ -541,8 +542,8 @@ ray_t* q_attr_set_letter(char letter, ray_t* vec) {
     return r;
 }
 
-/* The gather is the scan's own key construction (builtins.c ray_group_fn): a fresh typed vector, a W64 sym
- * vector adopting x's domain — so no attribute rides out on the result. */
+/* The gather is the scan's own key construction (builtins.c ray_group_fn): a fresh typed vector with its null flag,
+ * a W64 sym vector adopting x's domain — so no attribute rides out on the result. */
 ray_t* q_attr_index_keys(ray_t* x, ray_t** rows) {
     ray_t* r = ray_index_keys_rows(x);
     if (!r) return NULL;
@@ -556,16 +557,7 @@ ray_t* q_attr_index_keys(ray_t* x, ray_t** rows) {
             keys = ray_vec_append(keys, &id);
         }
         if (!RAY_IS_ERR(keys)) ray_sym_vec_adopt_domain(keys, x);
-    } else {
-        size_t esz = ray_elem_size(x->type);
-        keys = ray_vec_new(x->type, k);
-        if (!RAY_IS_ERR(keys)) {
-            keys->len = k;
-            uint8_t* dst = (uint8_t*)ray_data(keys);
-            const uint8_t* src = (const uint8_t*)ray_data(x);
-            for (int64_t j = 0; j < k; j++) memcpy(dst + (size_t)j * esz, src + (size_t)ri[j] * esz, esz);
-        }
-    }
+    } else keys = ray_gather_by_idx(x, (int64_t*)ri, k);     /* carries HAS_NULLS, which `in` reads off its needles */
     if (!keys || RAY_IS_ERR(keys)) { ray_release(r); return keys ? keys : q_err(QE_OOM); }
     if (rows) *rows = r; else ray_release(r);
     return keys;
