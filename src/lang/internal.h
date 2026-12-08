@@ -769,6 +769,9 @@ ray_t* ray_anti_join_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join_fn(ray_t** args, int64_t n);
 ray_t* ray_window_join1_fn(ray_t** args, int64_t n);
 ray_t* ray_asof_join_fn(ray_t** args, int64_t n);
+/* The match alone: per left row the right row asof-join gives it on (eq_syms..., time_sym), -1 for none, as an owned
+ * I64 vector; or the error. */
+ray_t* ray_asof_rows(ray_t* left_table, ray_t* right_table, const int64_t* eq_syms, uint8_t n_eq, int64_t time_sym);
 
 /* Convenience wrapper: atomic_map_binary with no DAG opcode */
 static inline ray_t* atomic_map_binary(ray_binary_fn fn, ray_t* left, ray_t* right) {
