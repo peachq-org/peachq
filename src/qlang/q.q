@@ -86,12 +86,11 @@
 / of its examples (4 xrank til 8/9, 7 xrank til 9, 3 xrank 1 37 5 4 0 3 / 1 7 5 4 0 3)
 .q.xrank:{(x*rank y) div count y}
 / ref/asc.md: by the first column given, then the second within it = the grade of the named
-/ columns, then ONE gather.  y a SYMBOL updates in place, returns the name (set returns its
-/ target).  A bad column is 'domain - t@/:x would answer the first column's empty and truncate.
+/ columns, then ONE gather.  y a SYMBOL updates in place and returns the name
+/ (.Q.i.xsort).  A bad column is 'domain - t@/:x would answer the first column's empty and truncate.
 / asc.md:189 - the sorted attribute is set on the FIRST column given; xdesc sets none.  No columns: t unchanged.
-/ asc.md:235-248 - `:dat/t names the directory without its slash; set writes a splay only to the slash form.
-.q.xasc:{[x;y]$[-11h=type y;[$[("/"=last s)|":"<>first s:string y;y;11h=type key y;`$s,"/";y] set .q.xasc[x;get y];y];.Q.ft[{[x;t]x:$[0h>type x;1#x;x];if[not all x in cols t;'domain];$[count x;@[t iasc flip x!t@/:x;first x;.Q.c.sorted];t]}[x;];y]]}
-.q.xdesc:{[x;y]$[-11h=type y;y set .q.xdesc[x;get y];.Q.ft[{[x;t]x:$[0h>type x;1#x;x];if[not all x in cols t;'domain];$[count x;t idesc flip x!t@/:x;t]}[x;];y]]}
+.q.xasc:{[x;y]$[-11h=type y;.Q.i.xsort[.q.xasc;iasc;.Q.c.sorted;x;y];.Q.ft[{[x;t]x:$[0h>type x;1#x;x];if[not all x in cols t;'domain];$[count x;@[t iasc flip x!t@/:x;first x;.Q.c.sorted];t]}[x;];y]]}
+.q.xdesc:{[x;y]$[-11h=type y;.Q.i.xsort[.q.xdesc;idesc;::;x;y];.Q.ft[{[x;t]x:$[0h>type x;1#x;x];if[not all x in cols t;'domain];$[count x;t idesc flip x!t@/:x;t]}[x;];y]]}
 
 / ---- wave 3 (ref/cols.md) ----
 / lifted via .Q.ft (defined later, in dotq.q - a lambda resolves it at call time);
