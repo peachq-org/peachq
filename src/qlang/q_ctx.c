@@ -911,8 +911,8 @@ int q_ctx_run_src(const char* s, FILE* out, FILE* err, ray_t** esig) {
     return ctx_run_script(s, strlen(s), 0, 0, 0, out, err, esig);
 }
 
-int q_ctx_run_named_src(const char* name, const char* s, FILE* out, FILE* err, ray_t** esig) {
-    return ctx_run_script(s, strlen(s), ray_sym_intern_runtime(name, strlen(name)), 1, 0, out, err, esig);
+int q_ctx_run_named_src(const char* name, const char* s, size_t n, FILE* out, FILE* err, ray_t** esig) {
+    return ctx_run_script(s, n, ray_sym_intern_runtime(name, strlen(name)), 1, 0, out, err, esig);
 }
 
 int q_ctx_run_console_src(const char* s, FILE* out, FILE* err) {
