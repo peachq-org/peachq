@@ -13,6 +13,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/io/q_handles.h" /* q_handles_read1 — the fifo-handle read form */
 #include "qlang/q_console.h"     /* q_console_isatty — a terminal `read0 0` reads one line */
+#include "qlang/q_comment.h"     /* q_comment_origin — the loading file a `::` path is beside */
 #include "qlang/io/q_provider.h"  /* q_io_set: a table coordinate routes to .X.set; hdel: to .X.hdel */
 #include "qlang/io/q_csv.h"     /* the CSV/TSV decoder behind a recognised tabular suffix */
 #include "qlang/io/q_json.h"    /* the JSON decoder, and the framing a suffix declares to it */
@@ -213,7 +214,55 @@ ray_t* q_io_file_path(ray_t* x) {
         return NULL;
     }
     if (n && p[0] == ':') { p++; n--; }
-    return ray_str(p, n);
+    ray_t* beside = q_io_module_path(p, n);
+    return beside ? beside : ray_str(p, n);
+}
+
+static size_t io_path_fold(char* o, size_t w, const char* s, size_t n) {
+    for (size_t i = 0, e = 0; i <= n; i = e + 1) {
+        for (e = i; e < n && s[e] != '/'; e++) {}
+        size_t k = e - i;
+        if (k == 2 && s[i] == '.' && s[i + 1] == '.') { while (w && o[--w] != '/') {} }
+        else if (k && !(k == 1 && s[i] == '.')) { o[w++] = '/'; memcpy(o + w, s + i, k); w += k; }
+    }
+    return w;
+}
+
+size_t q_io_module_stem(const char* f, size_t n) {
+    if (n >= 7 && !memcmp(f + n - 7, "/init.q", 7)) return n - 7;
+    return n >= 2 && !memcmp(f + n - 2, ".q", 2) ? n - 2 : n;
+}
+
+static _Thread_local int64_t g_module;   /* the module file `use` is loading, 0 outside one */
+
+int64_t q_io_module(int64_t file) {
+    int64_t prev = g_module;
+    g_module = file;
+    return prev;
+}
+
+static ray_t* io_beside(int64_t file, const char* p, size_t n);
+
+ray_t* q_io_module_path(const char* p, size_t n) { return io_beside(g_module, p, n); }
+
+ray_t* q_io_loading_path(const char* p, size_t n) {
+    int64_t line;
+    return io_beside(g_module ? g_module : q_comment_origin(&line), p, n);
+}
+
+static ray_t* io_beside(int64_t file, const char* p, size_t n) {
+    if (n < 2 || p[0] != ':' || p[1] != ':') return NULL;
+    if (!file) return ray_str(p + 2, n - 2);
+    ray_t* fs = ray_sym_str(file);                            /* borrowed */
+    const char* f = ray_str_ptr(fs);
+    size_t b = q_io_module_stem(f, ray_str_len(fs));
+    char* o = (char*)ray_alloc_raw(b + n + 2);
+    if (!o) return q_err(QE_WSFULL);
+    size_t w = io_path_fold(o, io_path_fold(o, 0, f, b), p + 2, n - 2), rel = w && f[0] != '/';
+    if (w && p[n - 1] == '/') o[w++] = '/';                   /* a splay directory keeps its slash */
+    ray_t* r = w ? ray_str(o + rel, w - rel) : ray_str("/", 1);
+    ray_free_raw(o);
+    return r;
 }
 
 ray_t* q_io_path_operand(ray_t* x) {
@@ -1757,9 +1806,10 @@ static ray_t* io_stdin_read(void) {
 }
 
 /* q `read0 x` — ref/read0.md.  read0 IS read1's bytes decoded: a file symbol
- * splits into lines (LF/CRLF delimiters removed), `(f;o)` gives the chars to
- * EOF minus ONE trailing line break (the doc pins `read0(`:foo;6)` -> "world"
- * on a file ending \n), and `(f;o;n)`/`(fifo;n)` give exactly what was read.
+ * and `(f;o;n)` split into lines (LF/CRLF delimiters removed; basics/files.md
+ * prints `read0 (f;10;20)` as two lines), `(f;o)` gives the chars to EOF minus
+ * ONE trailing line break (the doc pins `read0(`:foo;6)` -> "world" on a file
+ * ending \n), and `(fifo;n)` gives exactly what was read.
  * Handle 0 is stdin: a line on a tty, the whole stream on a pipe.  Offsets accept 0
  * (superset of the doc). */
 static ray_t* read0_wrap_impl(ray_t* x);
@@ -1776,10 +1826,10 @@ static ray_t* read0_wrap_impl(ray_t* x) {
     int64_t n = q_count(b);
     const char* p = n ? (const char*)ray_data(b) : "";
     ray_t* r;
-    if (x->type == -RAY_SYM) {
+    ray_t** e = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
+    if (x->type == -RAY_SYM || (e && q_count(x) == 3 && e[0] && e[0]->type == -RAY_SYM)) {
         r = q_str_split_lines(p, (size_t)n);
     } else {
-        ray_t** e = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
         if (e && q_count(x) == 2 && e[0] && e[0]->type == -RAY_SYM) {   /* (f;o): to EOF */
             if (n && p[n - 1] == '\n') n--;
             if (n && p[n - 1] == '\r') n--;
@@ -1895,6 +1945,7 @@ ray_t* q_io_set(ray_t* x, ray_t* y) {
         if (n == 2 && q_io_is_fsym(e[0]) && q_io_is_fsym(e[1])) {
             return q_wirefile_write_splay(e[0], e[1], y, -1, -1, -1);
         }
+        if (n == 2 && q_io_is_fsym(e[0]) && e[1]->type == RAY_DICT) return q_wirefile_write_splay_dic(e[0], e[1], y);
         return q_err(QE_NYI);
     }
     if (x && x->type == RAY_SYM && q_count(x) == 2) {   /* (dir;sympath) collapses */

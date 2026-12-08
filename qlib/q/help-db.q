@@ -98,6 +98,7 @@
 .help.i.r[`ljf;"([]a:1 2)ljf([a:1 2]b:`x`y)         / +`a`b!(1 2;`x`y)        left join that keeps x's values where y is null"];
 .help.i.r[`load;"load `:trade                        /                         read a binary file or splayed table into a global"];
 .help.i.r[`rload;"rload `trade                        /                         read a splayed table from a directory of that name"];
+.help.i.r[`use;"use `kx.log                         /                         load a KDB-X module once and answer the names it exports"];
 .help.i.r[`log;"log 1 2                             / 0 0.6931472             take the natural logarithm"];
 .help.i.r[`xlog;"2 xlog 8                            / 3f                      take the logarithm of y in base x"];
 .help.i.r[`lower;"lower \"ABC\"                         / \"abc\"                   fold text or symbols to lower case"];
@@ -297,6 +298,8 @@
 .help.i.r[`.Q.def;".Q.def[`p!enlist 80;()!()]          /                         apply defaults and types to parsed command-line arguments"];
 .help.i.r[`.Q.x;".Q.x                                / ()                      list the command-line arguments that were not options"];
 .help.i.r[`.Q.res;".Q.res                              /                         list kdb's keywords: the control words and the primitives spelled as words"];
+.help.i.r[`.Q.m;"type .Q.m.SP                        / 0h                      hold the folders use searches for modules, a list of strings, in .Q.m.SP\n.Q.m.mp `kx.log                     /                         find the path a module loads from"];
+.help.i.r[`.Q.rp;".Q.rp \"::data.csv\"                  / \"data.csv\"              resolve a :: path beside the module being loaded"];
 .help.i.r[`.Q.s;".Q.s til 3                          / \"0 1 2\\n\"               format a value as the console would print it"];
 .help.i.r[`.Q.s1;".Q.s1 til 3                         / \"0 1 2\"                 format a value on one line, as 0N! does"];
 .help.i.r[`.Q.S;".Q.S[5 40;0] ([]a:til 9)            /                         format a value as console lines within a size, from a row"];

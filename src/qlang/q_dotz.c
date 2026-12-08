@@ -471,6 +471,14 @@ ray_t* q_dotz_resolve(int64_t sym_id) {
     if (n < 4 || p[0] != '.' || p[1] != 'z' || p[2] != '.') return NULL;
 
     ray_t* out = NULL;
+    if ((p[3] | 32) == 'm' && (n == 4 || p[4] == '.')) {   /* .z.m[.x] the module's own value, .z.M[.x] its name */
+        int64_t full = q_env_module_name(sym_id);
+        out = p[3] == 'M' ? ray_sym(full) : q_env_get(full);
+        if (out && p[3] == 'M' && !RAY_IS_ERR(out)) out->attrs |= 0x20;   /* Q_ATTR_QUOTED: `. keeps its backtick */
+        else if (out) ray_retain(out);
+        ray_release(name);
+        return out;
+    }
     /* Computed read-only `.z.*` — all 4-char names, dispatched on the char
      * after ".z.".  The per-name producers (z_*) are the single home and each
      * returns an OWNED ref (rc>=1).  The settable handlers are ordinary

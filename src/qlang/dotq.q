@@ -49,7 +49,7 @@
   if[not 98h=type t;'"type"];
   c:where 11h=type each flip t;
   h:$[d~(::);n;` sv d,n];
-  @[t;c;:;{`#x}each 1_h?/:(enlist`symbol$()),t c]};
+  @[t;c;:;1_h?/:(enlist`symbol$()),t c]};
 .Q.en:{[d;t] .Q.enxs[$;d;t;`sym]};
 .Q.ens:{[d;t;n] .Q.enxs[$;d;t;n]};
 
@@ -355,3 +355,58 @@
   .[{[x;h;z] c:""; b:read1(h;z); while[count b; c,:"c"$b; i:last where c="\n"; if[not null i; x ` vs (i+1)#c; c:(i+1)_c]; b:read1(h;z)]; if[count tail:` vs c; x tail]};
     (x;h;z); {[h;e] hclose h; 'e}h]; hclose h;};
 .Q.fps:{[x;y] .Q.fpn[x;y;131000]};
+
+/ ---- Modules (ref/dotm.md, ref/dotq.md#msp-module-search-path, #rp-resolve-path, ref/dotz.md#zm-module-namespace) ----
+.Q.m.SP:{x where 0<count each x}($[.z.o like "w*";";";":"] vs getenv`QPATH),{$[count x;x,y;""]}'[getenv `QHOME`HOME;("/mod";"/.kx/mod")];
+.Q.rp:{[path] $[10h=type path;.Q.c.rp path;(s:string path) like ":::*";`$":",.Q.c.rp 1_s;path]};
+/ a.b is a/b.q, a/b/init.q or the platform's library a/b.li64.so under a search path (KxSystems/module-template
+/ docs/install.md); a name with leading dots starts at the loading module, each dot after the first one level up
+/ (KxSystems/datagen devops/test.q `...devops, KxSystems/logging log.q `..printf)
+.Q.i.modlib:".",.Q.c.plat[],$[.z.o like "w*";".dll";".so"];
+.Q.i.modfile:{[name]
+  s:string name; up:(s=".")?0b;
+  roots:$[up;enlist .Q.c.beside "::",raze(up-1)#enlist "../";.Q.m.SP];
+  files:raze {$[count x;x,"/";x]}'[roots],/:\:("/" sv "." vs up _ s),/:(".q";"/init.q";.Q.i.modlib);
+  if[not count files:files where {x~key x} each `$":",/:files;'s];
+  first files};
+/ kdbx-modules di/k4unit/init.q: the folder moduletest reads a module's test.csv from
+.Q.m.mp:{[name] .Q.c.mp .Q.i.modfile name};
+/ a.b lives in `.m.a.0b (kdbx-modules di/timer/test.csv, kdb-q-ext-vscode scoping.json); a dotted name counts from
+/ the namespace of the module that is loading
+.Q.i.modns:{[name]
+  s:string name; up:(s=".")?0b; d:string system "d";
+  inside:$[up&d like ".m.*";(1-up)_"." vs 3_d;()];
+  segs:inside,"." vs up _ s;
+  `$".m.","." sv @[segs;((count inside)_til count segs) except 0;"0",]};
+.Q.i.mods:(`symbol$())!`symbol$();
+.Q.i.export:{[ns] $[`export in key ns;get .Q.dd[ns;`export];(::)]};
+/ what a failed load left in ns goes before a retry; the modules loaded anywhere below it stay
+.Q.i.clear:{[ns] below:(1+count string ns)_/:k where (k:string key .Q.i.mods) like string[ns],".*";
+  if[count left:(1_key ns) except `$first each "." vs/:below;![ns;();0b;left]];};
+/ a q file loads into the current namespace; a library's kexport[] is its export (module-template clib/example.c)
+.Q.i.load:{[file] $[file like "*.q";system "l ",file;`export set ((`$":",file) 2: (`kexport;1))[]];};
+/ a module loads once into its namespace, its unqualified globals its own, and answers its export
+.Q.i.use:{[name]
+  if[-11h<>type name;'`type];
+  if[(ns:.Q.i.modns name) in key .Q.i.mods;:.Q.i.export ns];
+  file:.Q.i.modfile name;
+  d:system "d"; system "d ",string ns; outer:.Q.c.module `$file;
+  .Q.i.clear ns;
+  .Q.i.mods[ns]:`$file;
+  r:@[{.Q.i.load x;1b};file;::];
+  .Q.c.module outer; system "d ",string d;
+  if[not r~1b;.Q.i.mods _:ns;'r];
+  .Q.i.export ns};
+/ a.b:c is c as module a.b's library provides it, (name;args) handing it args: kprovide[c;1_(name;args)] runs in
+/ the module's namespace and leaves c's export below it (KxSystems/fusionx fusion.c kprovide, blas/t.q:1; a guess)
+.Q.i.provide:{[x]
+  if[-11h<>type name:$[0h=type x;first x;x];'`type];
+  e:.Q.i.use base:`$first s:":" vs string name;
+  if[1=count s;:e];
+  if[(sub:.Q.dd[ns:.Q.i.modns base;`$last s]) in key .Q.i.mods;:.Q.i.export sub];
+  d:system "d"; system "d ",string ns;
+  r:.[{((hsym .Q.i.mods x) 2: (`kprovide;2))[y;z];1b};(ns;`$last s;1_(),x);::];
+  system "d ",string d;
+  if[not r~1b;'r];
+  .Q.i.mods[sub]:.Q.i.mods ns;
+  .Q.i.export sub};

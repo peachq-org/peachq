@@ -130,14 +130,18 @@ static ray_t* pat_whole(ray_t* v, int same, const char* rebuild, ray_t* x, ray_t
     return r;
 }
 
-/* the type a type-check symbol or char names — `j is -7, `J is 7 — or 0 when it names none */
-static int8_t pat_type_num(ray_t* f) {
+/* the type a type-check symbol or char names — `j is -7, `J is 7, the null symbol 0 (a general list, whose type char
+ * is " ": KxSystems/csv csv/util.q:4) — or PAT_NOTYPE when it names none */
+enum { PAT_NOTYPE = -128 };
+static int pat_type_num(ray_t* f) {
     ray_t* s = f->type == -RAY_SYM ? ray_sym_str(f->i64) : NULL;
-    char c = f->type == -RAY_CHARV ? (char)f->u8 : s && ray_str_len(s) == 1 ? ray_str_ptr(s)[0] : 0;
+    size_t n = s ? ray_str_len(s) : 0;
+    char c = f->type == -RAY_CHARV ? (char)f->u8 : s && n <= 1 ? (n ? ray_str_ptr(s)[0] : ' ') : 0;
     if (s) ray_release(s);
+    if (c == ' ') return 0;
     int list = c >= 'A' && c <= 'Z';
     int8_t tag = q_type_of_char(list ? (char)(c - 'A' + 'a') : c);
-    return list ? tag : -tag;
+    return !tag ? PAT_NOTYPE : list ? tag : -tag;
 }
 
 /* `p:f`: f applied to the value, then p matched to the result; a type check is the filter whose f names a type,
@@ -146,9 +150,9 @@ static ray_t* pat_filter(ray_t* p, ray_t* fexpr, ray_t* v, ray_t** binds) {
     if (Q_IS_HOLE(fexpr)) return q_pattern_collect(p, v, binds);
     ray_t* f = q_eval(fexpr);
     if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_OOM);
-    int8_t tnum = pat_type_num(f);
+    int tnum = pat_type_num(f);
     ray_t* fv;
-    if (tnum) fv = q_builtins_type_num(v) == tnum ? (ray_retain(v), v) : q_err(QE_TYPE);
+    if (tnum != PAT_NOTYPE) fv = q_builtins_type_num(v) == tnum ? (ray_retain(v), v) : q_err(QE_TYPE);
     else fv = q_eval_apply_is_fn(f) ? q_eval_apply_concrete(q_eval_apply_value(f, &v, 1)) : q_err(QE_TYPE);
     ray_release(f);
     if (RAY_IS_ERR(fv)) return fv;

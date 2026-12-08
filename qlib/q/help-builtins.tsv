@@ -105,6 +105,7 @@ lj	([]a:1 2)lj([a:1 2]b:`x`y)	left join: add y's columns to x, matching on y's k
 ljf	([]a:1 2)ljf([a:1 2]b:`x`y)	left join that keeps x's values where y is null
 load	load `:trade	read a binary file or splayed table into a global
 rload	rload `trade	read a splayed table from a directory of that name
+use	use `kx.log	load a KDB-X module once and answer the names it exports
 log	log 1 2	take the natural logarithm
 xlog	2 xlog 8	take the logarithm of y in base x
 lower	lower "ABC"	fold text or symbols to lower case
@@ -315,6 +316,9 @@ while	i:0;while[i<3;i+:1];i	repeat expressions while a condition holds
 .Q.def	.Q.def[`p!enlist 80;()!()]	apply defaults and types to parsed command-line arguments
 .Q.x	.Q.x	list the command-line arguments that were not options
 .Q.res	.Q.res	list kdb's keywords: the control words and the primitives spelled as words
+.Q.m	type .Q.m.SP	hold the folders use searches for modules, a list of strings, in .Q.m.SP
+.Q.m	.Q.m.mp `kx.log	find the path a module loads from
+.Q.rp	.Q.rp "::data.csv"	resolve a :: path beside the module being loaded
 .Q.s	.Q.s til 3	format a value as the console would print it
 .Q.s1	.Q.s1 til 3	format a value on one line, as 0N! does
 .Q.S	.Q.S[5 40;0] ([]a:til 9)	format a value as console lines within a size, from a row

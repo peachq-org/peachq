@@ -19,6 +19,7 @@
 #include "qlang/q_prim.h"
 #include "qlang/base/q_err.h"
 #include "qlang/q_fmt.h"      /* q_fmt / q_fmt_float — the display + `\P` home */
+#include "qlang/eval/q_eval.h"  /* q_eval_apply_lambda_src — a lambda ships as its text */
 #include "qlang/base/q_type.h"     /* q_type_is_inf — the infinity lane */
 #include "lang/eval.h"        /* RAY_FN_NONE, ray_at_fn — dict/table cell reads */
 #include "qlang/ops/q_bang.h" /* q_bang_enkey — the unkey primitive */
@@ -370,10 +371,13 @@ static void j_emit(jbuf* b, ray_t* x) {
         }
         case RAY_TABLE: j_table(b, x); break;
         case RAY_DICT:  j_dict(b, x);  break;
-        default:
-            if (ray_is_vec(x)) j_vec(b, x);
-            else               j_nyi(b, x->type);
+        default: {
+            ray_t* src = q_eval_apply_lambda_src(x);     /* a lambda ships as its text */
+            if (src)                jbuf_str(b, ray_str_ptr(src), ray_str_len(src));
+            else if (ray_is_vec(x)) j_vec(b, x);
+            else                    j_nyi(b, x->type);
             break;
+        }
     }
 }
 

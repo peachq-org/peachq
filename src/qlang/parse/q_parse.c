@@ -1143,7 +1143,7 @@ static ray_t *table_lit_cols(Parser *p) {
     if (at(p, T_SEMI)) adv(p);
     ray_t *vcols = table_lit_slots(p, T_RPAREN, "expected ')'");
     pend_pop();
-    if (q_count(kcols) && !q_count(vcols)) { ray_release(vcols); return table_lit_dict(kcols, 1); }
+    if (!q_count(vcols)) { ray_release(vcols); return table_lit_dict(kcols, 1); }
     if (!q_count(kcols)) { ray_release(kcols); return table_lit_flip(vcols); }
     return bang_tree(table_lit_flip(kcols), table_lit_flip(vcols));
 }
@@ -2368,8 +2368,8 @@ static ray_t *parse_text(const char *src, ray_t **pos, int shift, int view);
 
 /* k texts a client or library is witnessed sending, byte for byte bar a trailing comment and blanks, beside their q
  * transliteration — qStudio's Server Properties (qstudio-private ServerSlashConfig.java:36, ServerReport.java:54-63,74),
- * embedPy's compose helpers (KxSystems/embedPy p.q:23-24) and kdb-q-ext-vscode's corpus (test/fixtures/corpus.q:316,
- * its kdb value in corpus.ipc.json:279).  Not a k evaluator: an entry needs a witness of the text (the real k mode is
+ * embedPy's compose helpers (KxSystems/embedPy p.q:23-24), kdb-q-ext-vscode's corpus (test/fixtures/corpus.q:316,
+ * its kdb value in corpus.ipc.json:279) and fusionx's kprovide (KxSystems/fusionx fusion.c:35).  Not a k evaluator: an entry needs a witness of the text (the real k mode is
  * Dirscx). */
 static const struct { const char *k, *q; } k_known[] = {
     { ".:'[\"\\\\\",/:\"cCegopPstTWz\"]",
@@ -2383,6 +2383,7 @@ static const struct { const char *k, *q; } k_known[] = {
     { "c:{'[y;x]}/|:",         "c:{{'[y;x]}/[reverse x]}" },
     { "ce:{'[y;x]}/enlist,|:", "ce:{{'[y;x]}/[enlist,reverse x]}" },
     { ".corpus.k:+/1 2 3",     ".corpus.k:(+/)1 2 3" },
+    { "{.[`/:(.z.M;x);();:;``export!(::;y)]}", "{.[` sv (.z.M;x);();:;``export!(::;y)]}" },
 };
 
 /* The text before a trailing comment (a `/` after a blank, outside a string, as the scanner reads one), blanks trimmed.

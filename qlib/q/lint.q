@@ -613,8 +613,8 @@
         word:nodes[`text] names;
         scope:nodes[`scope] names;
         decl:where `params=nodes[`kind] scope;
-        use:where `lambda=nodes[`kind] scope;
-        decl:names decl where not .lint.i.scoped[nodes[`parent] scope decl;word decl] in .lint.i.scoped[scope use;word use];
+        used:where `lambda=nodes[`kind] scope;
+        decl:names decl where not .lint.i.scoped[nodes[`parent] scope decl;word decl] in .lint.i.scoped[scope used;word used];
         ([] start:nodes[`start] decl; end:nodes[`end] decl; rule:`UNUSED_PARAM;
             msg:{"parameter ",x," is never used (callbacks need it to keep their arity; if so, suppress)"}
                 each nodes[`text] decl)};

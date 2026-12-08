@@ -28,6 +28,15 @@ FILE* q_io_fopen(const char* path, const char* mode);
  * is taken as a RAW PATH, so a verb whose q surface is a file SYMBOL (hdel,
  * get, set) tests -RAY_SYM itself before asking. */
 ray_t* q_io_file_path(ray_t* x);
+/* A module's path: how many bytes of its file f[0..n), the `.q` or a folder module's `/init.q` dropped.  `::rest`
+ * is rest under the path of the module being loaded (ref/dotq.md#rp-resolve-path), `.`/`..` folded by spelling;
+ * outside a module the prefix is simply removed.  OWNED RAY_STR, NULL when p opens with no `::`. */
+size_t q_io_module_stem(const char* f, size_t n);
+ray_t* q_io_module_path(const char* p, size_t n);
+/* The module file `use` is loading (a sym, 0 = none): set, the previous answered.  _loading_path is _module_path
+ * with a plain script standing in when no module loads: where a dotted `use` name counts from. */
+int64_t q_io_module(int64_t file);
+ray_t* q_io_loading_path(const char* p, size_t n);
 /* A PATH operand: the file symbol with or without its colon, or a text path.  Only for verbs whose domain
  * has no NAME form (read0/read1/0:/1:/hcount) — the get/set/`load`/`save` verbs keep q_io_file_path, where
  * the colon is what tells a file from a global (ref/get.md). */

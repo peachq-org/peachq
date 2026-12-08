@@ -351,7 +351,8 @@ void q_builtins_register(void) {
         { ".Q.c.sorted", q_attr_stamp_sorted },
         { ".Q.c.parted", q_attr_stamp_parted },
         { ".Q.c.asc", q_sort_asc_values }, { ".Q.c.desc", q_sort_desc_values },
-        { ".Q.c.mid", q_agg_mid },
+        { ".Q.c.mid", q_agg_mid }, { ".Q.c.rp", q_dotq_rp_fn }, { ".Q.c.mp", q_dotq_mp_fn },
+        { ".Q.c.beside", q_dotq_beside_fn }, { ".Q.c.module", q_dotq_module_fn },
     };
     for (size_t i = 0; i < sizeof dotq_c_unary / sizeof *dotq_c_unary; i++)
         bind_unary(dotq_c_unary[i].name, dotq_c_unary[i].fn);
@@ -359,6 +360,7 @@ void q_builtins_register(void) {
     bind_vary (".Q.c.S",   2, q_dotq_S_fn);     /* console lines within bounds (wp/permissions .h.jx) */
     bind_vary (".Q.c.gc",  1, q_dotq_gc_fn);    /* garbage collect (ref/dotq.md) */
     bind_vary (".Q.c.zblocks", 1, q_dotq_zblocks_fn); /* inflated-blocks witness (internal) */
+    bind_vary (".Q.c.plat", 1, q_dotq_plat_fn);       /* the platform tag of a C module's library (dotq.q .Q.i.modlib) */
     bind_vary (".Q.c.asks", 1, q_dotq_asks_fn);       /* deferred-table tests witness (internal) */
     bind_vary (".Q.c.part", 3, q_splay_part_fn);      /* one partition's columns, mapped (dotq.q .Q.i.part) */
     bind_vary (".Q.c.hp", 3, q_dotq_hp_fn);     /* HTTP POST [url;mime;body] (ref/dotq.md) */

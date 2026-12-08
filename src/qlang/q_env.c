@@ -15,6 +15,7 @@
 #include "qlang/q_builtins.h"      /* q_type_is_fn — the \f split (needs the apply module) */
 #include "qlang/q_comment.h"          /* the armed doc header's one consumption point */
 #include "qlang/eval/q_view.h"    /* view hooks: set/unbind invalidation, dot-'nyi */
+#include "qlang/eval/q_dbg.h"     /* q_dbg_self — the running lambda, whose namespace `.z.m` is */
 #include "qlang/io/q_io.h"        /* q_io_set — `set`'s file half */
 #include "qlang/io/q_provider.h"  /* the link seam: q_provider_carrier_is, _link/_unlink — the HOST, never a provider */
 #include "qlang/q_dotz.h"         /* q_dotz_user_keys — `z` joins the roster once the user sets a `.z` entry */
@@ -57,6 +58,7 @@ static int        g_scoped;
 #define ENV_PATH (g_scoped ? &g_scope_path : &g_ctx_path)
 #define ENV_DEPTH (ENV_PATH->n)
 static int64_t g_pq_seg;                /* `pq`: the one namespace that loads itself */
+static int64_t g_z_seg;                 /* `z`: a write to `.z.m.x` lands in the scope's namespace */
 static int64_t g_q_seg;                 /* `q`: the namespace whose builtin entries are locked */
 
 static int64_t g_marker;                /* ``: read on every global lookup, so interned once per runtime */
@@ -628,6 +630,10 @@ ray_err_t q_env_set(int64_t sym, ray_t* val) {
     if (!val) return q_env_unbind(sym);
     env_name_t nm;
     if (!env_name(sym, &nm)) return RAY_ERR_DOMAIN;
+    if (nm.kind == EN_ABS && nm.n > 2 && SEG(&nm, 0) == g_z_seg) {
+        sym = q_env_module_name(sym);
+        if (!env_name(sym, &nm)) return RAY_ERR_DOMAIN;
+    }
     ray_t* le = env_pq_hook(&nm);
     if (le) ray_release(le);                 /* the load displayed it; the write itself still lands */
     ray_err_t e;
@@ -1223,15 +1229,37 @@ int q_env_ident_ok(const char* p, size_t len) {
     return 1;
 }
 
+/* A segment below the first may open with a digit: a module's namespace is `.m.a.0b` (ref/dotm.md). */
 int q_env_ctx_ok(const char* p, size_t len) {
     int depth = 0;
     for (size_t i = 0; i <= len; ) {
-        size_t e = i;
+        size_t e = i, lead = i && e < len && p[e] >= '0' && p[e] <= '9';
         while (e < len && p[e] != '.') e++;
-        if (++depth > ENV_CTX_MAX || !q_env_ident_ok(p + i, e - i)) return 0;
+        if (++depth > ENV_CTX_MAX || !q_env_ident_ok(p + i + lead, e - i - lead)) return 0;
         i = e + 1;
     }
     return 1;
+}
+
+int64_t q_env_module_ctx(void) {
+    ray_t* lam = q_eval_apply_frame_depth() > 0 ? q_dbg_self() : NULL, *ctx = NULL;
+    if (!lam) return ENV_CTX;
+    q_eval_apply_lambda_parts(lam, NULL, NULL, &ctx);
+    ray_release(lam);
+    return ctx ? ctx->i64 : 0;
+}
+
+int64_t q_env_module_name(int64_t sym) {
+    const char* p; size_t n;
+    ray_t* s = name_str(sym, &p, &n);
+    if (!s) return sym;
+    int64_t ctx = q_env_module_ctx();
+    if (!ctx) ctx = ray_sym_intern_runtime(".", 1);
+    int mod = n >= 4 && !memcmp(p, ".z.", 3) && (p[3] | 32) == 'm';
+    if (mod && n == 4) sym = ctx;
+    else if (mod && n > 5 && p[4] == '.') sym = q_env_qualify(ctx, ray_sym_intern_runtime(p + 5, n - 5));
+    ray_release(s);
+    return sym;
 }
 
 int q_env_name_cmp(const void* a, const void* b) {
@@ -1329,6 +1357,7 @@ ray_err_t q_env_init(void) {
     env_ns   = env_marker_dict();
     env_boot = env_marker_dict();
     g_pq_seg = ray_sym_intern_runtime("pq", 2);
+    g_z_seg = ray_sym_intern_runtime("z", 1);
     g_q_seg  = ray_sym_intern_runtime("q", 1);
     env_local_seed = ray_list_new(0);
     if (env_local_seed && RAY_IS_ERR(env_local_seed)) env_local_seed = NULL;
