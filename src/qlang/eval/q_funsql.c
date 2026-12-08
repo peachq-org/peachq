@@ -366,9 +366,9 @@ static ray_t* phrase_eval_cols(ray_t* tree, ray_t* t, ray_t* idx, ray_t* only, b
             ray_release(g);
         }
     }
-    ray_t* rows = !err && g_part_rows && t == g_part_tbl ? q_index_at(g_part_rows, &idx, 1) : NULL;
+    ray_t* rows = !err && idx && g_part_rows && t == g_part_tbl ? q_index_at(g_part_rows, &idx, 1) : NULL;
     if (rows && RAY_IS_ERR(rows)) err = rows;
-    else if (!err && (rows || t != g_part_tbl)) q_env_local_set(ray_sym_intern_runtime("i", 1), rows ? rows : idx);
+    else if (!err && idx && (rows || t != g_part_tbl)) q_env_local_set(ray_sym_intern_runtime("i", 1), rows ? rows : idx);
     if (rows && !RAY_IS_ERR(rows)) ray_release(rows);
     q_env_frame_watch(g_unmapped);
     q_dbg_hold_t hold = q_dbg_hold();              /* the phrase tree is not the frame's text: its caret stays on the query */
@@ -483,15 +483,16 @@ static ray_t* rows_sorted_in(ray_t* col, ray_t* set) {
 
 typedef enum { WA_EQ, WA_IN, WA_WITHIN } where_attr_op;
 
-/* The rows of the FULL column a constraint keeps, off its attribute — NULL when no lane applies and the verb answers.
- * The needle carries the column's own type (a widening pair is the verb's law); a null needle stays with the verb. */
-static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op) {
+/* The rows of the FULL column a constraint keeps, off its attribute — NULL when no lane applies, or the index would
+ * return more than limit rows, and the verb answers.  The needle carries the column's own type (a widening pair is
+ * the verb's law); a null needle stays with the verb. */
+static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op, int64_t limit) {
     if (!v || RAY_IS_ERR(v)) return NULL;
     if (q_enum_is(col)) {                               /* an indexed enum is asked in position space */
         ray_t* k = op != WA_WITHIN && ray_index_has(col) && ray_is_atom(v) == (op == WA_EQ) ? q_enum_keys(col, v) : NULL;
         if (!k) return NULL;
         ray_idx_consults[IDX_SITE_FILTER_HASH]++;
-        ray_t* r = rows_of_rowsel(op == WA_EQ ? ray_index_eq_rowsel(col, k->i64) : ray_index_in_rowsel(col, k));
+        ray_t* r = rows_of_rowsel(op == WA_EQ ? ray_index_eq_rowsel(col, k->i64, limit) : ray_index_in_rowsel(col, k, limit));
         ray_release(k);
         if (r) ray_idx_hits[IDX_SITE_FILTER_HASH]++;
         return r;
@@ -505,7 +506,7 @@ static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op) {
         if (!ray_is_vec(v)) return NULL;
         if (indexed) {
             ray_idx_consults[IDX_SITE_FILTER_HASH]++;
-            ray_t* r = rows_of_rowsel(ray_index_in_rowsel(col, v));
+            ray_t* r = rows_of_rowsel(ray_index_in_rowsel(col, v, limit));
             if (r) { ray_idx_hits[IDX_SITE_FILTER_HASH]++; return r; }
         }
         if (!ray_attr_is_sorted(col)) return NULL;
@@ -529,7 +530,7 @@ static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op) {
     if (!ray_is_atom(v) || v->type != -col->type || atom_is_oob_null(v)) return NULL;
     if (indexed && ray_index_atom_key(col, v, &key)) {
         ray_idx_consults[IDX_SITE_FILTER_HASH]++;
-        ray_t* r = rows_of_rowsel(ray_index_eq_rowsel(col, key));
+        ray_t* r = rows_of_rowsel(ray_index_eq_rowsel(col, key, limit));
         if (r) { ray_idx_hits[IDX_SITE_FILTER_HASH]++; return r; }
     }
     if (!ray_attr_is_sorted(col)) return NULL;
@@ -537,6 +538,23 @@ static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op) {
     if (!ray_sorted_span(col, v, NULL, &lo, &hi)) return NULL;
     ray_idx_hits[IDX_SITE_FILTER_RANGE]++;
     return rows_span(lo, hi);
+}
+
+/* The index answers a constraint only when the rows it reads are at most this share of the rows still selected, the
+ * rows the scan would read: past it the verb over those rows is cheaper.  Measured on the TAQ day (9.2M quotes,
+ * `g#sym`, rows weighted by merge levels): the index won up to 0.52 of the whole table and lost from 0.68; after a
+ * narrowing to 1M-4M rows the crossover fell to 0.12-0.25. */
+#define WHERE_INDEX_SELECTIVITY 0.4
+
+/* A deferred source's run-time watch may reach `i` too (g_unmapped). */
+static bool phrase_may_read_i(ray_t* x) {
+    if (g_unmapped) return true;
+    ray_t* names = ray_vec_new(RAY_SYM, 4);
+    phrase_names(x, &names);
+    if (RAY_IS_ERR(names)) { ray_error_free(names); return true; }
+    bool r = q_eval_symvec_has(names, ray_sym_intern_runtime("i", 1));
+    ray_release(names);
+    return r;
 }
 
 /* Law 6 over index rows: rows are over the FULL column, so the entries of idx among them are kept, in idx's order
@@ -583,9 +601,8 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
     if (!ident && !idx_is_ascending(idx, &distinct)) return NULL;
     ray_t* x = swapped ? e[1] : e[2];
     bool expression = x->type == -RAY_SYM || x->type == RAY_LIST;
-    /* A literal lookup on the whole table can return row ids directly.
-     * Expressions still get the materialized virtual i in their scope. */
-    if (expression && !idx) {
+    /* Only a right side that reads the virtual i needs the whole table's row ids. */
+    if (expression && !idx && phrase_may_read_i(x)) {
         idx = *current = til_count(t);
         if (RAY_IS_ERR(idx)) return idx;
     }
@@ -593,7 +610,8 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
     ray_t* v = expression ? phrase_eval_rows(x, t, idx, ident) : q_eval(x);
     q_dbg_release(hold);
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_TYPE);
-    ray_t* rows = attr_rows(col, v, op);
+    int64_t limit = (int64_t)((double)(ident ? src_count(t) : q_count(idx)) * WHERE_INDEX_SELECTIVITY);
+    ray_t* rows = attr_rows(col, v, op, limit);
     if (rows) { ray_release(v); return RAY_IS_ERR(rows) ? rows : idx_restrict(idx, ident, distinct, rows); }
     if (!idx) {
         idx = *current = til_count(t);
