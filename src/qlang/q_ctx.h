@@ -64,11 +64,10 @@ int q_ctx_run_load(const char* name, FILE* out, FILE* err);
  * echoed (a load echoes, #53; `-eval` was ratified silent 2026-08-30). */
 int q_ctx_run_src(const char* s, FILE* out, FILE* err, ray_t** esig);
 
-/* q_ctx_run_src for an embedded file that KEEPS its name: `\l pq` runs each
- * library file through this so the doc capture attributes the file's header to
- * `name` and a lambda's `l` names it, as a `\l` of the real
- * file would. */
-int q_ctx_run_named_src(const char* name, const char* s, FILE* out, FILE* err, ray_t** esig);
+/* q_ctx_run_src, echoing, for n bytes that KEEP a name: `\l pq` runs each library
+ * file and `\l` a URL's body through this, so the doc capture attributes the
+ * header to `name` and a lambda's `l` names it, as a `\l` of a real file would. */
+int q_ctx_run_named_src(const char* name, const char* s, size_t n, FILE* out, FILE* err, ray_t** esig);
 
 /* Text read by the IPC column of docs/text-entry-law.md, ANSWERING instead of printing: every line continues the
  * one before, so only `;` separates statements.  The value of the last statement (owned; an assignment's is `::`, as

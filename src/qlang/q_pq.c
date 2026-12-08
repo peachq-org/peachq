@@ -232,7 +232,7 @@ ray_t* q_pq_load_file(const char* lit, size_t alen, const char* path) {
     }
     ray_t* esig = NULL;
     int rc = path ? q_ctx_run_file(path, stdout, stderr, &esig)
-                  : q_ctx_run_named_src(nm, src, stdout, stderr, &esig);
+                  : q_ctx_run_named_src(nm, src, strlen(src), stdout, stderr, &esig);
     if (self) g_pq_state = LOAD_DONE;               /* a failed load displayed its error; no retry */
     return q_ctx_run_abort(rc, esig);
 }

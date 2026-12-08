@@ -1,6 +1,6 @@
 / q's HTTP through the host's Module.peachqFetch; ORIGIN is smoke.js's fixture server: /b.bin is the 128 bytes
 / 0x80..0xff, /t.txt "hello peachq", /echo answers its body, /gz is gzip-encoded, /redirect goes to /t.txt, and
-/ /lastrange answers the Range header of the last ranged read.
+/ /lastrange answers the Range header of the last ranged read, /s.q is a script whose function spans two lines.
 q)count read1 hsym `$ORIGIN,"/b.bin"
 128
 q)(read1 hsym `$ORIGIN,"/b.bin")~"x"$128+til 128
@@ -26,6 +26,12 @@ q)12#(hsym `$ORIGIN) "GET /t.txt HTTP/1.1\r\nHost: x\r\n\r\n"
 q)-4#(hsym `$ORIGIN) "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\npong"
 "pong"
 q)read1 hsym `$ORIGIN,"/missing"
+'io
+q)system "l ",ORIGIN,"/s.q"
+3
+q)f 2
+3
+q)system "l ",ORIGIN,"/missing.q"
 'io
 q).Q.hg "http://127.0.0.1:1/"
 'conn

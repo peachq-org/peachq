@@ -16,6 +16,7 @@ const { spawn, spawnSync } = require('child_process');
 
 const BIN = Buffer.from(Array.from({ length: 128 }, (_, i) => 0x80 + i));
 const TEXT = 'hello peachq';
+const SCRIPT = 'f:{x+\n 1}\nf 2\n';
 
 function serve() {
     const http = require('http');
@@ -34,7 +35,7 @@ function serve() {
                 res.writeHead(302, { Location: '/t.txt' });
                 return res.end();
             }
-            const data = { '/b.bin': BIN, '/t.txt': Buffer.from(TEXT) }[req.url];
+            const data = { '/b.bin': BIN, '/t.txt': Buffer.from(TEXT), '/s.q': Buffer.from(SCRIPT) }[req.url];
             if (!data) { res.writeHead(404); return res.end(); }
             if (req.headers.range) lastRange = req.headers.range;
             const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');

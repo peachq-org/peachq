@@ -35,6 +35,7 @@
 #include "qlang/net/q_wirefile.h" /* q_wirefile_is_data — `\l` tells a data file from a script */
 #include "qlang/io/q_provider.h" /* q_provider_load — the `\l `:pq:duckdb:al` form */
 #include "qlang/q_pq.h"       /* q_pq_load / _load_file — `\l pq` and `\l pq/<file>.q` */
+#include "qlang/net/q_http_client.h" /* q_http_client_scheme_is / _read_slice — `\l http(s)://…` */
 #include "qlang/q_env.h"      /* q_env_ctx_set/_ctx/_scope + q_env_ns_names — `\d`, session-scoped loads, the `\v`/`\f`/`\a` rosters */
 #include "qlang/q_dotz.h"     /* q_dotz_timer_thunk (`\t`), q_dotz_exit_fire (`\\`), q_dotz_expungeable (`\x`), q_dotz_quiet */
 #include "qlang/eval/q_view.h" /* q_view_names — `\b` / `\B` */
@@ -627,6 +628,16 @@ ray_t* q_sys_load(const char* arg, size_t alen) {
     if (alen >= PATH_MAX) return q_err_name(arg, alen);
     char lit[PATH_MAX];
     memcpy(lit, arg, alen); lit[alen] = '\0';
+    if (q_http_client_scheme_is(lit, alen)) {   /* peachq extension (owner 2026-12-08): kdb rejects a URL */
+        ray_t* url = ray_str(lit, alen);
+        ray_t* src = RAY_IS_ERR(url) ? url : q_http_client_read_slice(url, 0, -1);
+        ray_release(url);
+        if (RAY_IS_ERR(src)) return src;
+        ray_t* esig = NULL;
+        int rc = q_ctx_run_named_src(lit, (const char*)ray_data(src), (size_t)q_count(src), stdout, stderr, &esig);
+        ray_release(src);
+        return q_ctx_run_abort(rc, esig);
+    }
 
     char found[PATH_MAX];                                 /* stable copy of the resolved path */
     int  ok = q_sys_load_find(lit, alen, found);
