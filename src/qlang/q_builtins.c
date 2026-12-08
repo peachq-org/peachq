@@ -78,13 +78,10 @@ static ray_t* id_table(ray_t* x) {
     int64_t stack[64];
     int64_t* used = (nc <= 64) ? stack : (int64_t*)malloc((size_t)nc * sizeof(int64_t));
     if (!used) { ray_release(out); return q_err(QE_WSFULL); }
-    for (int64_t c = 0; c < nc; c++) {
-        int64_t nm = q_registry_name_sanitize(ray_table_col_name(x, c));
-        nm = q_name_dedup(nm, used, c, 1);
-        used[c] = nm;
-        out = ray_table_add_col(out, nm, ray_table_get_col_idx(x, c));
-        if (!out || RAY_IS_ERR(out)) break;
-    }
+    for (int64_t c = 0; c < nc; c++) used[c] = ray_table_col_name(x, c);
+    q_registry_names_id(used, nc);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++)
+        out = ray_table_add_col(out, used[c], ray_table_get_col_idx(x, c));
     if (used != stack) free(used);
     return out;
 }
@@ -101,13 +98,10 @@ static ray_t* id_dict(ray_t* x) {
     if (!used) { ray_release(nk); return q_err(QE_WSFULL); }
     for (int64_t i = 0; i < n; i++) {
         ray_t* ks = ray_sym_vec_cell(k, i);
-        int64_t id = ray_sym_intern_runtime(ray_str_ptr(ks), ray_str_len(ks));
-        id = q_registry_name_sanitize(id);
-        id = q_name_dedup(id, used, i, 1);
-        used[i] = id;
-        nk = ray_vec_append(nk, &id);
-        if (!nk || RAY_IS_ERR(nk)) break;
+        used[i] = ray_sym_intern_runtime(ray_str_ptr(ks), ray_str_len(ks));
     }
+    q_registry_names_id(used, n);
+    for (int64_t i = 0; i < n && nk && !RAY_IS_ERR(nk); i++) nk = ray_vec_append(nk, &used[i]);
     if (used != stack) free(used);
     if (!nk || RAY_IS_ERR(nk)) return nk ? nk : q_err(QE_OOM);
     ray_retain(v);

@@ -166,7 +166,7 @@ ray_t* q_key_wrap(ray_t* x);
 /* ===== 2. SHARED HELPERS — the lateral-dependency map =================== */
 
 /* ---- defined in q_registry.c ---- */
-int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous, int check_reserved);/* used by: builtins, table */
+int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous);/* used by: funsql, parse */
 ray_t* q_registry_lookup_name(const char* s, size_t n, q_valence_t valence);/* used by: builtins, fmt, parse, agg */
 bool q_registry_provenance(const ray_t* value, q_provenance_t* out);/* used by: fmt, join */
 

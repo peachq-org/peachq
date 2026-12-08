@@ -50,6 +50,9 @@ void q_eval_syms_reset(void);
  * it dispatches into lives in q_adverb.c.  Args BORROWED (C-NULL = elided
  * hole), result OWNED; `row` is fv's manifest row when known, NULL otherwise. */
 ray_t* q_eval_apply(ray_t* fv, const struct q_op* row, ray_t** args, int64_t n);
+/* q_eval_apply for an argument list as WRITTEN (the evaluator's application arm): an argument whose value is the
+ * projection hole is that slot elided. */
+ray_t* q_eval_apply_written(ray_t* fv, const struct q_op* row, ray_t** args, int64_t n);
 
 /* THE materialization boundary (materialization phase 1, design 2026-07-24):
  * the ONE home for the force operation.  A lazy DAG handle is forced to a

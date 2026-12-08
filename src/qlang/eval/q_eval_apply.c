@@ -1456,7 +1456,7 @@ static ray_t* proj_call(ray_t* proj, ray_t** args, int64_t n) {
         int open = slot_open(c[2 + i]), filled = open && ai < n;
         if (open) fn_rank++;
         merged[i] = filled ? args[ai++] : c[2 + i];
-        if (slot_open(merged[i])) holes++;
+        if (filled ? !merged[i] : open) holes++;   /* a hole VALUE given as an argument fills its slot */
         if (filled || c[2 + i]) written = i + 1;
     }
     if (ai < n) return q_err(QE_RANK);
@@ -1870,9 +1870,9 @@ static ray_t* enum_route(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
     return enum_decay_apply(fv, row, args, n);
 }
 
-/* kx's magic value: a hole ARGUMENT is an elision — a value of rank > 1, or an index into a container, projects on
- * that slot (`mv+10` is `+[;10]`, `1 2[mv]` is 1 2); a unary receives it as data (`null mv`, `enlist mv`), and so do
- * the identity and a symbol head, which resolves and re-enters here — owner 2026-09-30, lodash.q:74.
+/* kx's magic value: a hole in a WRITTEN argument list is an elision — a value of rank > 1, or an index into a
+ * container, projects on that slot (`mv+10` is `+[;10]`, `1 2[mv]` is 1 2); a unary receives it as data (`null mv`,
+ * `enlist mv`), and so do the identity and a symbol head — owner 2026-09-30, lodash.q:74.
  * Writes the elided copy to out and answers 1 when there was a hole to elide. */
 static int hole_args(ray_t* fv, ray_t** args, int64_t n, ray_t** out) {
     int64_t holes = 0;
@@ -1880,7 +1880,8 @@ static int hole_args(ray_t* fv, ray_t** args, int64_t n, ray_t** out) {
         if (Q_IS_HOLE(args[i])) holes++;
     if (!holes) return 0;
     if (q_eval_apply_is_fn(fv)) {
-        int64_t rank = rank_of(fv);
+        /* a projection reads at its head's rank: `~[(::)]mv` stays open (lodash.q:74) */
+        int64_t rank = q_eval_apply_carrier_kind(fv) == Q_EVAL_CAR_PROJ ? q_eval_apply_proj_nslots(fv) : rank_of(fv);
         if ((rank < 0 ? n : rank) < 2) return 0;
     } else if (!indexable(fv)) {
         return 0;
@@ -2091,7 +2092,7 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
 
 static int all_given(ray_t** args, int64_t n) {
     for (int64_t i = 0; i < n; i++)
-        if (!args[i] || Q_IS_HOLE(args[i])) return 0;
+        if (!args[i]) return 0;
     return 1;
 }
 
@@ -2140,9 +2141,6 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
             return map_binary((ray_binary_fn)(uintptr_t)fv->i64, row, args[0], args[1]);
         return verb_apply(fv, row, args, n);
     }
-    ray_t* elided[APPLY_MAX_ARGS];
-    if (hole_args(fv, args, n, elided)) args = elided;
-
     /* a keyword whose value is a composition or projection runs its row's kernel: recognised by the value, one index
      * probe (a derived function's is the adverb engine's own, by its operand's mono/mono_scan) */
     if ((kind == Q_EVAL_CAR_COMP || kind == Q_EVAL_CAR_PROJ) &&
@@ -2273,6 +2271,14 @@ ray_t* q_eval_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
     }
     if (r && RAY_IS_ERR(r)) return q_dbg_filter(r, fv, args, n);
     return r;
+}
+
+/* Only here is a hole an elision: an iterator, `.`/`@` and a callback hand theirs on as the value it is
+ * (`(::)~/:1_value {x+y}[;1]` is 10b, kx-auth init.q:337). */
+ray_t* q_eval_apply_written(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
+    ray_t* elided[APPLY_MAX_ARGS];
+    if (n <= APPLY_MAX_ARGS && hole_args(fv, args, n, elided)) args = elided;
+    return q_eval_apply(fv, row, args, n);
 }
 
 /* ===== the public value-apply seam ======================================= */

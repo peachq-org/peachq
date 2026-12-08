@@ -207,14 +207,14 @@ ray_t* q_registry_compose_value(void);
 ray_t* q_registry_iter_value(int adv);
 int    q_registry_iter_of(const ray_t* v);
 
-/* q-name sanitization shared by .Q.id and peachq construction paths that must
- * repair name clashes.  q_registry_name_sanitize returns an interned symbol id for the
- * `.Q.id` atom rule.  q_name_dedup takes an already-sanitized/generated symbol
- * and resolves reserved-word and previous-name clashes by appending 1,2,...
- * using the same table/dict column-name rule. */
+/* q_registry_name_sanitize answers an interned symbol id by the `.Q.id` atom rule.
+ * q_registry_names_id is `.Q.id`'s table rule over n names, in place: each is sanitized, a reserved word or `i`
+ * gains "1", then every repeat of a name gains its occurrence number until all differ
+ * (releases/ChangesIn4.1.md#qid; `x`x1`x is `x`x1`x11, KxSystems/csv test.q:134).
+ * q_name_dedup answers a generated name that clashes with none of the previous ones, appending 1,2,... */
 int64_t q_registry_name_sanitize(int64_t sym_id);
-int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous,
-                     int check_reserved);
+void    q_registry_names_id(int64_t* names, int64_t n);
+int64_t q_name_dedup(int64_t sym_id, const int64_t* previous, int64_t n_previous);
 
 /* kdb's keywords, unordered and owned: the syntax words and the keyword rows kdb codes as a word (23 and up, the
  * QKOP note in q_ops.c).  `.Q.res` shows them; no parse decision reads them. */
