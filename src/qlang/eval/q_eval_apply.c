@@ -588,9 +588,8 @@ static ray_t* map_unary(ray_unary_fn fn, ray_t* arg) {
         ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
         if (z) ray_release(z);
         /* A kernel narrower than its published domain rejects the argument's
-         * own type while still admitting a long (sqrt/exp/log take p m d n u v
-         * t per their domain/range tables; ours take only the numerics).  Ask
-         * the long before giving up, so the empty keeps the documented type. */
+         * own type while still admitting a long.  Ask the long before giving
+         * up, so the empty keeps the documented type. */
         if (!probe || RAY_IS_ERR(probe)) {
             probe_drop(probe);
             ray_t* zl = ray_i64(0);
