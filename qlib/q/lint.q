@@ -842,7 +842,7 @@
 .lint.i.cond_branches:{[nodes]
     k:nodes`kind;
     p:nodes`parent;
-    cond:where (k=`args) and ((k=`verb) and nodes[`text] like "$") nodes`left;
+    cond:where (k=`args) and ((k=`verb) and nodes[`text] like enlist "$") nodes`left;
     slots:where (k=`expr) and p in cond;
     slots:slots iasc nodes[`start] slots;
     by_cond:group p slots;
@@ -868,7 +868,7 @@
     k:nodes`kind;
     p:nodes`parent;
     left:nodes`left;
-    colon:(k=`verb) and nodes[`text] like ":";
+    colon:(k=`verb) and nodes[`text] like enlist ":";
     leading:.lint.i.leading[nodes;colon or @[count[k]#0b;assigned;:;1b]];
     filled:.lint.i.filled nodes;
     last_body:value .lint.i.last_body nodes;
@@ -894,7 +894,7 @@
     scope:nodes`scope;
     names:where (k=`name) and `lambda=k scope;
     after:nodes[`right] names;
-    plain:names where (t like ":") after;
+    plain:names where (t like enlist ":") after;
     syms:where (k=`sym) and `lambda=k scope;
     items:{1_"`" vs x} each t syms;
     named:.lint.i.scoped[raze (count each items)#'scope syms;raze items];
@@ -935,7 +935,7 @@
 
 .lint.i.casts:{[nodes;types]
     named:.lint.i.type_names[nodes;types];
-    named where ((nodes[`kind]=`verb) and nodes[`text] like "$") nodes[`right] named};
+    named where ((nodes[`kind]=`verb) and nodes[`text] like enlist "$") nodes[`right] named};
 
 / DEPRECATED_DATETIME: a datetime literal or .z.z .z.Z (ref/dotz.md:1132, :1147), and a type naming datetime before $
 / or as the first argument of $[...].
@@ -948,7 +948,7 @@
     alone:typed where (null nodes[`left] typed) and null nodes[`right] typed;
     slot:nodes[`parent] alone;
     args:nodes[`parent] slot;
-    is_dollar:(k=`verb) and t like "$";
+    is_dollar:(k=`verb) and t like enlist "$";
     bracket:alone where (k[args]=`args) and (null nodes[`left] slot) and is_dollar nodes[`left] args;
     word:{[t;i] t[i],\:" is a datetime, which is deprecated in favour of timestamp"}[t];
     cast_word:{[t;i] t[i],\:"$ casts to datetime, which is deprecated in favour of timestamp"}[t];
@@ -1215,7 +1215,7 @@
     assigns:where nodes`target;
     once:where 1=count each group .lint.i.full_names[nodes;assigns];
     syms:raze {`$1_"`" vs x} each t where (k=`sym) and not `params=k nodes`scope;
-    defs:where (k=`name) and (`stmt=k p p) and (null nodes`left) and (((t like ":") or t like "::") right) and
+    defs:where (k=`name) and (`stmt=k p p) and (null nodes`left) and (((t like enlist ":") or t like "::") right) and
         (`lambda=k after) and null right after;
     full:.lint.i.full_names[nodes;defs];
     keep:(full in called inter once) and not (full in syms) or (`$t defs) in syms;
@@ -1247,7 +1247,7 @@
     time:(k=`name) and t like ".z.[tT]";
     stamp:((k=`name) and t like ".z.[pPzZ]") or @[count[k]#0b;.lint.i.temporal_literals[nodes;12 15h];:;1b];
     cast:@[count[k]#0b;.lint.i.casts[nodes;.lint.i.DATETIME,.lint.i.TIMESTAMP];:;1b];
-    ends:((k=`verb) and t like ",") or (k=`name) and (t like "from") or (t like "where") or t like "by";
+    ends:((k=`verb) and t like enlist ",") or (k=`name) and (t like "from") or (t like "where") or t like "by";
     whole:(stamp or time) and (null nodes`right) or ends nodes`right;
     leftmost:where (k<>`comment) and (null left) and p>=0;
     first_child:@[count[k]#0N;p leftmost;:;leftmost];
@@ -1271,7 +1271,7 @@
     time_right:(operand[`time] and operand`whole) on_right;
     compare:(`$t verbs) in `$("<";">";"<=";">=";"=";"<>");
     hit:where (compare and (dated_left and time_right) or time_left and dated_right) or
-        (t[verbs] like "-") and time_left and dated_right;
+        (t[verbs] like enlist "-") and time_left and dated_right;
     msg:{[t;a;b] t[a]," against ",t[b],": .z.t and .z.T are times of day, so the date is ignored"}[t]'[on_left hit;
         on_right hit];
     .lint.i.finding[nodes;`TIME_OF_DAY_COMPARE;on_left hit;on_right hit;msg]};
@@ -1293,7 +1293,7 @@
     p:nodes`parent;
     t:nodes`text;
     right:nodes`right;
-    dollar:where (k=`verb) and (t like "$") and `args=k right;
+    dollar:where (k=`verb) and (t like enlist "$") and `args=k right;
     brackets:right dollar;
     slots:{x iasc y x}[;nodes`start] where (k=`expr) and p in brackets;
     by_bracket:slots group p slots;
@@ -1362,7 +1362,7 @@
     params:where (k=`name) and `params=k scope;
     named:where (k=`name) and `lambda=k scope;
     assigned:named where not nodes[`column] named;
-    plain:assigned where (`verb=k nodes[`right] assigned) and t[nodes[`right] assigned] like ":";
+    plain:assigned where (`verb=k nodes[`right] assigned) and t[nodes[`right] assigned] like enlist ":";
     target:assigned where nodes[`target] assigned;
     implicit:named where ((`$t named) in `x`y`z) and not nodes[`phrase] named;
     implicit:implicit where not (scope implicit) in nodes[`parent] where k=`params;

@@ -776,6 +776,8 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
 int q_vecop_is_compare(ray_t* (*f)(ray_t*, ray_t*)) { return answers_bool(op_of(f)); }
 /* a kernel whose answer is an item of one argument (Fill), so one domain's enums keep their domain through it */
 int q_vecop_picks(ray_t* (*f)(ray_t*, ray_t*)) { return op_of(f) == VO_FILL; }
+/* `~:`, whose symbol item is a file name (hdel), so a symbol vector is no list of numbers to compare with zero */
+int q_vecop_is_not(ray_t* (*f)(ray_t*)) { return (uintptr_t)f == (uintptr_t)q_not_wrap; }
 
 /* ===== the monadic seam: `null x`, `not x`, signum, reciprocal, the sign and libm verbs ====== */
 
@@ -971,7 +973,7 @@ static int null_body(const vctx_t* c, int64_t i0, int64_t m) {
 ray_t* q_vecop_unary(ray_t* (*f)(ray_t*), ray_t* x) {
     if ((uintptr_t)f == (uintptr_t)q_string_fn && x && x->type == RAY_BYTE_ONLY && x->len > 0) return q_string_fn(x);
     if (!x || RAY_IS_ERR(x) || !ray_is_vec(x)) return NULL;
-    if ((uintptr_t)f == (uintptr_t)q_not_wrap) return not_vec(x);
+    if (q_vecop_is_not(f)) return not_vec(x);
     if ((uintptr_t)f == (uintptr_t)q_signum_wrap) return signum_vec(x);
     if ((uintptr_t)f == (uintptr_t)q_reciprocal_wrap) return reciprocal_vec(x);
     if ((uintptr_t)f != (uintptr_t)q_null_wrap) return math_vec(f, x);

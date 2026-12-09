@@ -109,7 +109,7 @@
 .fs.walk:{[p;pattern]
     p:.path.path p;
     name:string .path.name p;
-    if[.fs.isfile p; :$[name like pattern; enlist name; ()]];
+    if[.fs.isfile p; :$[name like (),pattern; enlist name; ()]];
     raze {[p;pattern;kid]
         sub:` sv p,kid;
         found:.fs.walk[sub;pattern];

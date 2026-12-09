@@ -602,9 +602,9 @@ ray_t* q_max2_wrap(ray_t* a, ray_t* b) { return minmax2(a, b, 0); }
 
 /* q `not x` — "0b where x is not equal to zero, and 1b otherwise" (ref/not.md).
  * That IS `x=0`: ray_eq_fn already owns every lane's zero, the null rule
- * ("nulls and infinities never equal zero") and the symbol refusal.  `~:` is
- * also hdel (basics/parsetrees.md qfind"~:" -> `not`hdel): the symbol not
- * refuses is the file hdel deletes. */
+ * ("nulls and infinities never equal zero").  `~:` is also hdel
+ * (basics/parsetrees.md qfind"~:" -> `not`hdel): a symbol atom is hdel's — a file symbol is deleted, a plain one
+ * 'nyi; a symbol vector is 'type (atomic1). */
 ray_t* q_not_wrap(ray_t* x) {
     if (x && x->type == -RAY_SYM) return q_hdel_wrap(x);
     ray_t* z = ray_i64(0);
