@@ -17,7 +17,7 @@
 #include "qlang/eval/q_profile.h"
 #include "qlang/eval/q_dbg.h"  /* frame list + the error seams (basics/debug.md) */
 #include "qlang/q_prim.h"
-#include "qlang/q_builtins.h"  /* q_dotq_s_fn — `.Q.s` passes a partitioned table on to the display */
+#include "qlang/q_builtins.h"  /* q_dotq_s_fn (a deferred table reaching `.Q.s`); q_builtins_type_num */
 #include "qlang/parse/q_parse.h"  /* q_parse_lang_tree — the char-atom language arm */
 #include "qlang/eval/q_eval_internal.h"
 #include "qlang/eval/q_pattern.h"
@@ -1448,18 +1448,22 @@ static ray_t* proj_call(ray_t* proj, ray_t** args, int64_t n) {
     ray_t* fv = c[0];
     const q_op_t* row = q_registry_operand_row(proj);
     if (!row) row = row_unbox(c[1]);
-    int64_t rank = ray_block_len(proj) - 2;
+    int64_t slots = ray_block_len(proj) - 2, rank = slots;
     ray_t* merged[APPLY_MAX_ARGS];
     int64_t ai = 0, holes = 0, fn_rank = 0, written = 0;
     if (rank > APPLY_MAX_ARGS) return q_err(QE_RANK);
-    for (int64_t i = 0; i < rank; i++) {
+    for (int64_t i = 0; i < slots; i++) {
         int open = slot_open(c[2 + i]), filled = open && ai < n;
         if (open) fn_rank++;
         merged[i] = filled ? args[ai++] : c[2 + i];
         if (filled ? !merged[i] : open) holes++;   /* a hole VALUE given as an argument fills its slot */
         if (filled || c[2 + i]) written = i + 1;
     }
-    if (ai < n) return q_err(QE_RANK);
+    /* arguments past the slots extend them: with an elision among them the call projects again
+     * (`{[a;b] a+b}[1][;2]`), unchecked against the function's rank; without one it is 'rank */
+    for (; ai < n && rank < APPLY_MAX_ARGS; ai++, written = ++rank)
+        if (!(merged[rank] = args[ai])) holes++;
+    if (ai < n || (rank > slots && !holes)) return q_err(QE_RANK);
     if (holes > 0) {
         /* a part-filled paren literal projects OVER the list, never into the hidden ctor's slots, so
          * `get` reads back as (list;arg…) and a marker list stays recognisable by identity */
@@ -1595,9 +1599,16 @@ static uint64_t vary_ranks(const q_op_t* row) {
     return 0;
 }
 
+/* The dyad a unary keyword folds, whose Over is its binary form (`sum` is `+/`, basics/exposed-infrastructure.md:103-114):
+ * the manifest's `mono` read backwards.  NULL for any other value. */
+static const q_op_t* folded_dyad(ray_t* fv) {
+    const q_op_t* krow = fv->type == RAY_UNARY ? q_registry_row_of(fv, Q_MONADIC) : NULL;
+    return krow ? q_ops_fold_dyad(krow->name) : NULL;
+}
+
 /* a glyph's unary form counts (basics/exposed-infrastructure.md "Unary forms"): `-` is ranks 1 and 2 */
 static uint64_t fnval_ranks(ray_t* v) {
-    if (v->type == RAY_UNARY) return RANK_BIT(1);
+    if (v->type == RAY_UNARY) return RANK_BIT(1) | (folded_dyad(v) ? RANK_BIT(2) : 0);
     const q_op_t* row = q_registry_row_of(v, Q_DYADIC);
     uint64_t unary = row && row->mon.kind != QK_NONE ? RANK_BIT(1) : 0;
     if (v->type == RAY_BINARY) return unary | RANK_BIT(2);
@@ -2190,6 +2201,10 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
     }
 
     int64_t rank = rank_of(fv), holes = 0;
+    /* basics/application.md:421: a lambda or foreign function (as q types it, so `til` too) given more than its
+     * rank is 'rank, elided or not */
+    if (rank >= 0 && n > rank && (q_builtins_type_num(fv) == 100 || q_builtins_type_num(fv) == 112))
+        return q_err(QE_RANK);
     for (int64_t i = 0; i < n; i++)
         if (!args[i]) holes++;
     if (holes > 0) {
@@ -2198,7 +2213,12 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
     }
     if (fv == q_registry_compose_value()) return compose_apply(args, n);
     if (rank >= 0 && n < rank) return q_eval_apply_proj_new(fv, row, args, n, rank);
-    if (rank >= 0 && n > rank && fv->type != RAY_VARY) return q_err(QE_RANK);   /* a native's body answers for more */
+    /* a variadic native answers for more; a keyword folding a dyad takes two as its Over (`sum[x;y]` is `x+/y`) */
+    if (rank >= 0 && n > rank && fv->type != RAY_VARY) {
+        const q_op_t* drow = n == 2 ? folded_dyad(fv) : NULL;
+        ray_t* dv = q_eval_apply_manifest_value(drow, Q_DYADIC, &drow);
+        return dv ? q_adverb_apply(1 /* `/` over */, dv, drow, args, n) : q_err(QE_RANK);
+    }
     if (kind == Q_EVAL_CAR_COMP) return comp_call(fv, args, n);
     /* a manifest FNV overload matrix applied below its minimum rank PROJECTS
      * like any operator (kdb `?[x]` is `?[x;]`) */

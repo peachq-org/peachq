@@ -702,9 +702,12 @@ const q_op_t* q_ops_nested_dyad(const q_op_t* row) {
                     : row->nested == QNEST_FOLD ? row->name
                     : row->nested == QNEST_MEAN ? "sum"
                                                 : NULL;
-    if (!agg) return NULL;
+    return agg ? q_ops_fold_dyad(agg) : NULL;
+}
+
+const q_op_t* q_ops_fold_dyad(const char* keyword) {
     for (int i = 0; i < N_Q_OPS; i++)
-        if (Q_OPS[i].mono && strcmp(Q_OPS[i].mono, agg) == 0) return &Q_OPS[i];
+        if (Q_OPS[i].mono && strcmp(Q_OPS[i].mono, keyword) == 0) return &Q_OPS[i];
     return NULL;
 }
 
