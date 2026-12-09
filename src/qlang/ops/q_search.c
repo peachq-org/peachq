@@ -19,6 +19,7 @@
 #include "qlang/base/q_type.h"  /* the type-axis home: the shape predicates and the int-lane reads */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — within composes on `>=`/`<=`/`&` */
 #include "qlang/ops/q_index.h"  /* q_index_elem_at, q_index_rank — THE element-read home and its rank axis */
+#include "qlang/ops/q_dollar.h" /* q_dollar_cast — bin's int side widens to long */
 #include "qlang/ops/q_bang.h"   /* q_bang — a dict left of `in` rebuilt through the `!` home */
 #include "qlang/ops/q_table.h"  /* q_table_is_cell — the per-column rank rule a record probe is read under */
 #include "lang/eval.h"     /* ray_in_fn, ray_find_fn */
@@ -473,27 +474,26 @@ ray_t* q_search_find(ray_t* x, ray_t* y) {
 }
 
 /* ===== q `x bin y` / `x binr y` — binary search ============================
- * ref/bin.md: x sorted, y the same type (no promotion).  `bin` -> index of
- * the LAST item <= y (-1 below the domain); `binr` -> the FIRST item >= y
- * (count x past the end).  A simple same-type vector searches its storage
- * (bin_lane); every other shape orders through the `<` VERB, which errors
- * rather than guess an order the docs do not give.  Row-wise domains are
- * below (bin_rows). */
+ * kdbx/ref/bin.md:14: x sorted, y the same type, int and long mixed freely.
+ * `bin` -> index of the LAST item <= y (-1 below the domain); `binr` -> the
+ * FIRST item >= y (count x past the end).  A simple same-type vector searches
+ * its storage (bin_lane); every other shape orders through the `<` VERB, which
+ * errors rather than guess an order the docs do not give.  Row-wise domains
+ * are below (bin_rows). */
 
 /* Total order on two values: -1/0/1, *err on an incomparable pair.  Atoms
  * defer to `<`; deeper ranks compare item-by-item then break ties on length
  * (bin.md "items are lexicographically sorted").
  *
- * Atoms must carry the SAME tag: bin.md's domain is "an atom of exactly the
- * same type (no type promotion)", and `<` WOULD promote (1 2 3 bin 2.5 would
- * answer 1 rather than refuse).  Delegating order must not silently widen the
- * verb, so the pair is rejected here instead. */
+ * Atoms carry the SAME tag, or the int/long pair: any other mix (a float y
+ * with a long x) is 'type, and `<` WOULD promote it (1 2 3 bin 2.5 would
+ * answer 1 rather than refuse), so the pair is rejected here instead. */
 static int ord_cmp(ray_t* a, ray_t* b, int* err) {
     if (!a || !b) { *err = 1; return 0; }
     if (a == b || atom_eq(a, b)) return 0;
     if (ray_is_atom(a) != ray_is_atom(b)) { *err = 1; return 0; }
     if (ray_is_atom(a)) {
-        if (a->type != b->type) { *err = 1; return 0; }
+        if (a->type != b->type && !q_type_widens(a->type, b->type)) { *err = 1; return 0; }
         ray_t* f = q_registry_lookup_name("<", 1, Q_DYADIC);   /* borrowed */
         ray_t* av[2] = { a, b };
         ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
@@ -676,6 +676,15 @@ static ray_t* bin_search(ray_t* x, ray_t* y, int right) {
         return keys_at(keys, i);
     }
     if (!ray_is_vec(x) && x->type != RAY_LIST) return q_err(QE_TYPE);
+    /* one lane: the int side widens to long, except an int x under one long probe, which ord_cmp orders in log n */
+    if (q_type_widens(x->type, y->type) && (x->type == RAY_I64 || !ray_is_atom(y))) {
+        ray_t* wx = q_dollar_cast(RAY_I64, x);
+        ray_t* wy = q_dollar_cast(RAY_I64, y);
+        ray_t* r = RAY_IS_ERR(wx) ? wx : RAY_IS_ERR(wy) ? wy : bin_search(wx, wy, right);
+        if (r != wx) ray_release(wx);
+        if (r != wy) ray_release(wy);
+        return r;
+    }
     if (bin_lane(x, y)) return bin_lane_search(x, y, right);
     int64_t n = q_count(x);
     int err = 0;
