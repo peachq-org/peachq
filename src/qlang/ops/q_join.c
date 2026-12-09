@@ -224,7 +224,10 @@ static ray_t* qj_key_tables(ray_t* x, ray_t* y, ray_t* keys, int64_t ord, const 
         /* a key column a side lacks signals its name, as select does (IsItQ 08_joins.q:69 '`k*') */
         bad = nm ? q_err_name(ray_str_ptr(nm), ray_str_len(nm)) : !xc || !yc ? q_err(QE_TYPE) : q_enum_meet(xc, yc, i == ord, m);
         if (bad) break;
-        if (i == ord && m[0]->type == RAY_SYM && m[1]->type == RAY_SYM) bad = qj_sym_ranks(m);
+        /* x's key values are admitted against y's typed key column as Find admits a needle: a symbol key beside a
+         * long is 'type (IsItQ 08_joins.q:111) */
+        if (ray_is_vec(m[1]) && m[1]->type != RAY_STR && !q_search_admits(m[1], m[0])) bad = q_err(QE_TYPE);
+        else if (i == ord && m[0]->type == RAY_SYM && m[1]->type == RAY_SYM) bad = qj_sym_ranks(m);
         for (int s = 0; s < 2; s++) {
             if (!bad && !RAY_IS_ERR(out[s])) out[s] = ray_table_add_col(out[s], ke[i]->i64, m[s]);
             ray_release(m[s]);
@@ -1207,9 +1210,9 @@ static ray_t* qj_wj_core(ray_t* w, ray_t* f, ray_t* t, ray_t* spec, int mode) {
 }
 
 /* Is every (f;`c) of spec an aggregate the engine kernel computes into a new column of t?  It applies the base
- * aggregate q's f binds (its routing name) to each window, so where it answers it answers as q does; where it declines,
- * .Q.i.wj answers.  min and max keep to long and float columns, the kernel's before this law, until an empty window's
- * extreme is decided (lawJoinTest testWjNoQuoteInWindow). */
+ * aggregate q's f binds (its routing name) to each window, so where it answers it answers as q does, an empty window
+ * the aggregate of an empty list (IsItQ 08_joins.q:99); where it declines, .Q.i.wj answers.  min and max keep to long
+ * and float columns, the lanes ray_reduce_range folds. */
 static int qj_wj_kernel_answers(ray_t* t, ray_t* qt, ray_t* spec) {
     static const char* const known[] = { "avg", "count", "dev", "first", "last", "max", "min", "stddev", "sum", "var",
                                          "var_pop" };

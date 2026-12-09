@@ -49,8 +49,8 @@
 / ref/med.md "equivalent to {avg x (iasc x)@floor .5*-1 0+count x,:()}";
 / the atom-listify is spelled 1#x (`,:()` amend unsupported; `(),x` boxes); .Q.c.mid x is (iasc x)@floor .5*-1 0+count x
 / the page gives the middle items; their mean is avg's except for two longs, which kdb sums in the integer lane, so it
-/ wraps: med 0W 0W is -1f (IsItQ 12_builtins.q:88)
-.q.med:{x:$[0h>type x;1#x;x];m:x .Q.c.mid x;$[7h=type m;(sum m)%sum not null m;avg m]}
+/ wraps: med 0W 0W is -1f (IsItQ 12_builtins.q:88); med () is `float$() (IsItQ 90_enumerated.q:1078)
+.q.med:{x:$[0h>type x;1#x;x];if[()~x;:`float$()];m:x .Q.c.mid x;$[7h=type m;(sum m)%sum not null m;avg m]}
 / infix keywords (lexer row stays; registry cell rebound from these post-load)
 / the iterator keywords: ref/parse.md:72 shows each as k){x'y}, learn/views.md:264 peach as k){x':y}; over scan prior
 / take the same shape undocumented.  q spells a derived function applied prefix bracketed (ref/iterators.md:94-100)
