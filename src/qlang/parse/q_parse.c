@@ -27,6 +27,7 @@
 #include "qlang/parse/q_tok.h"    /* q_tok_literal, q_tok_word, q_tok_word_starts — the literal scanner */
 #include "qlang/q_registry.h" /* q_registry_lookup_name, q_registry_is_infix, Q_DYADIC */
 #include "qlang/q_ops.h"      /* q_ops_find — the static lexical manifest */
+#include "qlang/q_prim.h"     /* q_list_collapse_atoms — a qSQL dict's constant values */
 #include "qlang/q_env.h"      /* q_env_ident_ok — a captured marker must be a q name */
 #include "qlang/io/q_duckdb.h" /* q_duckdb_params — the markers of a capturing text literal */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_is_fn(val) */
@@ -2016,6 +2017,13 @@ static ray_t *qsql_build_dict(ray_t **aliases, ray_t **vals, int n) {
     } else {
         valv = ray_list_new(n > 0 ? n : 1);
         for (int i = 0; i < n; i++) valv = ray_list_append(valv, vals[i]);
+        /* a run of same-typed constant atoms collapses to a vector, as `!` builds it (IsItQ 14_parse_forms.q:17:
+         * `update a:1` holds ,1 as 7h); a sym atom is a column name, so sym runs stay boxed */
+        if (n && vals[0] && vals[0]->type != -RAY_SYM) {
+            ray_t *c = q_list_collapse_atoms(valv);
+            ray_release(valv);
+            valv = c;
+        }
     }
     for (int i = 0; i < n; i++) { ray_release(aliases[i]); ray_release(vals[i]); }
     return ray_dict_new(keys, valv);   /* consumes keys, valv */
@@ -2176,7 +2184,9 @@ static ray_t *qsql_norm_where(ray_t *phrases) {
 /* delete column-list `a`: the col names as a symbol VECTOR, ENLISTED like every
  * symvec constant in a tree (parsetrees.md "lists of symbols are enlisted" —
  * `,,`b`), so one eval of the slot yields the functional symvec.  A bare 1-elem
- * symvec would instead eval to the ATOM (parsetrees.md:26 eval enlist`x -> `x). */
+ * symvec would instead eval to the ATOM (parsetrees.md:26 eval enlist`x -> `x).
+ * No columns (a row delete) is the empty symvec itself, which has no name to
+ * quote (IsItQ 14_parse_forms.q:18). */
 static ray_t *qsql_norm_delete_a(ray_t *phrases) {
     int64_t n = q_count(phrases);
     ray_t **ph = (ray_t **)ray_data(phrases);
@@ -2191,7 +2201,7 @@ static ray_t *qsql_norm_delete_a(ray_t *phrases) {
         }
         a = symvec_add(a, x->i64);
     }
-    return q_list(&a, 1);
+    return n ? q_list(&a, 1) : a;
 }
 
 /* Normalize a raw phrase list into its functional slot.
