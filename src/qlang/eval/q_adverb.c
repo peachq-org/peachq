@@ -286,8 +286,8 @@ static ray_t* acc_unary(ray_t* fv, const q_op_t* frow, ray_t* x, int keep) {
     ray_t* r;
     /* raze owns its empties: `(,/)""` is `""` (owner 2026-10-04), so `,`'s identity `()` must not answer first */
     if (q_type_is_iter(x) && q_count(x) == 0 && !structural) {
-        /* `()` has no type to name an identity, so its keyword answers: `(+/)()` is `sum ()` (#87) */
-        r = mv && x->type == RAY_LIST ? NULL : acc_empty(fv, frow, NULL, keep, mv != NULL);
+        /* `()` has no type to name an identity, so it keeps none: `(+/)()` is `sum ()` and `(-/)()` is `()` (#87) */
+        r = acc_empty(fv, x->type == RAY_LIST ? NULL : frow, NULL, keep, mv != NULL);
         if (!r) r = q_eval_apply(mv, mrow, &x, 1);
     } else if (mv)
         r = q_eval_apply(mv, mrow, &x, 1);
@@ -585,7 +585,8 @@ static ray_t* prior_vector(ray_t* fv, const q_op_t* frow, ray_t* prev, ray_t* x,
 
 /* Each Prior: fv between each item and the one before it.  Applied as a
  * binary the left argument IS the seed; applied as a unary the seed is the
- * value's identity element when q knows one, else `first 0#x` (ref/maps.md:274). */
+ * value's identity in x's type when its fold over an empty answers one, else
+ * `first 0#x` (ref/maps.md:274). */
 static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
     ray_t* dv = iter_dict_vals(x);               /* prior is uniform: re-keys */
     if (dv) return dict_rekey(x, prior_each(fv, frow, seed, dv));
@@ -615,17 +616,24 @@ static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
     ray_t* prev = seed;
     if (prev) ray_retain(prev);
     else {
-        prev = frow ? q_ops_identity(frow->name, QI_VALUE) : NULL;
-        /* the identity carries the ARGUMENT's element type (ref/deltas.md: `deltas 1 2h` is the
-         * uniform 1 1i — a long 0 would promote the first pair to j and the rest to i) */
-        if (prev && ray_is_atom(prev) && ray_is_vec(x)) {
+        /* the seed is the fold of x's empty, the identity a typed empty keeps (`(&/)0#x` is x's own infinity); a
+         * general x has no type, so it reads the fold at long.  Cast, because `-` and `%` answer a long:
+         * `deltas 1 2h` is the uniform 1 1i (ref/deltas.md) */
+        ray_t* none = ray_is_vec(x) ? q_typed_empty_like(ray_list_new(0), x) : ray_vec_new(RAY_I64, 0);
+        prev = frow ? acc_unary(fv, frow, none, 0) : NULL;
+        ray_release(none);
+        if (prev && !RAY_IS_ERR(prev) && !ray_is_atom(prev)) { ray_release(prev); prev = NULL; }
+        if (prev && !RAY_IS_ERR(prev) && ray_is_vec(x)) {
             ray_t* c = q_dollar_cast(x->type, prev);
             ray_release(prev);
             prev = c;
         }
-        /* no identity: `first 0#x` IS the out-of-range read x[count x] (ref/apply.md Index) — the typed null, a
-         * table's null row, and for a general list the null shaped like its first item, which is what makes
-         * basics/comparison.md:220's mixed-atom `(>=) prior` answer 11111b where `()` would not */
+        /* a seed that fails is the answer wherever there is an item to pair it with */
+        if (prev && RAY_IS_ERR(prev) && q_count(x)) { ray_release(x); return prev; }
+        /* a fold that answers no atom (`,` its empty, a verb with no identity `()`) leaves `first 0#x`, the
+         * out-of-range read x[count x] (ref/apply.md Index) — the typed null, a table's null row, and for a
+         * general list the null shaped like its first item, which is what makes basics/comparison.md:220's
+         * mixed-atom `(>=) prior` answer 11111b where `()` would not */
         if (!prev && q_type_is_iter(x)) {
             ray_t* n = ray_i64(q_count(x));
             prev = q_index_at(x, &n, 1);
@@ -633,8 +641,9 @@ static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
         }
         if (!prev) { prev = RAY_NULL_OBJ; ray_retain(prev); }
     }
-    /* unseeded `~':` never matches its first item (ref/differ.md:19); the typed-null seed would match a leading 0b or null */
-    bool lead_miss = !seed && frow && strcmp(frow->name, "~") == 0;
+    /* unseeded `~':` and `=':` never match their first item (ref/differ.md:19; IsItQ `(=':)(0n;1.5)` is 00b); a
+     * null seed would match a leading 0b or null */
+    bool lead_miss = !seed && frow && (strcmp(frow->name, "~") == 0 || strcmp(frow->name, "=") == 0);
     ray_t* r = prior_vector(fv, frow, prev, x, lead_miss);
     if (!r && !q_type_is_iter(x)) {
         ray_t* av[2] = { x, prev };
@@ -642,11 +651,17 @@ static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
     } else if (!r) {
         int64_t len = q_count(x);
         ray_t* l = ray_list_new(len);
+        const q_op_t* nrow = q_ops_find("~", 1);          /* monadic `~` is not */
         for (int64_t i = 0; i < len; i++) {
             ray_t* cur = q_index_elem_at(x, i);
-            ray_t* av[2] = { cur, prev };
-            ray_t* e = i == 0 && lead_miss ? ray_bool(false)
-                                           : q_splay_contained(q_eval_apply_concrete(q_eval_apply(fv, frow, av, 2)));
+            bool miss = i == 0 && lead_miss;      /* the miss is shaped by the item: it reads itself, negated */
+            ray_t* av[2] = { cur, miss ? cur : prev };
+            ray_t* e = q_splay_contained(q_eval_apply_concrete(q_eval_apply(fv, frow, av, 2)));
+            if (miss && !RAY_IS_ERR(e)) {
+                ray_t* hit = e;
+                e = q_eval_apply(q_registry_row_value(nrow, Q_MONADIC), nrow, &hit, 1);
+                ray_release(hit);
+            }
             ray_release(prev);
             prev = cur;
             if (RAY_IS_ERR(e)) { ray_release(l); l = e; break; }
