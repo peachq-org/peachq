@@ -780,16 +780,30 @@ static ray_t* bang_unique(ray_t* names, ray_t* vals) {
     return d;
 }
 
-/* The AGGREGATE law (basics/qsql.md:430): phrases that ALL gave atoms make the
- * ONE-row result table — `select sum a from ([]a:1 2 3)` is a single 6.  It is
- * qSQL's law, not `flip`'s: an all-atom column dict is 'rank everywhere else,
- * so a Select states the exception itself.  Consumes vals. */
-static ray_t* agg_conform(ray_t* vals) {
+/* x applies an aggregate or `count`, read off the manifest's family column */
+static int agg_head(ray_t* x) {
+    int64_t n = x && x->type == RAY_LIST ? q_count(x) : 0;
+    ray_t** e = n ? (ray_t**)ray_data(x) : NULL;
+    if (n < 2 || n > 3 || !e[0]) return 0;
+    const q_op_t* row = e[0]->type == (n == 2 ? RAY_UNARY : RAY_BINARY)
+                            ? q_registry_row_of(e[0], n == 2 ? Q_MONADIC : Q_DYADIC) : NULL;
+    return q_registry_family(row) == Q_FAM_AGGREGATE ||
+           (n == 2 && e[0] == q_registry_lookup_name("count", 5, Q_MONADIC));
+}
+
+/* The AGGREGATE law (basics/qsql.md:430): phrases that ALL gave atoms, or are
+ * an explicit aggregate (qsql.md §Special functions, "enlisting results"), make
+ * the ONE-row result table — `select sum a from ([]a:1 2 3)` is a single 6,
+ * `select first w` one row holding a string.  It is qSQL's law, not `flip`'s:
+ * an all-atom column dict is 'rank everywhere else, so a Select states the
+ * exception itself.  trees (borrowed, NULL for none) are the phrases.  Consumes vals. */
+static ray_t* agg_conform(ray_t* vals, ray_t* trees) {
     int64_t n = vals->type == RAY_LIST ? q_count(vals) : 0;
     if (n == 0) return vals;
     ray_t** e = (ray_t**)ray_data(vals);
+    ray_t** tr = trees && trees->type == RAY_LIST ? (ray_t**)ray_data(trees) : NULL;
     for (int64_t i = 0; i < n; i++)
-        if (!e[i] || !ray_is_atom(e[i])) return vals;
+        if (!e[i] || !(ray_is_atom(e[i]) || (tr && agg_head(tr[i])))) return vals;
     ray_t* out = ray_list_new(n);
     for (int64_t i = 0; i < n && !RAY_IS_ERR(out); i++) {
         ray_t* c = q_enlist_wrap(&e[i], 1);
@@ -810,7 +824,7 @@ static ray_t* cols_table(ray_t* names, ray_t* rng, ray_t* t, ray_t* idx, int con
     if (RAY_IS_ERR(vals)) return vals;
     int dict = q_type_is_dict(t);            /* a dict source's Select is names!values: the flip back */
     if (dict) { ray_t* c = q_list_collapse(vals); ray_release(vals); vals = c; }
-    else vals = agg_conform(vals);
+    else vals = agg_conform(vals, conform ? NULL : rng);
     if (!vals || RAY_IS_ERR(vals)) return vals ? vals : q_err(QE_TYPE);
     ray_t* d = bang_unique(names, vals);
     ray_release(vals);
@@ -992,12 +1006,8 @@ static int by_rowwise(ray_t* x, ray_t* t) {
 static int by_is_agg(ray_t* x, ray_t* t, int lambda) {
     int64_t n = x && x->type == RAY_LIST ? q_count(x) : 0;
     ray_t** e = n ? (ray_t**)ray_data(x) : NULL;
-    if (n < 2 || n > 3 || !e[0]) return 0;
-    const q_op_t* row = e[0]->type == (n == 2 ? RAY_UNARY : RAY_BINARY)
-                            ? q_registry_row_of(e[0], n == 2 ? Q_MONADIC : Q_DYADIC) : NULL;
-    if (q_registry_family(row) != Q_FAM_AGGREGATE &&
-        !(n == 2 && e[0] == q_registry_lookup_name("count", 5, Q_MONADIC)) &&
-        !(n == 2 && lambda && q_eval_apply_carrier_kind(e[0]) == Q_EVAL_CAR_LAMBDA && e[1] && e[1]->type == -RAY_SYM &&
+    if (!agg_head(x) &&
+        !(n == 2 && lambda && e[0] && q_eval_apply_carrier_kind(e[0]) == Q_EVAL_CAR_LAMBDA && e[1] && e[1]->type == -RAY_SYM &&
           by_col_name(e[1]->i64, t)))
         return 0;
     for (int64_t k = 1; k < n; k++)

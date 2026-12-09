@@ -2101,8 +2101,8 @@ static ray_t *qsql_alias_dedup(int64_t id, ray_t **aliases, int na) {
 }
 
 /* A phrase list's columns: an alias phrase keys on its written name (*named
- * set), suffixed like a derived one when `alias_written` (a select's list:
- * the table it builds never holds one name twice); a bare phrase derives its
+ * set), suffixed like a derived one when `alias_written` (a select or update
+ * list: the table it builds never holds one name twice); a bare phrase derives its
  * output name via qsql_derive_alias over the converted phrase.  Fills the
  * OWNED aliases/vals; answers the count. */
 static int qsql_phrase_cols(ray_t *phrases, ray_t **aliases, ray_t **vals, int *named, int alias_written) {
@@ -2131,7 +2131,7 @@ static int qsql_phrase_cols(ray_t *phrases, ray_t **aliases, ray_t **vals, int *
 static ray_t *qsql_norm_dict(ray_t *phrases, int verb) {
     ray_t *aliases[QSQL_MAXCOLS], *vals[QSQL_MAXCOLS];
     int named[QSQL_MAXCOLS];
-    int na = qsql_phrase_cols(phrases, aliases, vals, named, verb == QSQL_V_SELECT);
+    int na = qsql_phrase_cols(phrases, aliases, vals, named, verb != QSQL_V_EXEC);
     return qsql_build_dict(aliases, vals, na);       /* consumes aliases/vals */
 }
 
