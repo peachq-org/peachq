@@ -239,7 +239,7 @@ ray_t* q_til_wrap(ray_t* x) {
 /* q `where` / monadic `&` — a long or int vector repeats each index i, x[i] times
  * (`where 2 3 1` -> 0 0 1 1 1 2; `where 0 1 0 1 0 1` -> 1 3 5).  Base
  * ray_where_fn handles the boolean-mask form, so delegate for it and anything
- * else.  Result is a long vector (kdb).  Negative counts are 'domain. */
+ * else.  Result is a long vector (kdb). */
 ray_t* q_where_wrap(ray_t* x) {
     /* a dict indexes its RANGE, not `til count d`: the keys gathered by
      * `where value d` (ref/where.md, q_ops.c FAMILY AUDIT).  Recursing reaches
@@ -254,15 +254,15 @@ ray_t* q_where_wrap(ray_t* x) {
     }
     /* an index is long whatever the input, and an empty has no 1s (owner ruling 2026-09-09; ref/where.md is silent) */
     if (x && (x->type == RAY_LIST || ray_is_vec(x)) && !q_count(x)) return q_type_empty(RAY_I64);
-    /* the counts are long or int, a null one 'limit (IsItQ 90_enumerated:1536,1544) */
+    /* counts are long or int, a short 'type (IsItQ 90_enumerated:1544); a negative one, null included, is 'limit
+     * (90_enumerated:1536; q-lint intrinsic_runtime.json:56-61) */
     if (x && x->type == RAY_I16) return q_err(QE_TYPE);
     if (x && (x->type == RAY_I64 || x->type == RAY_I32)) {
         int64_t n = q_count(x);
         int64_t total = 0;
         for (int64_t i = 0; i < n; i++) {
             int64_t c = q_type_ivec_get(x, i);
-            if (q_type_vec_is_null(x, i)) return q_err(QE_LIMIT);
-            if (c < 0) return q_err(QE_DOMAIN);
+            if (c < 0) return q_err(QE_LIMIT);
             total += c;
         }
         ray_t* out = ray_vec_new(RAY_I64, total);

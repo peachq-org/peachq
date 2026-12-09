@@ -333,6 +333,7 @@ ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
 ray_t* q_rotate_wrap(ray_t* n, ray_t* x) {
     int64_t k, len = len_of(x);
     if (!q_type_strict_i64(n, &k) || len < 0) return q_err(QE_TYPE);
+    if (RAY_ATOM_IS_NULL(n)) return q_err(QE_DOMAIN);
     if (len == 0) { ray_retain(x); return x; }
     return slice_at(x, ((k % len) + len) % len, len, len, 1);
 }
