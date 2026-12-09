@@ -43,6 +43,7 @@
  */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_vecop.h"
+#include "qlang/ops/q_dollar.h"        /* q_dollar_float_lane — q div rounds its float divisor */
 #include "qlang/q_registry_internal.h" /* the compare/min2/max2/fill/null/xbar wrapper roster */
 #include "qlang/base/q_type.h"         /* q_type_common + the numeric/float tag memberships */
 #include "qlang/q_builtins.h"         /* q_string_fn — a byte vector strings whole */
@@ -76,7 +77,7 @@ static vop_t op_of(ray_t* (*f)(ray_t*, ray_t*)) {
     if (p == (uintptr_t)ray_add_fn) return VO_ADD;
     if (p == (uintptr_t)ray_sub_fn) return VO_SUB;
     if (p == (uintptr_t)ray_mul_fn) return VO_MUL;
-    if (p == (uintptr_t)ray_idiv_fn) return VO_IDIV;
+    if (p == (uintptr_t)ray_idiv_fn || p == (uintptr_t)q_div_wrap) return VO_IDIV;
     if (p == (uintptr_t)ray_mod_fn) return VO_MOD;
     if (p == (uintptr_t)ray_div_fn) return VO_DIV;
     if (p == (uintptr_t)q_xexp_wrap) return VO_XEXP;
@@ -220,6 +221,14 @@ static const int64_t* int_run(int64_t* buf, const arg_t* a, int64_t i, int64_t m
     return buf;
 }
 
+/* q div's float divisor as the long it casts to, so the int lane divides it exactly; a NaN is the long null */
+static const int64_t* count_run(int64_t* buf, const arg_t* a, int64_t i, int64_t m) {
+    double fbuf[LANE_RUN];
+    const double* p = flt_run(fbuf, a, i, m);
+    for (int64_t k = 0; k < (a->p ? m : 1); k++) buf[k] = p[k] != p[k] ? NULL_I64 : q_dollar_float_lane(RAY_I64, p[k]);
+    return buf;
+}
+
 static const uint8_t* byte_run(const arg_t* a, int64_t i) { return a->p ? (const uint8_t*)a->p + i : &a->a.b; }
 
 /* Everything one call decides, fixed before the first row.  A lane BODY answers rows [i0, i0+m) of `out`, m <=
@@ -236,6 +245,7 @@ struct vctx_s {
     int64_t sx, sy;                        /* temporal_rt's ns factors */
     vuop_t uop;
     double (*fn)(double);                  /* VU_FLT's libm function */
+    int round_y;                           /* q div's float divisor is the long it casts to (count_run) */
 };
 
 /* THE lane kernel: rows [start, end) of the answer, for ANY range, cut into the runs a body's scratch holds.  Ranges
@@ -568,7 +578,8 @@ static int8_t temporal_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8
 
 static int arith_body(const vctx_t* c, int64_t i0, int64_t m) {
     int64_t xbuf[LANE_RUN], ybuf[LANE_RUN];
-    const int64_t *px = int_run(xbuf, &c->x, i0, m), *py = int_run(ybuf, &c->y, i0, m);
+    const int64_t *px = int_run(xbuf, &c->x, i0, m);
+    const int64_t *py = c->round_y ? count_run(ybuf, &c->y, i0, m) : int_run(ybuf, &c->y, i0, m);
     int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
     int w = ray_type_sizes[c->rt];
     switch (c->op) {
@@ -661,7 +672,8 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
 static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_t* y, int8_t xt, int8_t yt, int xv,
                            int yv, int64_t n) {
     vctx_t c = {.op = op, .rt = float_rt(op, xt, yt)};
-    lane_t ln = c.rt ? LN_DBL : LN_INT;
+    c.round_y = f == q_div_wrap && (c.rt == RAY_I64 || c.rt == RAY_I32);
+    lane_t ln = c.rt && !c.round_y ? LN_DBL : LN_INT;
     if (!c.rt) {
         if (op >= VO_DIV) return NULL;
         if (op <= VO_MUL && (RAY_IS_TEMPORAL(xt) || RAY_IS_TEMPORAL(yt))) c.rt = temporal_rt(f, op, xt, yt, &c.sx, &c.sy);
@@ -670,7 +682,7 @@ static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_
     }
     c.body = ln == LN_DBL ? float_body : c.sx ? ns_body : arith_body;
     c.x = arg_make(x, xt, xv, ln);
-    c.y = arg_make(y, yt, yv, ln);
+    c.y = arg_make(y, yt, yv, c.round_y ? LN_DBL : ln);
     return lane_drive(&c, n);
 }
 

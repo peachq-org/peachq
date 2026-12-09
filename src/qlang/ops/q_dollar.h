@@ -12,6 +12,7 @@
 
 #include <rayforce.h>
 #include <stdint.h>
+#include <math.h>
 
 /* The `$` verb.  Borrowed operands; returns an OWNED value or error. */
 ray_t* q_dollar(ray_t* x, ray_t* y);
@@ -29,9 +30,22 @@ int8_t q_cast_designator(ray_t* t, int* is_tok, int* is_identity);
 /* a symbol `$` reads as a cast target or a temporal component (`year`mm`dd`hh`uu`ss`week), never an enum domain */
 int q_dollar_names_field(ray_t* t);
 
+/* THE one place a float becomes an integer of tag's width (tag a positive
+ * integer or int-backed temporal tag): half away from zero
+ * ("j"$-2.5 is -3, IsItQ on q 5.0.20260723; ref/div.md:24), and past tag's
+ * range, ±inf included, its ±0W (`long$0w is 0W, ref/cast.md; qcheck
+ * t/review.q:3 needs "j"$1e300 -> 0W).  Not for a NaN.  Inline: compute
+ * lanes read it per element. */
+static inline int64_t q_dollar_float_lane(int8_t tag, double v) {
+    int64_t w = 0;
+    ray_type_inf(tag, v > 0, &w);
+    double r = round(v);
+    return (v > 0 ? r >= (double)w : r <= (double)w) ? w : (int64_t)r;
+}
+
 /* Convert x to the tag type with q semantics: a boxed list distributes per
- * element (collapsed); float sources pre-round via rint (kdb ties-even) for
- * integer targets; symbol target is identity on syms and Tok on strings; "c"$
+ * element (collapsed); a float reaches an integer or int-backed temporal
+ * through q_dollar_float_lane; symbol target is identity on syms and Tok on strings; "c"$
  * packs an int list into one string; an empty general list becomes the typed
  * empty.  Typed vectors are cast WHOLE.  Returns owned; 'type when x has no conversion to tag. */
 ray_t* q_dollar_cast(int8_t tag, ray_t* x);

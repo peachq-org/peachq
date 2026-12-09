@@ -181,11 +181,6 @@ static ray_t* cast_str(ray_t* x) {
     return q_err(QE_TYPE);
 }
 
-/* Integer targets (I64/I32/I16): kdb ROUNDS floats HALF-TO-EVEN (banker's:
- * `long$3.7 -> 4, "j"$2.5 -> 2, `int$6.6 -> 7 — cast.md ex + the banked golden
- * cond/cast_cond_simple:9) where rayfall `as` truncates, so pre-round via rint()
- * here; the rest is base's.  (The timestored guide's `int$100.5 -> 101 is a
- * third-party error — real kdb gives 100 by banker's rounding.) */
 /* A vector cast's rows run under core/runner.h; cast_run sets HAS_NULLS after the join, never a body. */
 typedef struct {
     ray_t* x;
@@ -240,15 +235,6 @@ static ray_t* q_cast_real(ray_t* x) {
     return f;
 }
 
-/* A float beyond the target's range, ±inf included, saturates to its ±0W (`long$0w` -> 0W; the infinity
- * corresponding to numeric x is min 0#x, ref/cast.md; qcheck t/review.q:3 needs "j"$1e300 -> 0W). */
-static int64_t cast_float_lane(int8_t tag, double v) {
-    int64_t w = 0;
-    ray_type_inf(tag, v > 0, &w);
-    double r = rint(v);
-    return (v > 0 ? r >= (double)w : r <= (double)w) ? w : (int64_t)r;
-}
-
 static void put_int(void* d, int8_t tag, int64_t i, int64_t v, int null) {
     if (tag == RAY_I64) ((int64_t*)d)[i] = null ? NULL_I64 : v;
     else if (tag == RAY_I32) ((int32_t*)d)[i] = null ? NULL_I32 : (int32_t)v;
@@ -261,7 +247,7 @@ static int float_int_rows(void* ctx, int64_t i0, int64_t i1) {
     for (int64_t i = i0; i < i1; i++) {
         double v = c->st == RAY_F64 ? ((const double*)c->src)[i] : (double)((const float*)c->src)[i];
         int null = isnan(v);
-        put_int(c->dst, c->tag, i, null ? 0 : cast_float_lane(c->tag, v), null);
+        put_int(c->dst, c->tag, i, null ? 0 : q_dollar_float_lane(c->tag, v), null);
         any |= null;
     }
     return any;
@@ -283,22 +269,23 @@ static int int_narrow_rows(void* ctx, int64_t i0, int64_t i1) {
     return any;
 }
 
+/* A float atom or vector as tag, one pass over the integer lane of tag's width: an int-backed temporal counts its unit
+ * as the int or long it casts to (`date$5.5 is 2000.01.07, IsItQ), not datetime's days (qstudio-private's
+ * KdbHelperDataTableImageTest renders `timestamp$110.11 on 2000.01.01). */
+static ray_t* cast_float_count(int8_t tag, int8_t lane, ray_t* x) {
+    if (ray_is_atom(x))                                 /* F32 atoms store f64 payload */
+        return RAY_ATOM_IS_NULL(x) ? ray_typed_null((int8_t)-tag)
+                                   : make_typed_int((int8_t)-tag, q_dollar_float_lane(lane, x->f64));
+    int64_t n = q_count(x);
+    ray_t* out = ray_vec_new(tag, n);
+    if (RAY_IS_ERR(out)) return out;
+    out->len = n;
+    cast_rows_t c = {.src = ray_data(x), .st = x->type, .tag = lane};
+    return cast_run(out, float_int_rows, &c);
+}
+
 static ray_t* cast_int(int8_t tag, ray_t* x) {
-    if (x && (x->type == -RAY_F64 || x->type == -RAY_F32)) {
-        if (RAY_ATOM_IS_NULL(x)) return ray_typed_null((int8_t)-tag);
-        int64_t v = cast_float_lane(tag, x->f64);       /* F32 atoms store f64 payload */
-        if (tag == RAY_I64) return ray_i64(v);
-        if (tag == RAY_I32) return ray_i32((int32_t)v);
-        return ray_i16((int16_t)v);
-    }
-    if (x && (x->type == RAY_F64 || x->type == RAY_F32)) {
-        int64_t n = q_count(x);
-        ray_t* out = ray_vec_new(tag, n);
-        if (RAY_IS_ERR(out)) return out;
-        out->len = n;
-        cast_rows_t c = {.src = ray_data(x), .st = x->type, .tag = tag};
-        return cast_run(out, float_int_rows, &c);
-    }
+    if (q_type_is_float_tag(q_type_elem_tag(x))) return cast_float_count(tag, tag, x);
     /* Owner ruling 2026-08-11: an integral infinity NARROWING to a smaller int
      * saturates to the target's ±0W (`int$0W -> 0Wi), extending the float-
      * source law above.  Widening keeps the bit pattern (ref/cast.md:193-204
@@ -328,9 +315,9 @@ static ray_t* cast_int(int8_t tag, ray_t* x) {
  * it.  One char = char atom -> byte ATOM; else a byte vector of the raw chars
  * (empty string -> empty byte vector).  Integer sources take the low byte
  * (modular: "x"$3 4 5 -> 0x030405, cast.qcmd) — base's U8 arm passes int
- * VECTORS through untouched, so own them here.  Byte joins the integer family
- * for float rounding (derived — byte float-cast is unpinned); float null ->
- * 0x00: byte has no null (basics/datatypes.md blank column). */
+ * VECTORS through untouched, so own them here.  A float is the long it casts to
+ * (`byte$1.5 0n 2.5 is 0x020003, IsItQ); its null -> 0x00: byte has no null
+ * (basics/datatypes.md blank column). */
 /* ref/cast.md:120 — longs greater than 0wi cast to 0xff. */
 static uint8_t cast_u8_scalar(int64_t v) {
     return v > INT32_MAX ? 0xff : (uint8_t)v;
@@ -348,7 +335,7 @@ static ray_t* cast_u8(ray_t* x) {
         return ray_vec_from_raw(RAY_BYTE_ONLY, ray_data(x), q_count(x));
     if (x && (x->type == -RAY_F64 || x->type == -RAY_F32)) {
         if (RAY_ATOM_IS_NULL(x)) return ray_u8(0);
-        return ray_u8((uint8_t)(int64_t)rint(x->f64));  /* F32 stores f64 */
+        return ray_u8(cast_u8_scalar(q_dollar_float_lane(RAY_I64, x->f64)));  /* F32 stores f64 */
     }
     if (x && (x->type == RAY_F64 || x->type == RAY_F32)) {
         int64_t n = q_count(x);
@@ -359,7 +346,7 @@ static ray_t* cast_u8(ray_t* x) {
         for (int64_t i = 0; i < n; i++) {
             double v = is64 ? ((const double*)ray_data(x))[i]
                             : (double)((const float*)ray_data(x))[i];
-            ((uint8_t*)ray_data(out))[i] = isnan(v) ? 0 : (uint8_t)(int64_t)rint(v);
+            ((uint8_t*)ray_data(out))[i] = isnan(v) ? 0 : cast_u8_scalar(q_dollar_float_lane(RAY_I64, v));
         }
         return out;
     }
@@ -447,15 +434,6 @@ static ray_t* cast_timestamp(ray_t* x) {
         out->len = n;
         cast_rows_t c = {.src = ray_data(x)};
         return cast_run(out, time_stamp_rows, &c);
-    }
-    /* a float counts nanoseconds as the long it casts to, not datetime's days: qstudio-private's
-     * KdbHelperDataTableImageTest golden renders `timestamp$110.11 on 2000.01.01 */
-    if (x && (x->type == -RAY_F64 || x->type == -RAY_F32 || x->type == RAY_F64 || x->type == RAY_F32)) {
-        ray_t* ns = cast_int(RAY_I64, x);
-        if (!ns || RAY_IS_ERR(ns)) return ns;
-        ray_t* r = cast_delegate(RAY_TIMESTAMP, ns);
-        ray_release(ns);
-        return r;
     }
     return cast_delegate(RAY_TIMESTAMP, x);
 }
@@ -662,6 +640,8 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
         ray_release(out);
         return c;
     }
+    if (RAY_IS_TEMPORAL(tag) && q_type_is_float_tag(q_type_elem_tag(x)))
+        return cast_float_count(tag, RAY_IS_TEMPORAL64(tag) ? RAY_I64 : RAY_I32, x);
     switch ((ray_type_e)tag) {
     case RAY_CHARV: break;                   /* hoisted above: the atom pack; nested lists distributed */
     case RAY_LIST: break;                    /* tag 0 is not a cast designator */

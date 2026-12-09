@@ -8,6 +8,7 @@
  * at `%1$r`.  fmt does no argument stepping of its own by the time it runs. */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_strfmt.h"
+#include "qlang/ops/q_dollar.h"
 #include "qlang/io/q_strfmt_abi.h"
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"
@@ -115,12 +116,12 @@ static int sf_conv_lane(char c) {
 }
 
 /* The strict lanes own every read but bool (no int-index width) and the float
- * round, which is `"j"$`'s half-to-even — the cast KX documents for %d. */
+ * round, which is `"j"$`'s — the cast KX documents for %d. */
 static int64_t sf_i64(ray_t* v) {
     int64_t r;
     double  d;
     if (q_type_strict_i64(v, &r)) return r;
-    if (q_type_strict_f64(v, &d)) return (int64_t)llrint(d);
+    if (q_type_strict_f64(v, &d)) return isnan(d) ? NULL_I64 : q_dollar_float_lane(RAY_I64, d);
     return q_type_as_i64(v);
 }
 
