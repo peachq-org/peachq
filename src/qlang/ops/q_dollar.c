@@ -146,10 +146,10 @@ static ray_t* cast_str(ray_t* x) {
         free(buf);
         return r;
     }
-    /* float/real -> char rides the byte cast (`char$65e -> "A", cast.md:20
-     * designator row): cast_u8 owns the float rounding law. */
-    if (x && (x->type == -RAY_F64 || x->type == -RAY_F32 ||
-              x->type == RAY_F64  || x->type == RAY_F32)) {
+    /* a float or temporal -> char rides the byte cast, its low byte (`char$65e -> "A",
+     * cast.md:20; `char$2020.01.02 -> "\212", IsItQ on q 5.0.20260723) */
+    int8_t st = (int8_t)-q_type_elem_tag(x);
+    if (q_type_is_float_tag(st) || RAY_IS_TEMPORAL(st)) {
         ray_t* b = cast_u8(x);
         if (!b || RAY_IS_ERR(b)) return b;
         ray_t* r = cast_str(b);
@@ -253,17 +253,22 @@ static int float_int_rows(void* ctx, int64_t i0, int64_t i1) {
     return any;
 }
 
+/* the target's ±0W bounds every value narrowing to it, so an infinity is the target's own */
+static int64_t clamp_count(int8_t tag, int64_t v) {
+    int64_t w = 0;
+    ray_type_inf(tag, 1, &w);
+    return v > w ? w : v < -w ? -w : v;
+}
+
 /* only a sentinel is asked of ray_vec_is_null: whether it is the null is the vector's HAS_NULLS to say */
 static int int_narrow_rows(void* ctx, int64_t i0, int64_t i1) {
     const cast_rows_t* c = ctx;
-    int64_t inf = 0, nul = c->st == RAY_I64 ? NULL_I64 : NULL_I32;
-    ray_type_inf(c->st, 1, &inf);
+    int64_t nul = c->st == RAY_I64 ? NULL_I64 : NULL_I32;
     int any = 0;
     for (int64_t i = i0; i < i1; i++) {
         int64_t v = c->st == RAY_I64 ? ((const int64_t*)c->src)[i] : (int64_t)((const int32_t*)c->src)[i];
         int null = v == nul && ray_vec_is_null(c->x, i);
-        if (!null && (v == inf || v == -inf)) ray_type_inf(c->tag, v > 0, &v);
-        put_int(c->dst, c->tag, i, v, null);
+        put_int(c->dst, c->tag, i, clamp_count(c->tag, v), null);
         any |= null;
     }
     return any;
@@ -286,25 +291,21 @@ static ray_t* cast_float_count(int8_t tag, int8_t lane, ray_t* x) {
 
 static ray_t* cast_int(int8_t tag, ray_t* x) {
     if (q_type_is_float_tag(q_type_elem_tag(x))) return cast_float_count(tag, tag, x);
-    /* Owner ruling 2026-08-11: an integral infinity NARROWING to a smaller int
-     * saturates to the target's ±0W (`int$0W -> 0Wi), extending the float-
-     * source law above.  Widening keeps the bit pattern (ref/cast.md:193-204
-     * pins `float$0Wh -> 32767f), nulls stay typed nulls, and finite out-of-
-     * range values still truncate — all via base's arms below. */
-    if (x && (x->type == -RAY_I64 || x->type == -RAY_I32) &&
-        ray_elem_size((int8_t)-x->type) > ray_elem_size(tag) && q_type_is_inf(x)) {
-        int64_t v = x->type == -RAY_I64 ? x->i64 : (int64_t)x->i32;
-        int64_t inf = 0;
-        ray_type_inf(tag, v > 0, &inf);
-        return tag == RAY_I32 ? ray_i32((int32_t)inf) : ray_i16((int16_t)inf);
-    }
-    if (x && (x->type == RAY_I64 || x->type == RAY_I32) &&
-        ray_elem_size(x->type) > ray_elem_size(tag)) {
+    /* An int-backed value NARROWING to a short or int saturates at the target's ±0W, a temporal by its count (IsItQ
+     * on q 5.0.20260723: `short$12:34:56 is 0Wh, `int$0D01:02:03 0Wi; owner ruling 2026-08-11 for `int$0W).
+     * Widening keeps the bit pattern (ref/cast.md:193-204 pins `float$0Wh -> 32767f) and is base's. */
+    int8_t st = (int8_t)-q_type_elem_tag(x);
+    if ((st == RAY_I64 || st == RAY_I32 || RAY_IS_TEMPORAL(st)) && ray_elem_size(st) > ray_elem_size(tag)) {
+        int8_t lane = ray_elem_size(st) == 8 ? RAY_I64 : RAY_I32;
+        int64_t v;
+        if (ray_is_atom(x))
+            return RAY_ATOM_IS_NULL(x) || !q_type_strict_i64(x, &v) ? ray_typed_null((int8_t)-tag)
+                                                                    : make_typed_int((int8_t)-tag, clamp_count(tag, v));
         int64_t n = q_count(x);
         ray_t* out = ray_vec_new(tag, n);
         if (RAY_IS_ERR(out)) return out;
         out->len = n;
-        cast_rows_t c = {.x = x, .src = ray_data(x), .st = x->type, .tag = tag};
+        cast_rows_t c = {.x = x, .src = ray_data(x), .st = lane, .tag = tag};
         return cast_run(out, int_narrow_rows, &c);
     }
     return cast_delegate(tag, x);
@@ -385,23 +386,6 @@ static int date_stamp_rows(void* ctx, int64_t i0, int64_t i1) {
     return any;
 }
 
-static int time_stamp_rows(void* ctx, int64_t i0, int64_t i1) {
-    const cast_rows_t* c = ctx;
-    const int32_t* d = c->src;
-    int64_t* o = c->dst;
-    int any = 0;
-    for (int64_t i = i0; i < i1; i++) {
-        int null = d[i] == NULL_I32;
-        int64_t src, dst = 0;
-        ray_type_inf(RAY_TIME, d[i] > 0, &src);
-        o[i] = null ? NULL_I64
-             : (d[i] == src && ray_type_inf(RAY_TIMESTAMP, d[i] > 0, &dst)) ? dst
-             : (int64_t)d[i] * 1000000LL;
-        any |= null;
-    }
-    return any;
-}
-
 static ray_t* cast_timestamp(ray_t* x) {
     if (x && x->type == -RAY_DATE) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_TIMESTAMP);
@@ -414,26 +398,6 @@ static ray_t* cast_timestamp(ray_t* x) {
         out->len = n;
         cast_rows_t c = {.src = ray_data(x)};
         return cast_run(out, date_stamp_rows, &c);
-    }
-    /* kdb `timestamp$time keeps the TIME OF DAY (ms -> ns on day 0, derived:
-     * time is ms-of-day, timestamp ns; base's same-width path relabels the
-     * raw ms payload as ns — a wrong answer, caught by the designator audit).
-     * Sentinels map across (0Nt -> 0Np, +-0Wt -> +-0Wp). */
-    if (x && x->type == -RAY_TIME) {
-        if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_TIMESTAMP);
-        int64_t src, dst;
-        ray_type_inf(RAY_TIME, x->i32 > 0, &src);
-        if (x->i32 == src && ray_type_inf(RAY_TIMESTAMP, x->i32 > 0, &dst))
-            return ray_timestamp(dst);
-        return ray_timestamp((int64_t)x->i32 * 1000000LL);
-    }
-    if (x && x->type == RAY_TIME) {
-        int64_t n = q_count(x);
-        ray_t* out = ray_vec_new(RAY_TIMESTAMP, n > 0 ? n : 1);
-        if (RAY_IS_ERR(out)) return out;
-        out->len = n;
-        cast_rows_t c = {.src = ray_data(x)};
-        return cast_run(out, time_stamp_rows, &c);
     }
     return cast_delegate(RAY_TIMESTAMP, x);
 }
@@ -540,8 +504,8 @@ static int temporal_rows(void* ctx, int64_t i0, int64_t i1) {
     return any;
 }
 
-/* A long reaches a 32-bit temporal through the int lane, so its infinities saturate as `int$ does ("u"$0W -> 0Wu,
- * qcheck t/types.q:14); finite values truncate there exactly as base's own arm does. */
+/* A long reaches a 32-bit temporal through the int lane, so it saturates as `int$ does ("u"$0W -> 0Wu,
+ * qcheck t/types.q:14). */
 static ray_t* cast_temporal32(int8_t tag, ray_t* x) {
     ray_t* lane = cast_temporal_vec(tag, x);
     if (lane) return lane;
@@ -553,17 +517,14 @@ static ray_t* cast_temporal32(int8_t tag, ray_t* x) {
     return r;
 }
 
-/* Symbol target: `symbol$sym is identity; strings follow the Tok law
- * (ref/tok.md Symbols: `$"hello" -> `hello, blanks trimmed, `$"" -> `) —
- * the cast/tok distinction has no doc-visible difference for sym targets.
- * Every other source has no conversion: 'type. */
+/* Symbol target: `symbol$sym is identity and every other source, a string
+ * included, has no conversion: 'type (IsItQ on q 5.0.20260723: `symbol$"a" and
+ * `symbol$"abac"; q-lint shapes.cases:209).  Text becomes a symbol by Tok, `$. */
 static ray_t* cast_sym(ray_t* x) {
     if (x && (x->type == -RAY_SYM || x->type == RAY_SYM)) {
         ray_retain(x);
         return x;
     }
-    const char* p; int64_t n;
-    if (x && q_str_text_bytes(x, &p, &n)) return q_tok(RAY_SYM, p, (size_t)n);
     return q_err(QE_TYPE);
 }
 
@@ -611,11 +572,11 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
      * every other target (owner ruling 2026-09-17). */
     if (tag == RAY_CHARV && !q_index_any_nested_item(x))
         return q_str_charv_out(cast_str(x));
-    /* numeric cast of char text = code points (`int$"ABC" -> 65 66 67i;
-     * `float$"AC" -> 65 67f, ref/log.md:101) — via the byte cast, then cast. */
+    /* numeric or temporal cast of char text = code points (`int$"ABC" -> 65 66 67i;
+     * `float$"AC" -> 65 67f, ref/log.md:101; `date$"a" -> 2000.04.07, IsItQ) — via the byte cast, then cast. */
     if (x && (x->type == RAY_CHARV || x->type == -RAY_CHARV) &&
         (tag == RAY_I16 || tag == RAY_I32 || tag == RAY_I64 ||
-         tag == RAY_F32 || tag == RAY_F64)) {
+         tag == RAY_F32 || tag == RAY_F64 || RAY_IS_TEMPORAL(tag))) {
         ray_t* b = cast_u8(x);
         if (!b || RAY_IS_ERR(b)) return b;
         ray_t* r = q_dollar_cast(tag, b);
@@ -640,6 +601,12 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
         ray_release(out);
         return c;
     }
+    /* A temporal reaches a temporal only through what both count: a date or month has no time of day and a duration no
+     * day (IsItQ on q 5.0.20260723: `time$2020.01.02, `minute$0Nd, `date$12:34:56.789, `timestamp$12:34:56.789 'type) */
+    int8_t st = (int8_t)-q_type_elem_tag(x);
+    if (RAY_IS_TEMPORAL(tag) && RAY_IS_TEMPORAL(st) &&
+        (clock_unit_ns(st) ? !clock_unit_ns(tag) : (st == RAY_DATE || st == RAY_MONTH) && clock_unit_ns(tag)))
+        return q_err(QE_TYPE);
     if (RAY_IS_TEMPORAL(tag) && q_type_is_float_tag(q_type_elem_tag(x)))
         return cast_float_count(tag, RAY_IS_TEMPORAL64(tag) ? RAY_I64 : RAY_I32, x);
     switch ((ray_type_e)tag) {

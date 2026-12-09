@@ -161,19 +161,36 @@ ray_t* q_xexp_wrap(ray_t* x, ray_t* y) {
     return ray_pow_fn(x, y);
 }
 
-/* q `x div y` is base's floor division, except that an int-backed x takes a float y as the long it casts to: `5 div
- * 2.5` is 1 and `5h div 1.5 0n 2.5` is 2 0N 1i (IsItQ on q 5.0.20260723), while `5.5 div 2.5` stays 2f.  xbar keeps
- * base's plain floor (ref/xbar.md "rounded down to the nearest multiple of x").  q_vecop's int lane reads the same
- * divisor (count_run). */
-ray_t* q_div_wrap(ray_t* x, ray_t* y) {
+/* An int-backed x takes a float y as the long it casts to, in div and so in mod (x-y*x div y): `5 div 2.5` is 1 and
+ * `5 mod 1.5 0n 2.5` is 2 0n 2.5 (IsItQ on q 5.0.20260723), while `5.5 div 2.5` stays 2f.  xbar keeps base's plain
+ * floor (ref/xbar.md "rounded down to the nearest multiple of x").  q_vecop's lanes read the same divisor. */
+static int div_rounds(ray_t* x, ray_t* y) {
     int8_t xt = q_type_elem_tag(x);
-    if (q_type_is_float_tag(xt) || xt == -RAY_DATETIME || !q_type_is_float_tag(q_type_elem_tag(y)))
-        return ray_idiv_fn(x, y);
+    return !q_type_is_float_tag(xt) && xt != -RAY_DATETIME && q_type_is_float_tag(q_type_elem_tag(y));
+}
+
+ray_t* q_div_wrap(ray_t* x, ray_t* y) {
+    if (!div_rounds(x, y)) return ray_idiv_fn(x, y);
     ray_t* n = q_dollar_cast(RAY_I64, y);
     if (RAY_IS_ERR(n)) return n;
     ray_t* r = ray_idiv_fn(x, n);
     ray_release(n);
     return r;
+}
+
+/* x-y*x div y over the rounded divisor; a divisor that rounds to zero, like a null, is the null */
+double q_math_round_mod(double x, double y) {
+    double n = y != y ? 0.0 : (double)q_dollar_float_lane(RAY_I64, y);
+    return n == 0.0 ? NAN : x - y * floor(x / n);
+}
+
+ray_t* q_mod_wrap(ray_t* x, ray_t* y) {
+    ray_t* r = ray_mod_fn(x, y);
+    if (RAY_IS_ERR(r) || !q_type_is_float_tag(r->type) || atom_is_oob_null(x) || atom_is_oob_null(y) || !div_rounds(x, y))
+        return r;
+    int8_t t = r->type;
+    ray_release(r);
+    return make_typed_float(t, q_math_round_mod(as_f64(x), as_f64(y)));
 }
 
 /* q `x xlog y` — base-x logarithm of y as a FLOAT: log(yf)/log(xf) with both

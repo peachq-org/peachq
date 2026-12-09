@@ -78,7 +78,7 @@ static vop_t op_of(ray_t* (*f)(ray_t*, ray_t*)) {
     if (p == (uintptr_t)ray_sub_fn) return VO_SUB;
     if (p == (uintptr_t)ray_mul_fn) return VO_MUL;
     if (p == (uintptr_t)ray_idiv_fn || p == (uintptr_t)q_div_wrap) return VO_IDIV;
-    if (p == (uintptr_t)ray_mod_fn) return VO_MOD;
+    if (p == (uintptr_t)ray_mod_fn || p == (uintptr_t)q_mod_wrap) return VO_MOD;
     if (p == (uintptr_t)ray_div_fn) return VO_DIV;
     if (p == (uintptr_t)q_xexp_wrap) return VO_XEXP;
     if (p == (uintptr_t)q_xlog_wrap) return VO_XLOG;
@@ -245,7 +245,7 @@ struct vctx_s {
     int64_t sx, sy;                        /* temporal_rt's ns factors */
     vuop_t uop;
     double (*fn)(double);                  /* VU_FLT's libm function */
-    int round_y;                           /* q div's float divisor is the long it casts to (count_run) */
+    int round_y;                           /* q div's and mod's float divisor is the long it casts to */
 };
 
 /* THE lane kernel: rows [start, end) of the answer, for ANY range, cut into the runs a body's scratch holds.  Ranges
@@ -661,7 +661,7 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
         case VO_SUB: FLT_OP(x - y); break;
         case VO_MUL: FLT_OP(x * y); break;
         case VO_IDIV: FLT_OP(y == 0.0 ? NAN : floor(x / y)); break;
-        case VO_MOD: FLT_OP(y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
+        case VO_MOD: FLT_OP(c->round_y ? q_math_round_mod(x, y) : y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
         case VO_XEXP: FLT_OP(xexp_f(x, y)); break;
         case VO_XLOG: FLT_OP(x != x || y != y ? NAN : log(y) / log(x)); break;
         default: FLT_OP(x / y); break;
@@ -672,8 +672,9 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
 static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_t* y, int8_t xt, int8_t yt, int xv,
                            int yv, int64_t n) {
     vctx_t c = {.op = op, .rt = float_rt(op, xt, yt)};
-    c.round_y = f == q_div_wrap && (c.rt == RAY_I64 || c.rt == RAY_I32);
-    lane_t ln = c.rt && !c.round_y ? LN_DBL : LN_INT;
+    c.round_y = (f == q_div_wrap && (c.rt == RAY_I64 || c.rt == RAY_I32)) ||
+                (f == q_mod_wrap && c.rt && !q_type_is_float_tag(xt) && q_type_is_float_tag(yt));
+    lane_t ln = c.rt && !(c.round_y && op == VO_IDIV) ? LN_DBL : LN_INT;
     if (!c.rt) {
         if (op >= VO_DIV) return NULL;
         if (op <= VO_MUL && (RAY_IS_TEMPORAL(xt) || RAY_IS_TEMPORAL(yt))) c.rt = temporal_rt(f, op, xt, yt, &c.sx, &c.sy);

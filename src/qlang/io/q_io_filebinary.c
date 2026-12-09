@@ -88,7 +88,7 @@ static ray_t* fb_text_col(const uint8_t* base, int64_t nrec, int64_t reclen,
         if (RAY_IS_ERR(out)) return out;
     }
     if (!sym) return out;
-    ray_t* v = q_dollar_cast(RAY_SYM, out);
+    ray_t* v = q_dollar_tok(RAY_SYM, out);
     ray_release(out);
     return v;
 }
