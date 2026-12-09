@@ -564,8 +564,9 @@ static ray_t* index_map(ray_t* x, ray_t* i, ray_t* const* rest, int64_t k) {
         ray_release(r);
     }
     /* at the terminal step the items ARE x's, so an empty gather keeps x's
-     * element type (`2 4 4 9 _ til 10` cuts to `` `long$() ``, ref/cut.md) */
-    return k == 0 ? q_typed_empty_like(collapse(out), x) : collapse(out);
+     * element type (`2 4 4 9 _ til 10` cuts to `` `long$() ``, ref/cut.md);
+     * a general index keeps its own, `1 2 3@()` is () (IsItQ 90_enumerated:8912) */
+    return k == 0 && !q_type_is_empty_list(i) ? q_typed_empty_like(collapse(out), x) : collapse(out);
 }
 
 /* An enum INDEX (owned; NULL: i0 stands): its positions into a list, and its values into a keyed table, whose row

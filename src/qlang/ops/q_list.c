@@ -15,6 +15,7 @@
 #include "lang/eval.h"     /* ray_take_fn, ray_xbar_fn */
 #include "lang/internal.h" /* ray_iasc_fn/ray_idesc_fn, RAY_IS_TEMPORAL64, ray_error */
 #include "qlang/ops/q_index.h" /* q_index_elem_at — the element read; q_index_at — the gather */
+#include "qlang/ops/q_key.h"   /* q_key_name — til of a symbol */
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64, the adaptive sym width */
 #include <stdint.h>        /* uintptr_t */
 #include <string.h>
@@ -218,9 +219,12 @@ ray_t* q_enlist_wrap(ray_t** args, int64_t n) {
  * too); base ray_til_fn is i64-only, so narrower widths widen through the
  * q_type_strict_i64 index lane MINUS its temporal admits — `til 09:30` is
  * 'type in q (and a timestamp payload would ask for exabytes).  Error paths
- * delegate unchanged. */
+ * delegate unchanged, but for the two rules below. */
 ray_t* q_til_wrap(ray_t* x) {
     int64_t n;
+    /* til is k's !x on an atom, so a symbol is key; a 0W count is 'limit (IsItQ 90_enumerated:1564,1571) */
+    if (q_type_is_sym_atom(x)) return q_key_name(x->i64);
+    if (x && x->type == -RAY_I64 && x->i64 == INT64_MAX) return q_err(QE_LIMIT);
     if (x && x->type == -RAY_BOOL) n = x->b8 ? 1 : 0;
     else if (!x || x->type == -RAY_I64 ||
              RAY_IS_TEMPORAL32(-x->type) || RAY_IS_TEMPORAL64(-x->type) ||
@@ -232,7 +236,7 @@ ray_t* q_til_wrap(ray_t* x) {
     return r;
 }
 
-/* q `where` / monadic `&` — an INTEGER vector repeats each index i, x[i] times
+/* q `where` / monadic `&` — a long or int vector repeats each index i, x[i] times
  * (`where 2 3 1` -> 0 0 1 1 1 2; `where 0 1 0 1 0 1` -> 1 3 5).  Base
  * ray_where_fn handles the boolean-mask form, so delegate for it and anything
  * else.  Result is a long vector (kdb).  Negative counts are 'domain. */
@@ -250,13 +254,14 @@ ray_t* q_where_wrap(ray_t* x) {
     }
     /* an index is long whatever the input, and an empty has no 1s (owner ruling 2026-09-09; ref/where.md is silent) */
     if (x && (x->type == RAY_LIST || ray_is_vec(x)) && !q_count(x)) return q_type_empty(RAY_I64);
-    if (x && (x->type == RAY_I64 || x->type == RAY_I32 || x->type == RAY_I16)) {
+    /* the counts are long or int, a null one 'limit (IsItQ 90_enumerated:1536,1544) */
+    if (x && x->type == RAY_I16) return q_err(QE_TYPE);
+    if (x && (x->type == RAY_I64 || x->type == RAY_I32)) {
         int64_t n = q_count(x);
         int64_t total = 0;
         for (int64_t i = 0; i < n; i++) {
-            int64_t c = (x->type == RAY_I64) ? ((const int64_t*)ray_data(x))[i]
-                      : (x->type == RAY_I32) ? (int64_t)((const int32_t*)ray_data(x))[i]
-                      : (int64_t)((const int16_t*)ray_data(x))[i];
+            int64_t c = q_type_ivec_get(x, i);
+            if (q_type_vec_is_null(x, i)) return q_err(QE_LIMIT);
             if (c < 0) return q_err(QE_DOMAIN);
             total += c;
         }
@@ -266,10 +271,7 @@ ray_t* q_where_wrap(ray_t* x) {
         int64_t* d = (int64_t*)ray_data(out);
         int64_t w = 0;
         for (int64_t i = 0; i < n; i++) {
-            int64_t c = (x->type == RAY_I64) ? ((const int64_t*)ray_data(x))[i]
-                      : (x->type == RAY_I32) ? (int64_t)((const int32_t*)ray_data(x))[i]
-                      : (int64_t)((const int16_t*)ray_data(x))[i];
-            for (int64_t k = 0; k < c; k++) d[w++] = i;
+            for (int64_t k = 0, c = q_type_ivec_get(x, i); k < c; k++) d[w++] = i;
         }
         return out;
     }

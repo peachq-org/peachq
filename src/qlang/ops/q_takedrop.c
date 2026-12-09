@@ -130,7 +130,13 @@ static ray_t* reshape_law(ray_t* y, const int64_t* d, int64_t r) {
     }
     int64_t prod = 1;
     for (int64_t i = 0; i < r; i++) prod *= d[i];
-    if (prod > 0 && total <= 0) return q_err(QE_LENGTH);
+    if (prod > 0 && total <= 0) {
+        if (!q_type_is_empty_list(y)) return q_err(QE_LENGTH);
+        ray_t* proto = q_enlist_wrap(&y, 1);   /* an empty general list fills with its prototype, as n#() does */
+        ray_t* res = RAY_IS_ERR(proto) ? proto : reshape_law(proto, d, r);
+        if (!RAY_IS_ERR(proto)) ray_release(proto);
+        return res;
+    }
     int64_t k = 0;
     return reshape_rec(y, d, r, total, &k);
 }
@@ -212,10 +218,18 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
         return r;
     }
     int64_t n;
-    if (q_type_is_int_vec(x) && q_count(x) >= 2) return reshape(x, y);
-    if (q_type_is_int_vec(x) && q_count(x) == 1)
-        n = q_type_ivec_get(x, 0);            /* V3.4: a rank-1 shape is n#y */
-    else if (!q_type_count_i64(x, &n))
+    if (q_type_is_int_vec(x)) {               /* a shape is long or int; its count is the rank (IsItQ 90_enumerated) */
+        if (x->type == RAY_I16) return q_err(QE_TYPE);
+        if (q_count(x) >= 2) return reshape(x, y);
+        if (q_count(x) == 0 && ray_is_atom(y)) { ray_retain(y); return y; }
+        if (q_count(x) == 1) {                /* V3.4: a rank-1 shape is n#y */
+            ray_t* n1 = q_index_elem_at(x, 0);
+            ray_t* r = !n1 || RAY_IS_ERR(n1) ? n1 : q_take_wrap(n1, y);
+            if (n1 && !RAY_IS_ERR(n1)) ray_release(n1);
+            return r;
+        }
+    }
+    if (!q_type_count_i64(x, &n))
         return ray_is_atom(x) ? q_err(QE_TYPE) : take_unify(take_kernel(y, x));
     /* take from an empty GENERAL list fills with its prototype — the empty
      * list itself: `flip (5#.Q.res)!(5#())` must be a 0-row table
@@ -235,13 +249,16 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
     return take_unify(take_run(y, n));
 }
 
-/* the error a count-lane atom (bool or integer) earns: null or temporal is 'type, a ±0W take 'limit (IsItQ
- * 90_enumerated); NULL lets the verb's arms dispatch */
-static ray_t* count_error(ray_t* x, int take) {
+enum { COUNT_DROP, COUNT_TAKE, ITEM_INDEX };
+
+/* the error a count-lane atom (bool or integer) earns: null or temporal is 'type, a ±0W take 'limit; an item index
+ * is a long or an int, its null and 0W tolerated (IsItQ 90_enumerated); NULL lets the verb's arms dispatch */
+static ray_t* count_error(ray_t* x, int role) {
     int64_t n;
     if (!q_type_count_i64(x, &n)) return NULL;
+    if (role == ITEM_INDEX) return x->type == -RAY_I64 || x->type == -RAY_I32 ? NULL : q_err(QE_TYPE);
     if (RAY_ATOM_IS_NULL(x) || is_temporal(x)) return q_err(QE_TYPE);
-    return take && (n == INT64_MAX || n == -INT64_MAX) ? q_err(QE_LIMIT) : NULL;
+    return role == COUNT_TAKE && (n == INT64_MAX || n == -INT64_MAX) ? q_err(QE_LIMIT) : NULL;
 }
 
 /* q `x # y` — Take (ref/take.md): the kind of y picks the section, then the kind of x; borrows both args */
@@ -249,7 +266,7 @@ ray_t* q_take_wrap(ray_t* x, ray_t* y) {
     int64_t n;
     if (q_attr_set_admits(x, y)) return q_attr_set_dispatch(x, y);   /* `s#v — set attribute */
     if (!x || !y) return q_err(QE_TYPE);
-    ray_t* bad = count_error(x, 1);
+    ray_t* bad = count_error(x, COUNT_TAKE);
     if (bad) return bad;
     if (q_type_is_plain_dict(y))                                       /* any list names keys: x!y x */
         return q_type_strict_i64(x, &n) ? count_take(x, y) : q_funsql_entries_take(x, y);
@@ -262,7 +279,7 @@ ray_t* q_take_wrap(ray_t* x, ray_t* y) {
 
 /* q `x _ y` — Drop (ref/drop.md); borrows both args */
 ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
-    ray_t* bad = count_error(x, 0);
+    ray_t* bad = count_error(x, COUNT_DROP);
     if (bad) return bad;
     if (y && q_type_is_plain_dict(y)) {
         int64_t cnt;
@@ -287,6 +304,7 @@ ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
     int64_t i;                                /* an enum index is its position (ref/enumerate.md:32) */
     int at = y && y->type == -RAY_ENUM ? (i = y->i64, 1) : q_type_strict_i64(y, &i);
     if (x && (ray_is_vec(x) || q_type_is_iter(x)) && at) {   /* x _ i — delete item i; a table's are its rows */
+        if ((bad = count_error(y, ITEM_INDEX))) return bad;
         int64_t len = q_count(x);
         if (i < 0 || i >= len) { ray_retain(x); return x; }   /* Drop is tolerant */
         ray_t* idx = ray_vec_new(RAY_I64, len > 1 ? len - 1 : 1);

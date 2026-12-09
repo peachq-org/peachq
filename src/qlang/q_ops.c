@@ -467,7 +467,7 @@ static const q_op_t Q_OPS[] = {
     { "exp",     QLEX_KW,        QR_ENV("exp"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(34) },
     { "log",     QLEX_KW,        QR_ENV("log"),                QR_NONE,           NULL, 1, 0, "atomic", NULL, QKOP(33) },
     { "max",     QLEX_KW,        QR_FN1("max", q_max_wrap),    QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(28) },
-    { "min",     QLEX_KW,        QR_ENV("min"),                QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(27) },
+    { "min",     QLEX_KW,        QR_FN1("min", q_min_wrap),    QR_NONE,           NULL, 1, 0, "aggregate", NULL, .nested = QNEST_FOLD, QKOP(27) },
     /* rank == iasc iasc (ref/rank.md) — the grade family, rowid. */
     { "raze",    QLEX_KW,        QR_COVER("raze", q_raze_wrap), QR_NONE,          NULL, 1, 0, "structural", NULL },
     /* `enlist` is its OWN unary primitive 41, NOT a keyword cover for `,:` (12)
