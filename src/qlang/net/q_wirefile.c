@@ -1935,7 +1935,8 @@ static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y, ray_t* 
     for (int64_t c = 0; dic && c < nc; c++) {        /* every entry is judged before any column file is replaced */
         int cl, ca = 0, cv;
         if (wf_dic_triple(dic, ray_table_col_name(y, c), &cl, &ca, &cv) < 0) return q_err(QE_TYPE);
-        if (ca != 0 && ca != 1 && ca != 2 && ca != 4) return q_err(QE_NYI);   /* the codecs q_io_zip_write has */
+        ray_t* refused = ca ? q_io_zip_refuse(cl, ca, cv) : NULL;
+        if (refused) return refused;
     }
     ray_t* dompath = NULL;
     ray_t* names = ray_sym_vec_new(RAY_SYM_W64, nc);

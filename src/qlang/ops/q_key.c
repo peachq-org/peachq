@@ -13,11 +13,10 @@
 #include <string.h>
 
 ray_t* q_key_dir(int64_t hsym) {
-    ray_t* s = ray_sym_str(hsym);
-    if (!s) return q_err(QE_TYPE);
-    ray_t* p = ray_str(ray_str_ptr(s) + 1, ray_str_len(s) - 1);   /* past the leading ':' */
-    ray_release(s);
-    if (!p || RAY_IS_ERR(p)) return p ? p : q_err(QE_WSFULL);
+    ray_t* a = ray_sym(hsym);
+    ray_t* p = q_io_path_operand(a);                 /* a `::` path is beside the loading module */
+    ray_release(a);
+    if (!p || RAY_IS_ERR(p)) return p ? p : q_err(QE_TYPE);
     ray_t* ls = q_io_list(p);
     ray_release(p);
     return ls ? ls : ray_sym(hsym);                  /* a file -> the descriptor */

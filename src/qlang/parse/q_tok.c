@@ -231,12 +231,13 @@ static int lit_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-/* Past the gap between two strand items at src[p]: blanks, and any whole comment LINE among them — a script's
- * `a:1 2` / `/c` / ` 3` is one strand (learn/startingkdb/language.md:378) and the statement's text keeps the comment. */
+/* Past the gap between two strand items at src[p]: blanks, and any comment among them, a whole line or a blank and
+ * `/` ending one — a script's `a:1 2` / `/c` / ` 3` is one strand (learn/startingkdb/language.md:378), and so is
+ * `0  /c` / ` 5 26` (KxSystems/ax qdoc.q:10468); the statement's text keeps the comment. */
 static int lit_strand_gap(const char *src, int p) {
     for (int at_line = 0;; p++) {
         if (src[p] == '\n') at_line = 1;
-        else if (src[p] == '/' && at_line) {
+        else if (src[p] == '/' && (at_line || lit_ws(src[p - 1]))) {
             while (src[p + 1] && src[p + 1] != '\n') p++;
             at_line = 0;
         } else if (!lit_ws(src[p])) return p;

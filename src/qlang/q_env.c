@@ -1241,12 +1241,27 @@ int q_env_ctx_ok(const char* p, size_t len) {
     return 1;
 }
 
+/* A module's namespace is `.m.a` then its `0`-led segments; a `\d .z.m.x` below it is not a module of its own. */
+static int64_t env_module_root(int64_t ctx) {
+    const char* p; size_t n;
+    ray_t* s = ctx ? name_str(ctx, &p, &n) : NULL;
+    if (!s) return ctx;
+    int mod = n > 3 && !memcmp(p, ".m.", 3);
+    size_t e = 3;
+    while (mod && e < n && p[e] != '.') e++;
+    while (mod && e + 1 < n && p[e + 1] == '0')
+        for (e++; e < n && p[e] != '.'; e++) {}
+    int64_t root = mod && e < n ? ray_sym_intern_runtime(p, e) : ctx;
+    ray_release(s);
+    return root;
+}
+
 int64_t q_env_module_ctx(void) {
     ray_t* lam = q_eval_apply_frame_depth() > 0 ? q_dbg_self() : NULL, *ctx = NULL;
-    if (!lam) return ENV_CTX;
+    if (!lam) return env_module_root(ENV_CTX);
     q_eval_apply_lambda_parts(lam, NULL, NULL, &ctx);
     ray_release(lam);
-    return ctx ? ctx->i64 : 0;
+    return ctx ? env_module_root(ctx->i64) : 0;
 }
 
 int64_t q_env_module_name(int64_t sym) {

@@ -268,6 +268,9 @@ ray_t*  q_io_zipfd_open(q_io_zipfd_t* r, ray_t* pathstr);
 void    q_io_zipfd_close(q_io_zipfd_t* r);
 int64_t q_io_zipfd_pread(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_t off);
 
+/* NULL when q_io_zip_write takes (lbs;alg;lvl), else its refusal: 'nyi for the algorithm, 'domain for the rest. */
+ray_t* q_io_zip_refuse(int lbs, int alg, int lvl);
+
 /* Write `img` as a container of 2^lbs blocks: a compressed IPC message (alg 1), a zlib stream (alg 2) or a raw lz4hc
  * block (alg 4) each; others 'nyi.  A block compression does not pay for is stored (alg 0).  NULL or an owned error. */
 ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,

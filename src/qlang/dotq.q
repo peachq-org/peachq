@@ -373,9 +373,10 @@
 / docs/install.md); a name with leading dots starts at the loading module, each dot after the first one level up
 / (KxSystems/datagen devops/test.q `...devops, KxSystems/logging log.q `..printf)
 .Q.i.modlib:".",.Q.c.plat[],$[.z.o like "w*";".dll";".so"];
+.Q.i.modroot:{[up] .Q.c.beside "::",raze(up-1)#enlist "../"};
 .Q.i.modfiles:{[name]
   s:string name; up:(s=".")?0b;
-  roots:$[up;enlist .Q.c.beside "::",raze(up-1)#enlist "../";.Q.m.SP];
+  roots:$[up;enlist .Q.i.modroot up;.Q.m.SP];
   files:raze {$[count x;x,"/";x]}'[roots],/:\:("/" sv "." vs up _ s),/:(".q";"/init.q";.Q.i.modlib);
   files where {x~key x} each `$":",/:files};
 .Q.i.modfile:{[name] if[not count files:.Q.i.modfiles name;'string name]; first files};
@@ -386,12 +387,17 @@
 / kdbx-modules di/k4unit/init.q: the folder moduletest reads a module's test.csv from
 .Q.m.mp:{[name] .Q.c.mp .Q.i.modfile name};
 / a.b lives in `.m.a.0b (kdbx-modules di/timer/test.csv, kdb-q-ext-vscode scoping.json); a dotted name counts from
-/ the namespace of the module that is loading
+/ the namespace of the module that is loading, and outside one from its folder, so two scripts' ..foo stay apart
 .Q.i.modns:{[name]
   s:string name; up:(s=".")?0b; d:string system "d";
-  inside:$[up&d like ".m.*";(1-up)_"." vs 3_d;()];
+  / a folder is one segment, the digest of its path: a path is too long and too free to be a name
+  inside:$[up&d like ".m.*";(1-up)_"." vs 3_d;up;enlist "s",raze string 4#md5 .Q.i.abspath .Q.i.modroot up;()];
   segs:inside,"." vs up _ s;
   `$".m.","." sv @[segs;((count inside)_til count segs) except 0;"0",]};
+/ a path as one spelling of its file: absolute, with . and .. folded away
+.Q.i.abspath:{[path]
+  p:ssr[;"\\";"/"] $[(path like "/*") or path like "?:*";path;(system "cd"),"/",path];
+  $[p like "?:*";"";"/"],"/" sv {$[y~"..";-1_x;(y~"") or y~enlist ".";x;x,enlist y]}/[();"/" vs p]};
 .Q.i.mods:(`symbol$())!`symbol$();
 .Q.i.export:{[ns] $[`export in key ns;get .Q.dd[ns;`export];(::)]};
 / what a failed load left in ns goes before a retry; the modules loaded anywhere below it stay
