@@ -461,12 +461,16 @@ static inline __attribute__((always_inline)) ray_t* mw_pass(ray_t* out, const vo
 
 static ray_t* mwin(ray_t* nx, ray_t* x, q_mw_kind k) {
     int64_t N;
-    if (nx && !ray_is_atom(nx)) return q_err(QE_DOMAIN);
+    int minmax = k == MW_MAX || k == MW_MIN;
+    /* a list window is 'domain to msum/mcount/mdev and 'type to mmin/mmax; a null one is 'type to msum/mcount/mdev
+     * and a window to mmin/mmax (q-lint's q 5 oracle: intrinsic_runtime.json; claims: intrinsics.cases:1008,1019) */
+    if (nx && !ray_is_atom(nx) && !minmax) return q_err(QE_DOMAIN);
     if (!nx || RAY_IS_TEMPORAL(-nx->type) || !q_type_count_i64(nx, &N)) return q_err(QE_TYPE);   /* grid rows b x h i j */
+    if (RAY_ATOM_IS_NULL(nx) && !minmax) return q_err(QE_TYPE);
     if (!x) return q_err(QE_TYPE);
     if (ray_is_atom(x)) {          /* the dyadic grids probe atoms (tools.q ddt2): an atom answers as its one-item window */
         if (!is_numeric_or_temporal(x) && x->type != -RAY_GUID) {
-            if (k != MW_MAX && k != MW_MIN) return q_err(QE_TYPE);
+            if (!minmax) return q_err(QE_TYPE);
             ray_retain(x); return x;
         }
         ray_t* v = ray_enlist_fn(&x, 1);
@@ -478,7 +482,7 @@ static ray_t* mwin(ray_t* nx, ray_t* x, q_mw_kind k) {
         ray_release(r);
         return a;
     }
-    if (x->type == RAY_GUID && (k == MW_MAX || k == MW_MIN)) {
+    if (x->type == RAY_GUID && minmax) {
         if (N > 0) return guid_window(x, N, k == MW_MAX);
         if (k == MW_MIN) { ray_retain(x); return x; }
         ray_t* z = agg_vec_out(RAY_GUID, x->len);   /* empty windows answer null, as the numeric lanes do */
