@@ -498,8 +498,8 @@ static void probe_drop(ray_t* a) {
     else if (a) ray_release(a);
 }
 
-/* empty-input output-type probe: the stand-in carries the argument's OWN type,
- * so the kernel takes its normal path for that type instead of answering for a
+/* a typed argument's stand-in (the empty-input output-type probe, the mismatch check): it carries the
+ * argument's OWN type, so the kernel takes its normal path for that type instead of answering for a
  * fabricated long.  It must be a ZERO, not a typed null: `neg` shortcuts a null
  * to itself ("a null has no sign", ref/neg.md) and would skip the b->i
  * promotion its domain/range table sets.  q_dollar_cast is the one conversion
@@ -541,12 +541,28 @@ static ray_t* unary_one(ray_t* e, void* fn) { return ((ray_unary_fn)(uintptr_t)f
  * these only, since an atomic monad may act per item (`~:` of a file symbol deletes it). */
 static ray_unary_fn g_text_units[3];
 
+/* Two lists of different lengths answer 'length, but these verbs refuse a bad argument first (IsItQ on
+ * q 5.0.20260723): `-` a right argument `neg` refuses, and mod, div and xexp a typed vector their kernel refuses
+ * beside both a long and a float zero. */
+static ray_binary_fn g_sub, g_domain_first[3];
+static ray_unary_fn g_neg;
+
 void q_eval_apply_registry_ready(void) {
     static const char* const units[3] = { "string", "upper", "lower" };
     for (int i = 0; i < 3; i++) {
         ray_t* v = q_registry_row_value(q_ops_find(units[i], (int)strlen(units[i])), Q_MONADIC);
         g_text_units[i] = v && v->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)v->i64 : NULL;
     }
+    static const char* const firsts[3] = { "mod", "div", "xexp" };
+    for (int i = 0; i < 3; i++) {
+        ray_t* v = q_registry_row_value(q_ops_find(firsts[i], (int)strlen(firsts[i])), Q_DYADIC);
+        g_domain_first[i] = v && v->type == RAY_BINARY ? (ray_binary_fn)(uintptr_t)v->i64 : NULL;
+    }
+    const q_op_t* minus = q_ops_find("-", 1);
+    ray_t* d = q_registry_row_value(minus, Q_DYADIC);
+    ray_t* m = q_registry_row_value(minus, Q_MONADIC);
+    g_sub = d && d->type == RAY_BINARY ? (ray_binary_fn)(uintptr_t)d->i64 : NULL;
+    g_neg = m && m->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)m->i64 : NULL;
 }
 
 /* the symbol-domain law at the atomic lift; NULL = not taken */
@@ -651,7 +667,46 @@ static ray_t* binary_elem(ray_binary_fn fn, const q_op_t* row, ray_t* a, ray_t* 
     return map_binary(fn, row, a, b);
 }
 
+/* an answer kept only as its error: NULL = admitted */
+static ray_t* step_err(ray_t* e) {
+    if (RAY_IS_ERR(e)) return e;
+    ray_release(e);
+    return NULL;
+}
+
+/* a typed vector's stand-in refused by fn beside both a long and a float zero; NULL = admitted */
+static ray_t* domain_step(ray_binary_fn fn, ray_t* v, int right) {
+    ray_t* a = probe_atom(v);
+    ray_t* e = NULL;
+    for (int f = 0; f < 2; f++) {
+        ray_t* z = f ? ray_f64(0) : ray_i64(0);
+        if (e) ray_error_free(e);
+        e = step_err(right ? fn(z, a) : fn(a, z));
+        ray_release(z);
+        if (!e) break;
+    }
+    ray_release(a);
+    return e;
+}
+
+/* the error two lists of different lengths answer: a refused argument, else 'length */
+static ray_t* mismatch_err(ray_binary_fn fn, ray_t* l, ray_t* r) {
+    ray_t* e = NULL;
+    if (fn == g_sub) {
+        ray_t* a = r->type == RAY_LIST ? r : probe_atom(r);
+        e = step_err(atomic1(g_neg, a));
+        if (a != r) ray_release(a);
+    } else if ((fn == g_domain_first[0] || fn == g_domain_first[1] || fn == g_domain_first[2]) &&
+               l->type != RAY_LIST && r->type != RAY_LIST) {
+        e = domain_step(fn, l, 0);
+        if (!e) e = domain_step(fn, r, 1);
+    }
+    return e ? e : q_err(QE_LENGTH);
+}
+
 static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r) {
+    int lc = is_coll(l), rc = is_coll(r);
+    if (lc && rc && q_count(l) != q_count(r)) return mismatch_err(fn, l, r);
     int8_t to_l = 0, to_r = 0;
     if (l->type != r->type && q_vecop_is_compare(fn)) {   /* only unlike types pair, and only under a comparison */
         int8_t lt = (int8_t)-q_type_elem_tag(l), rt = (int8_t)-q_type_elem_tag(r);
@@ -667,15 +722,10 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
         ray_release(c);
         return res;
     }
-    int lc = is_coll(l), rc = is_coll(r);
     if (!lc && !rc) return fn(l, r);
     ray_t* fast = q_vecop_binary(fn, l, r);
     if (fast) return fast;
-    /* a length mismatch still probes the first pair, so an out-of-domain pair answers 'type before 'length
-     * (`"abac" xexp `a`b`a`); an empty side has no pair to probe and is 'length outright */
-    int mismatch = lc && rc && q_count(l) != q_count(r);
     int64_t len = lc ? q_count(l) : q_count(r);
-    if (mismatch && (!q_count(l) || !q_count(r))) return q_err(QE_LENGTH);
 
     if (len == 0) {
         /* the same carried-type law as map_unary: a generic () on either side is () (`2+()`, `\`ab+()`) */
@@ -711,7 +761,6 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
     if (lc) elem_drop(a0, e0);
     if (rc) elem_drop(b0, e0);
     if (RAY_IS_ERR(e0)) return e0;
-    if (mismatch) { ray_release(e0); return q_err(QE_LENGTH); }
 
     int8_t out_type = (int8_t)(-e0->type);
     int force_boxed = (lc && l->type == RAY_LIST) || (rc && r->type == RAY_LIST);
