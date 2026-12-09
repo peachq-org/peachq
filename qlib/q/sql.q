@@ -43,7 +43,7 @@
   if[count ord; s,:" ORDER BY ",", " sv order each ord];
   if[lim~(::); :s];
   if[not (type[lim] in -5 -6 -7h) or (type[lim] in 5 6 7h) and 2=count lim; '`type];
-  s,$[0>type lim; " LIMIT ",string lim; ($[0W=lim 1; ""; " LIMIT ",string lim 1])," OFFSET ",string lim 0]};
+  s,$[0>type lim; " LIMIT ",.sql.i.decimal lim; ($[0W=lim 1; ""; " LIMIT ",.sql.i.decimal lim 1])," OFFSET ",.sql.i.decimal lim 0]};
 
 / The tree of one SELECT, read by DuckDB's own parser, so it needs DuckDB: a tool for building and checking trees.
 / What the tree cannot carry signals 'sql: unsupported, naming it (a join, a subquery, HAVING, a window, UNION ...);
@@ -88,6 +88,9 @@
 
 .sql.i.derived:{[src] (0h=type src) and (7=count src) and `sql~first src};
 .sql.i.no:{[what] '`$"sql: unsupported ",what};
+
+/ an integer's SQL digits: string shows a long infinity as 0W, SQL spells the int64 bound
+.sql.i.decimal:{[n] $[(n:"j"$n) in -0W 0W; ((n<0)#"-"),"9223372036854775807"; string n]};
 .sql.i.only:{[d;ks] if[count b:(key d) except ks; .sql.i.no string first b]};
 .sql.i.sym:{[s] $[s~string v:`$s; v; .sql.i.no "blanks around ",s]};
 .sql.i.app:{[e] $[0h=type e; 1b; 11h=type e; 1<count e; 0b]};
@@ -120,7 +123,7 @@
   t:type e;
   if[e~(::); :"NULL"];
   if[-1h=t; :$[e;"true";"false"]];
-  if[t in -5 -6 -7h; :$[null e; '`domain; string e]];
+  if[t in -5 -6 -7h; :$[null e; '`domain; .sql.i.decimal e]];
   if[-9h=t; :.sql.i.float e];
   if[-11h=t; :$["$"=first s:string e; s; .sql.i.name e]];
   if[11h=t; if[1=count e; :"'",ssr[string first e;"'";"''"],"'"]];
@@ -211,7 +214,7 @@
   if[k~"NULL_LITERAL"; :(::)];
   if[(k~"BOOLEAN") and any t~/:("true";"false"); :t~"true"];
   if[k~"STRING"; :enlist .sql.i.sym t];
-  if[k~"INTEGER"; :$[t~string v:"J"$t; v; .sql.i.no "integer ",t]];
+  if[k~"INTEGER"; :$[t~.sql.i.decimal v:"J"$t; v; .sql.i.no "integer ",t]];
   if[k~"NUMERIC"; :$[t~@[.sql.i.float;v:"F"$t;""]; v; .sql.i.no "numeric ",t]];
   .sql.i.no "literal ",k};
 
@@ -377,14 +380,15 @@
 / (0N: none, DuckDB's NULL being q's null, but a symbol's NULL is the empty string); nulls, NaN where DuckDB computes
 / a float NaN (0/0, opposite infinities) that q calls null.  cov's averages each skip their own null rows, as q's do.
 / Left to q: med (q ranks a null lowest, which no SQL quantile does), sum of temporals, prd of ints (DuckDB's product
-/ is a double), char, string and INTERVAL columns.  An argument may be a text column cast to symbol (.sql.i.cast).
+/ is a double), min of symbols (q refuses them, ref/min.md:91-92), char, string and INTERVAL columns.  An argument may
+/ be a text column cast to symbol (.sql.i.cast).
 .sql.i.AGGS:([] verb:((count);(sum);(avg);(dev);(var);(sdev);(svar);(max);(min);(first);(last);(prd);(cor);(cov);(wsum);(wavg));
   sql:(`count,`$"*";(`cast;`T;`sum`x);`avg`x;`stddev_pop`x;`var_pop`x;`stddev_samp`x;`var_samp`x;`max`x;`min`x;
     (`first;`x;(`$"order by";`i));(`last;`x;(`$"order by";`i));(`cast;`T;`product`x);`corr`x`y;
     (`$"-";(`avg;(`$"*";`X;`Y));(`$"*";`avg`x;`avg`y));(`cast;`T;(`sum;(`$"*";`x;`y)));
     (`$"/";(`sum;(`$"*";`X;`Y));(`sum;(`$"*";`x;(`cast;`INTEGER;(`$"is not null";`y))))));
   arity:1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 2;
-  classes:(enlist `$()),(enlist `int`float`bool),(5#enlist `int`float),(4#enlist `int`float`symbol`temporal),
+  classes:(enlist `$()),(enlist `int`float`bool),(5#enlist `int`float),(enlist `int`float`symbol`temporal),(enlist `int`float`temporal),(2#enlist `int`float`symbol`temporal),
     (enlist enlist `float),4#enlist `int`float;
   result:`int64`int32up`float64`float64`float64`float64`float64`column`column`column`column`column`float64`float64`wsum`float64;
   identity:0N 0 0N 0N 0N 0N 0N -0W 0W 0N 0N 1 0N 0N 0 0N;

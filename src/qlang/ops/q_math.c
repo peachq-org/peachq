@@ -75,12 +75,12 @@ ray_t* q_ceiling_wrap(ray_t* x) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_I64);
         return ray_i64((int64_t)ceilf((float)x->f64));
     }
-    if (x->type == -RAY_I64 || x->type == -RAY_I32 || x->type == -RAY_I16 ||
-        x->type == -RAY_BOOL) {
+    if (x->type == -RAY_I64 || x->type == -RAY_I32 || x->type == -RAY_I16) {
         ray_retain(x);
         return x;
     }
-    if (q_type_is_char_atom(x)) return ray_i32(x->u8);   /* ref/ceiling.md range c -> i */
+    /* ref/ceiling.md:64-65: b x c -> i */
+    if (x->type == -RAY_BOOL || ray_is_bytelike(-x->type)) return ray_i32(x->u8);
     return q_err(QE_TYPE);
 }
 

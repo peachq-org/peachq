@@ -613,19 +613,23 @@ ray_t* q_sum_wrap(ray_t* x) {
     return ray_sum_fn(x);
 }
 
-/* q `max x`: the base aggregate over the vectors the page's row admits; an atom is itself */
-static const char MAX_ROW[] = "bgxhijefc.pmdznuvt";   /* ref/max.md:36-37; g by the KDB-X 5.0.20261015 release notes */
+/* q `max x` and `min x`: the base aggregate over the vectors the page's row admits; an atom is itself */
+static const char EXTREME_ROW[] = "bgxhijefc.pmdznuvt";   /* ref/max.md:36-37, ref/min.md:91-92; g by the KDB-X 5.0.20261015 release notes */
 
-ray_t* q_max_wrap(ray_t* x) {
-    if (x && ray_is_vec(x) && q_type_row(MAX_ROW, x->type) == '.') return q_err(QE_TYPE);
-    return ray_max_fn(x);
+static ray_t* extreme(ray_t* x, ray_unary_fn k) {
+    if (x && ray_is_vec(x) && q_type_row(EXTREME_ROW, x->type) == '.') return q_err(QE_TYPE);
+    return k(x);
 }
+
+ray_t* q_max_wrap(ray_t* x) { return extreme(x, ray_max_fn); }
+ray_t* q_min_wrap(ray_t* x) { return extreme(x, ray_min_fn); }
 
 /* q `avg x` — a general LIST counts its nulls in the divisor ("If x is a mixed
  * list, null items are treated as zero", ref/avg.md).  The VECTOR arm EXCLUDES
  * them and stays the base kernel's: that divisor is rayfall's own tested
  * contract (test/rfl/null/agg.rfl) and the one group.c's SQL AVG shares. */
 ray_t* q_avg_wrap(ray_t* x) {
+    if (x && ray_is_atom(x) && !is_numeric_or_temporal(x)) return q_err(QE_TYPE);   /* ref/avg.md:53-54: s . */
     if (is_list(x) && q_count(x) > 0) {
         int64_t n = q_count(x);
         ray_t** e = (ray_t**)ray_data(x);
@@ -639,7 +643,7 @@ ray_t* q_avg_wrap(ray_t* x) {
     return ray_avg_fn(x);
 }
 
-/* sum and avg hand a vector to the base aggregate (their wrappers above); max too, and min IS the base one; first and
+/* sum and avg hand a vector to the base aggregate (their wrappers above); max and min too; first and
  * last of a run are the items at its two ends — one index.  A string column's items are not atoms: declined. */
 ray_t* q_agg_runs(ray_t* f, ray_t* x, ray_t* lens) {
     if (f->type != RAY_UNARY) return NULL;
@@ -657,6 +661,7 @@ ray_t* q_agg_runs(ray_t* f, ray_t* x, ray_t* lens) {
     }
     if (k == q_sum_wrap) k = ray_sum_fn;
     else if (k == q_max_wrap) k = ray_max_fn;
+    else if (k == q_min_wrap) k = ray_min_fn;
     else if (k == q_avg_wrap) k = ray_avg_fn;
     return ray_agg_runs(k, x, len, n);
 }

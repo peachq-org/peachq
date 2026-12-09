@@ -1329,7 +1329,7 @@
         e@:where outermost;
         i:s bin nodes`start;
         (i>=0) and nodes[`end]<=e i}[nodes];
-    update phrase:covered raze marked[;0], query:covered raze marked[;1] from nodes};
+    update phrase:covered "j"$raze marked[;0], query:covered "j"$raze marked[;1] from nodes};
 
 / Per name node, whether it is assigned or amended: a verb ending in : follows it, or brackets and then one, or it is
 / in a pattern so assigned, (a;b):1 2 (basics/pattern.md:12), in the pattern's own function.

@@ -219,10 +219,10 @@ ray_t* q_string_fn(ray_t* x) {
     }
     /* Not ray_fmt: rayfall would write "true"/"false", a rayfall literal q has no reader for. */
     if (x->type == -RAY_BOOL) { char c = x->b8 ? '1' : '0'; return ray_charv(&c, 1); }
-    /* A month, or a temporal infinity (owner ruling 2026-11-21: 0Wd is "0W", -0wz "-0w"), is its value form minus the
-     * letter only display carries, so `"X"$string` round-trips (qutils/longstring.q). */
+    /* A month, or an infinity (owner ruling 2026-11-21: 0Wd is "0W", -0wz "-0w"; IsItQ 90_enumerated:1376 0W is "0W"),
+     * is its value form minus the letter only display carries, so `"X"$string` round-trips (qutils/longstring.q). */
     int8_t t = (int8_t)-x->type;
-    if ((RAY_IS_TEMPORAL(t) || RAY_IS_TEMPORALF(t)) && (t == RAY_MONTH || q_type_is_inf(x))) {
+    if (t == RAY_MONTH || q_type_is_inf(x)) {
         char tok[32];
         q_fmt(x, tok, sizeof tok);
         size_t l = strlen(tok);

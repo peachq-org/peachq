@@ -410,8 +410,7 @@ int q_search_admits(ray_t* x, ray_t* y) {
     if (y->type == RAY_STR) return d == RAY_CHARV;             /* a list of strings: char-vector items */
     int8_t t = y->type == -RAY_STR ? RAY_CHARV : y->type < 0 ? (int8_t)-y->type : y->type;
     if (t == d || t == RAY_ENUM || (ray_is_vec(y) && q_count(y) == 0)) return 1;
-    int di = d == RAY_I16 || d == RAY_I32 || d == RAY_I64, ti = t == RAY_I16 || t == RAY_I32 || t == RAY_I64;
-    return (di && ti) || (q_type_is_float_tag(d) && q_type_is_float_tag(t));
+    return q_type_widens(d, t) || (q_type_is_float_tag(d) && q_type_is_float_tag(t));   /* a short is 'type (IsItQ 90_enumerated:12672) */
 }
 
 /* A needle y above the rank x's items have ("x?y looks for objects of rank n-1", find.md:88) is a run: y's FIRST
