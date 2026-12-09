@@ -11809,8 +11809,7 @@ static void wj_scan_fn(void* ctx_, uint32_t worker_id, int64_t start, int64_t en
 
         for (int64_t a = 0; a < n_agg; a++) {
             uint8_t* isnull = &c->result_null[a][lr];
-            /* min/max of an empty window stays null until lawJoinTest's testWjNoQuoteInWindow is decided */
-            if (c->agg_raw[a] || (lb == ub && (c->agg_ops[a] == OP_MIN || c->agg_ops[a] == OP_MAX))) {
+            if (c->agg_raw[a]) {
                 *isnull = 1;
                 continue;
             }
