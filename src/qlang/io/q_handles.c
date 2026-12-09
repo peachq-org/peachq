@@ -323,7 +323,7 @@ ray_t* q_handles_open(const char* path, size_t plen, int is_fifo) {
     if (is_fifo == 2) flags |= O_NONBLOCK;
 #endif
     int fd = open(p, flags, 0666);
-    if (fd < 0) { free(p); return q_err(QE_IO); }
+    if (fd < 0) { ray_t* e = q_err_os(p, plen); free(p); return e; }
 #ifndef RAY_OS_WINDOWS
     /* read1.md:65-75: the open returns with no writer, the read then blocks until EOF */
     if (is_fifo == 2) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
