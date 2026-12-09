@@ -220,7 +220,9 @@ static ray_t* qj_key_tables(ray_t* x, ray_t* y, ray_t* keys, int64_t ord, const 
         ray_t* m[2] = { NULL, NULL };
         ray_t* xc = ray_table_get_col(x, ke[i]->i64);                      /* borrowed */
         ray_t* yc = ray_table_get_col(y, ke[i]->i64);
-        bad = !xc || !yc ? q_err(QE_TYPE) : q_enum_meet(xc, yc, i == ord, m);
+        ray_t* nm = !xc || !yc ? ray_sym_str(ke[i]->i64) : NULL;   /* borrowed */
+        /* a key column a side lacks signals its name, as select does (IsItQ 08_joins.q:69 '`k*') */
+        bad = nm ? q_err_name(ray_str_ptr(nm), ray_str_len(nm)) : !xc || !yc ? q_err(QE_TYPE) : q_enum_meet(xc, yc, i == ord, m);
         if (bad) break;
         if (i == ord && m[0]->type == RAY_SYM && m[1]->type == RAY_SYM) bad = qj_sym_ranks(m);
         for (int s = 0; s < 2; s++) {
@@ -684,8 +686,7 @@ ray_t* q_ej_wrap(ray_t** args, int64_t n) {
 /* ---- uj / ujf + the keyed merge core ---------------------------------------
  * ref/uj.md: column union.  Unkeyed: x rows then y rows, absent columns
  * null-filled.  Keyed: y records UPDATE matching x records (q3.0 wholesale,
- * ujf = fill) and unmatched y records are appended.  ref/coalesce.md: keyed
- * `,` is the same merge with mode 0, `^` with mode 1 (nulls don't overwrite). */
+ * ujf = fill) and unmatched y records are appended. */
 
 /* column union of two plain tables: x rows stacked over y rows */
 static ray_t* qj_uj_unkeyed(ray_t* x, ray_t* y) {
@@ -727,6 +728,24 @@ static ray_t* qj_uj_unkeyed(ray_t* x, ray_t* y) {
     return out;
 }
 
+/* x's rows less those whose key an earlier row holds: a repeated key's first row stands for it, as a keyed table's
+ * lookup finds it (IsItQ 08_joins.q:64 on q 5: (1!t) uj 1!s is 4 rows, price 10.5 for a).  The keys lead xf.  Owned. */
+static ray_t* qj_first_rows(ray_t* xf, int64_t nkeys) {
+    int64_t n = q_count(xf);
+    ray_t* gid = ray_vec_new(RAY_I64, n > 0 ? n : 1);
+    ray_t* rep = ray_vec_new(RAY_I64, n > 0 ? n : 1);
+    int64_t ng = RAY_IS_ERR(gid) || RAY_IS_ERR(rep) ? -1 : q_table_row_groups(xf, nkeys, ray_data(gid), ray_data(rep));
+    if (RAY_IS_ERR(gid)) ray_error_free(gid);
+    else ray_release(gid);
+    ray_t* r;
+    if (ng < 0) r = q_err(QE_WSFULL);
+    else if (ng == n) { ray_retain(xf); r = xf; }
+    else { rep->len = ng; r = q_index_at(xf, &rep, 1); }
+    if (RAY_IS_ERR(rep)) ray_error_free(rep);
+    else ray_release(rep);
+    return r;
+}
+
 /* keyed merge: x updated by y (mode 0 wholesale / 1 fill), unmatched y rows
  * appended.  THE single home for keyed uj / ujf. */
 static ray_t* qj_ktbl_merge(ray_t* x, ray_t* y, int mode) {
@@ -735,16 +754,18 @@ static ray_t* qj_ktbl_merge(ray_t* x, ray_t* y, int mode) {
     if (!qj_same_schema(xk, yk))
         return q_err(QE_TYPE);
     int64_t nkeys = ray_table_ncols(xk);
-    ray_t* xf = q_table_flatten(x);
-    if (!xf || RAY_IS_ERR(xf)) return xf;
+    ray_t* keys = qj_key_syms(yk);
+    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : q_err(QE_TYPE);
+    ray_t* xa = q_table_flatten(x);
+    ray_t* xf = !xa || RAY_IS_ERR(xa) ? xa : qj_first_rows(xa, nkeys);
+    if (xa && !RAY_IS_ERR(xa)) ray_release(xa);
+    if (!xf || RAY_IS_ERR(xf)) { ray_release(keys); return xf; }
     /* part 1: x rows merged/extended with y's columns (full lj shape) */
     ray_t* part1 = qj_lj_core(xf, y, mode, 0);
-    if (!part1 || RAY_IS_ERR(part1)) { ray_release(xf); return part1 ? part1 : q_err(QE_TYPE); }
+    if (!part1 || RAY_IS_ERR(part1)) { ray_release(keys); ray_release(xf); return part1 ? part1 : q_err(QE_TYPE); }
     /* part 2: y rows with no x key match, aligned to part1's schema */
     ray_t* yf = q_table_flatten(y);
-    if (!yf || RAY_IS_ERR(yf)) { ray_release(xf); ray_release(part1); return yf; }
-    ray_t* keys = qj_key_syms(yk);
-    if (!keys || RAY_IS_ERR(keys)) { ray_release(xf); ray_release(part1); ray_release(yf); return keys ? keys : q_err(QE_TYPE); }
+    if (!yf || RAY_IS_ERR(yf)) { ray_release(keys); ray_release(xf); ray_release(part1); return yf; }
     qj_pair_t* pairs; ray_t* err;
     int64_t np = qj_join_pairs(yf, xf, keys, 0, &pairs, &err);
     ray_release(keys);
@@ -1064,32 +1085,9 @@ ray_t* q_asof_wrap(ray_t* t, ray_t* d) {
         ray_t* rows = q_asof_wrap(t, dt);
         ray_release(dt);
         if (!rows || RAY_IS_ERR(rows) || rows->type != RAY_TABLE) return rows;
-        /* single row -> col!value dict */
-        int64_t nc = ray_table_ncols(rows);
-        ray_t* okeys = ray_sym_vec_new(RAY_SYM_W64, nc > 0 ? nc : 1);
-        if (!okeys || RAY_IS_ERR(okeys)) { ray_release(rows); return okeys ? okeys : q_err(QE_OOM); }
-        ray_t* ovals = ray_list_new(nc > 0 ? nc : 1);
-        if (RAY_IS_ERR(ovals)) { ray_release(okeys); ray_release(rows); return ovals; }
-        for (int64_t ci = 0; ci < nc; ci++) {
-            int64_t nm = ray_table_col_name(rows, ci);
-            okeys = ray_vec_append(okeys, &nm);
-            if (!okeys || RAY_IS_ERR(okeys)) { ray_release(ovals); ray_release(rows); return okeys ? okeys : q_err(QE_OOM); }
-            ray_t* col = ray_table_get_col_idx(rows, ci);  /* borrowed */
-            ray_t* cell = q_join_item(col, 0);
-            if (!cell || RAY_IS_ERR(cell)) { ray_release(okeys); ray_release(ovals); ray_release(rows); return cell ? cell : q_err(QE_TYPE); }
-            ovals = ray_list_append(ovals, cell);
-            ray_release(cell);
-            if (RAY_IS_ERR(ovals)) { ray_release(okeys); ray_release(rows); return ovals; }
-        }
+        /* the single row as its row dict, values collapsed (IsItQ 08_joins.q:53: a float vector) */
+        ray_t* r = q_table_row_at(rows, 0);
         ray_release(rows);
-        ray_t* cvals = q_list_collapse(ovals);
-        ray_release(ovals);
-        if (!cvals || RAY_IS_ERR(cvals)) { ray_release(okeys); return cvals ? cvals : q_err(QE_TYPE); }
-        /* construct through the audited env dict builder (the same one `!`
-         * uses) so the result is structurally identical to a `!`-made dict */
-        ray_t* r = ray_dict_fn(okeys, cvals);
-        ray_release(okeys);
-        ray_release(cvals);
         return r;
     }
     if (!d || d->type != RAY_TABLE)
