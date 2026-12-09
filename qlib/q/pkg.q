@@ -206,7 +206,7 @@ i.runBoot:"{[c] system \"l \",c 0; .pkg.loadProject c 1; system \"l \",c 2; @[va
 /   path.q, fs.q and pkg.q, the function is called with args, and the child exits 0, or 1 after writing its error to
 /   stderr.  Else a script run with args as its command line, for a test
 /   whose subject is the file; () or :: is q alone.
-/ @param args the function's argument, or else the command line: strings, none holding a space
+/ @param args the function's argument, or else the command line: strings, each one argument as the child gets it
 / @param opts (dict or ::) stdin (string list, else empty) and env (dict of environment variable to string)
 / @return `rc`out`err!(exit code; stdout lines; stderr lines)
 run:{[x;args;opts] o:(`stdin`env!(();()!())),$[99h=type opts; opts; ()!()];
@@ -222,14 +222,8 @@ i.run:{[x;args;o;dir] f:.pkg.i.file dir;
             $[s~.pkg.i.abs s; s; 1_string .pkg.getPath s]; x 1; args);
         f["boot.q"] 0: enlist .pkg.i.runBoot,.pkg.i.lit 1_string f"call"];
     / a script or a bare q runs the caller's command line as given, as its .z.X is what such a test reads
-    cmd:$[pair; (.fs.quote 1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args;
-        (enlist .fs.quote .pkg.i.abs .pkg.i.text x),args];
-    f["in"] 0: o`stdin;
+    cmd:$[pair; (1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args; (enlist .pkg.i.abs .pkg.i.text x),args];
     q:$[`bin in key `.pkg; .pkg.bin; .pkg.i.bin first .z.X];
-    io:{.fs.quote 1_string x} each f each ("in";"out";"err");
-    cmd:" " sv (enlist .fs.quote q),cmd,("<",io 0;">",io 1;"2>",io 2);
-    / system's own capture redirect is appended, so the exit code is echoed into it, not into a file.  cmd /c strips a
-    / leading quote, and reads %errorlevel% before the line runs, so call reads it again after.
-    cmd:$[.pkg.i.win[]; "call ",cmd," & call echo %^errorlevel%"; cmd,"; echo $?"];
-    rc:.pkg.i.withEnv[o`env; system; cmd];
-    `rc`out`err!("J"$trim last rc; read0 f"out"; read0 f"err")};
+    env:$[count o`env; .os.env[],o`env; ()!()];
+    r:.os.proc.start[enlist[q],cmd; `stdin`stdout`stderr`env!(o`stdin;`text;`text;env)];
+    `rc`out`err!("j"$r`status; r`stdout; r`stderr)};

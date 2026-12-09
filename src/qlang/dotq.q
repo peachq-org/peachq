@@ -373,12 +373,16 @@
 / docs/install.md); a name with leading dots starts at the loading module, each dot after the first one level up
 / (KxSystems/datagen devops/test.q `...devops, KxSystems/logging log.q `..printf)
 .Q.i.modlib:".",.Q.c.plat[],$[.z.o like "w*";".dll";".so"];
-.Q.i.modfile:{[name]
+.Q.i.modfiles:{[name]
   s:string name; up:(s=".")?0b;
   roots:$[up;enlist .Q.c.beside "::",raze(up-1)#enlist "../";.Q.m.SP];
   files:raze {$[count x;x,"/";x]}'[roots],/:\:("/" sv "." vs up _ s),/:(".q";"/init.q";.Q.i.modlib);
-  if[not count files:files where {x~key x} each `$":",/:files;'s];
-  first files};
+  files where {x~key x} each `$":",/:files};
+.Q.i.modfile:{[name] if[not count files:.Q.i.modfiles name;'string name]; first files};
+/ a name the search path does not hold falls back only to the standard library it names here, its .i and .c names
+/ kept back: matching the last segment would hand a KX module one of ours with another API
+.Q.m.lib:`kx.os`os!`os`os;
+.Q.i.lib:{[name] if[not name in key .Q.m.lib;'string name]; e:get ` sv `,.Q.m.lib name; (key[e] except ``i`c)#e};
 / kdbx-modules di/k4unit/init.q: the folder moduletest reads a module's test.csv from
 .Q.m.mp:{[name] .Q.c.mp .Q.i.modfile name};
 / a.b lives in `.m.a.0b (kdbx-modules di/timer/test.csv, kdb-q-ext-vscode scoping.json); a dotted name counts from
@@ -399,7 +403,8 @@
 .Q.i.use:{[name]
   if[-11h<>type name;'`type];
   if[(ns:.Q.i.modns name) in key .Q.i.mods;:.Q.i.export ns];
-  file:.Q.i.modfile name;
+  if[not count files:.Q.i.modfiles name;:.Q.i.lib name];
+  file:first files;
   d:system "d"; system "d ",string ns; outer:.Q.c.module `$file;
   .Q.i.clear ns;
   .Q.i.mods[ns]:`$file;
