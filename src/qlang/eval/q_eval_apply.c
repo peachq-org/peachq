@@ -1541,7 +1541,7 @@ static ray_t* sym_head_apply(ray_t* head, ray_t** args, int64_t n) {
         return q_handles_sym_apply(head, args, n);
     ray_t* v = q_env_handle_resolve(head->i64);      /* owned or NULL; a symbol head is a handle */
     if (!v) v = q_eval_dot_cast(head->i64);
-    if (!v) return q_err(QE_TYPE);
+    if (!v) return q_err_name_sym(head->i64);
     if (RAY_IS_ERR(v)) return v;
     if (v->type == -RAY_SYM) { ray_release(v); return q_err(QE_TYPE); }
     ray_t* r = q_eval_apply_value(v, args, n);
@@ -2311,8 +2311,7 @@ ray_t* q_eval_apply_call_sym(int64_t sym, ray_t** args, int64_t argc) {
     ray_t* f = q_env_resolve(sym);
     if (!f || RAY_IS_ERR(f)) {
         if (f) ray_error_free(f);
-        ray_t* s = ray_sym_str(sym);          /* borrowed */
-        return s ? q_err_name(ray_str_ptr(s), ray_str_len(s)) : q_err(QE_NAME);
+        return q_err_name_sym(sym);
     }
     ray_t* r = q_eval_apply_value(f, args, argc);
     ray_release(f);

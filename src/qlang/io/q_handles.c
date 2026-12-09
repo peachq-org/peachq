@@ -466,6 +466,29 @@ static ray_t* echo(ray_t* h, ray_t* bad) {
     return h;
 }
 
+/* neg[h]'s payload: a string, or a list of them (basics/handles.md:70-76) */
+static int text_lines(ray_t* y) {
+    const char* p; int64_t n;
+    if (q_str_text_bytes(y, &p, &n) || y->type == RAY_STR) return 1;
+    if (y->type != RAY_LIST) return 0;
+    for (int64_t i = 0; i < q_count(y); i++)
+        if (!q_str_text_bytes(((ray_t**)ray_data(y))[i], &p, &n)) return 0;
+    return 1;
+}
+
+/* A handle no file or socket holds: the write type-checks, then signals the EBADF the OS gives an unopened fd,
+ * touching none (basics/exposed-infrastructure.md:91).  It writes data, so a function or :: is 'type
+ * (ref/identity.md:65 3[::], basics/application.md:339 1000/[+]); neg[h] writes lines; () writes nothing
+ * (IsItQ 90_enumerated.q:8732) */
+static ray_t* unopened_write(ray_t* h, int64_t qh, ray_t* y) {
+    if (RAY_IS_NULL(y) || q_eval_apply_is_fn(y) || (qh < 0 && !text_lines(y))) return q_err(QE_TYPE);
+    if (y->type == RAY_LIST && q_count(y) == 0) return echo(h, NULL);
+    char what[48];
+    int  m = snprintf(what, sizeof what, "Cannot write to handle %lld", (long long)qh);
+    errno = EBADF;
+    return q_err_os(what, (size_t)m);
+}
+
 ray_t* q_handles_apply(ray_t* h, ray_t* y) {
     int64_t qh = (h->type == -RAY_I64) ? h->i64 : (int64_t)h->i32;
     if (qh == 1 || qh == -1 || qh == 2 || qh == -2) return echo(h, console_write_h(qh, y));
@@ -501,12 +524,8 @@ ray_t* q_handles_apply(ray_t* h, ray_t* y) {
         }
     }
     if (ray_eval_get_restricted()) return q_err(QE_ACCESS);
-    if (qh == INT64_MIN || qh == INT32_MIN)   /* int nulls are not handle 0 */
-        return q_err(QE_TYPE);
-    int64_t fd  = (qh > 0) ? qh : -qh;         /* q handle is the socket fd */
-    int64_t raw = ray_ipc_handle_of_fd(fd);    /* fd -> poll selector id */
-    if (raw < 0)
-        return q_err(QE_TYPE);
+    int64_t raw = afd ? ray_ipc_handle_of_fd(afd) : -1;   /* the q handle is the socket fd; 0N names none */
+    if (raw < 0) return unopened_write(h, qh, y);
     if (qh > 0 && RAY_IS_NULL(y)) return ray_ipc_recv_async(raw);   /* `h[]` (basics/ipc.md:294-300) */
     ray_t* rawh = make_i64(raw);
     ray_t* r    = (qh > 0) ? ray_hsend_fn(rawh, y)   /* sync  */
