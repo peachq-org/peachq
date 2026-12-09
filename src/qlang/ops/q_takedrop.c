@@ -216,7 +216,7 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
     if (q_type_is_int_vec(x) && q_count(x) == 1)
         n = q_type_ivec_get(x, 0);            /* V3.4: a rank-1 shape is n#y */
     else if (!q_type_count_i64(x, &n))
-        return take_unify(take_kernel(y, x));
+        return ray_is_atom(x) ? q_err(QE_TYPE) : take_unify(take_kernel(y, x));
     /* take from an empty GENERAL list fills with its prototype — the empty
      * list itself: `flip (5#.Q.res)!(5#())` must be a 0-row table
      * (ref/dotq.md:1311); a typed empty list fills with its nulls (take_run). */
@@ -235,11 +235,22 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
     return take_unify(take_run(y, n));
 }
 
+/* the error a count-lane atom (bool or integer) earns: null or temporal is 'type, a ±0W take 'limit (IsItQ
+ * 90_enumerated); NULL lets the verb's arms dispatch */
+static ray_t* count_error(ray_t* x, int take) {
+    int64_t n;
+    if (!q_type_count_i64(x, &n)) return NULL;
+    if (RAY_ATOM_IS_NULL(x) || is_temporal(x)) return q_err(QE_TYPE);
+    return take && (n == INT64_MAX || n == -INT64_MAX) ? q_err(QE_LIMIT) : NULL;
+}
+
 /* q `x # y` — Take (ref/take.md): the kind of y picks the section, then the kind of x; borrows both args */
 ray_t* q_take_wrap(ray_t* x, ray_t* y) {
     int64_t n;
     if (q_attr_set_admits(x, y)) return q_attr_set_dispatch(x, y);   /* `s#v — set attribute */
     if (!x || !y) return q_err(QE_TYPE);
+    ray_t* bad = count_error(x, 1);
+    if (bad) return bad;
     if (q_type_is_plain_dict(y))                                       /* any list names keys: x!y x */
         return q_type_strict_i64(x, &n) ? count_take(x, y) : q_funsql_entries_take(x, y);
     if (!q_type_is_keyed(y) && !q_type_is_table(y)) return list_take(x, y);
@@ -251,6 +262,8 @@ ray_t* q_take_wrap(ray_t* x, ray_t* y) {
 
 /* q `x _ y` — Drop (ref/drop.md); borrows both args */
 ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
+    ray_t* bad = count_error(x, 0);
+    if (bad) return bad;
     if (y && q_type_is_plain_dict(y)) {
         int64_t cnt;
         if (q_type_strict_i64(x, &cnt)) {     /* n _ d ≡ (n _ key d)!(n _ value d) */
