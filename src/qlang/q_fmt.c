@@ -311,26 +311,12 @@ static int fmt_elem_inline(ray_t* e, char* out, size_t cap) {
     return cut;
 }
 
-/* Uniformly-singleton nested column collapses (`1| 10`); mixed keeps `,50`. */
-static int col_uniform_singleton(ray_t* col, int64_t nr) {
-    if (!col || col->type != RAY_LIST) return 0;
-    int64_t n = q_count(col) < nr ? q_count(col) : nr;
-    if (n == 0) return 0;
-    ray_t** e = (ray_t**)ray_data(col);
-    for (int64_t i = 0; i < n; i++) {
-        ray_t* c = e[i];
-        if (!c || c->type == -RAY_STR || ray_is_atom(c)) return 0;
-        if (!(ray_is_vec(c) || c->type == RAY_LIST) || q_count(c) != 1) return 0;
-    }
-    return 1;
-}
-
 /* A column's facts over its first nr rows, the rows the display prints: asked ONCE per column, never per cell, so
  * drawing r rows of an n-row table costs r (owner 2026-12-08).  An empty-list cell is a gap only in a column of
  * nothing else (peachq#101's all-() column; a kdb .Q.s golden prints () beside other values). */
-enum { CELL_GAP_EMPTY = 1, CELL_TYPED = 2, CELL_SINGLETON = 4 };
+enum { CELL_GAP_EMPTY = 1, CELL_TYPED = 2 };
 static int cell_facts(ray_t* col, int64_t nr) {
-    int f = (col_uniform_type(col, nr) ? CELL_TYPED : 0) | (col_uniform_singleton(col, nr) ? CELL_SINGLETON : 0);
+    int f = col_uniform_type(col, nr) ? CELL_TYPED : 0;
     if (!col || col->type != RAY_LIST) return f;
     int64_t n = q_count(col) < nr ? q_count(col) : nr;
     ray_t** e = (ray_t**)ray_data(col);
@@ -342,8 +328,9 @@ static int cell_facts(ray_t* col, int64_t nr) {
 /* THE cell renderer — table, keyed table, dict and aligned row.  A cell shows as a gap when it is a typed null
  * (ref/lj.md, ref/log.md:50-52), or an empty general list `()` under CELL_GAP_EMPTY; a general list keeps its token,
  * and so does the generic null `::` in any cell (owner witness 2026-10-08).  A cell sheds the suffix only where the
- * CONTAINER names the type (CELL_TYPED, the `col_uniform_type` gate the dict rows use), and its enlist comma only in
- * a column of one-item lists (CELL_SINGLETON).  `facts` is cell_facts of the COLUMN. */
+ * CONTAINER names the type (CELL_TYPED, the `col_uniform_type` gate the dict rows use).  A cell keeps its enlist
+ * comma: a column of one-item number lists shows bare only as the grid it is (col_mx_init), and a column of strings
+ * is never a grid (is_matrix keeps one-type char rows apart).  `facts` is cell_facts of the COLUMN. */
 static int cell_into(ray_t* col, int64_t row, int facts, char* out, size_t outsz) {
     out[0] = '\0';
     if (col && col->type == -RAY_STR) {     /* char-column shim: bare char */
@@ -405,11 +392,7 @@ static int cell_into(ray_t* col, int64_t row, int facts, char* out, size_t outsz
     }
     int cut;
     if ((facts & CELL_TYPED) && elem_tok(c, out, outsz)) cut = tok_filled(out, outsz);
-    else {
-        cut = fmt_elem_inline(c, out, outsz);
-        if (out[0] == ',' && (facts & CELL_SINGLETON))
-            memmove(out, out + 1, strlen(out));
-    }
+    else cut = fmt_elem_inline(c, out, outsz);
     ray_release(c);
     return cut;
 }
