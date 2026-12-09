@@ -688,14 +688,21 @@ static ray_t* domain_step(ray_binary_fn fn, ray_t* v, int right) {
     return e;
 }
 
+/* x-y is x+neg y: where no pair can speak (a length mismatch, an empty general list) neg's refusal of y is
+ * the answer; NULL = admitted */
+static ray_t* neg_step(ray_binary_fn fn, ray_t* r) {
+    if (fn != g_sub) return NULL;
+    ray_t* a = ray_is_vec(r) ? probe_atom(r) : r;
+    ray_t* e = step_err(atomic1(g_neg, a));
+    if (a != r) ray_release(a);
+    return e;
+}
+
 /* the error two lists of different lengths answer: a refused argument, else 'length */
 static ray_t* mismatch_err(ray_binary_fn fn, ray_t* l, ray_t* r) {
-    ray_t* e = NULL;
-    if (fn == g_sub) {
-        ray_t* a = r->type == RAY_LIST ? r : probe_atom(r);
-        e = step_err(atomic1(g_neg, a));
-        if (a != r) ray_release(a);
-    } else if ((fn == g_domain_first[0] || fn == g_domain_first[1] || fn == g_domain_first[2]) &&
+    ray_t* e = neg_step(fn, r);
+    if (e) return e;
+    if ((fn == g_domain_first[0] || fn == g_domain_first[1] || fn == g_domain_first[2]) &&
                l->type != RAY_LIST && r->type != RAY_LIST) {
         e = domain_step(fn, l, 0);
         if (!e) e = domain_step(fn, r, 1);
@@ -727,8 +734,12 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
     int64_t len = lc ? q_count(l) : q_count(r);
 
     if (len == 0) {
-        /* the same carried-type law as map_unary: a generic () on either side is () (`2+()`, `\`ab+()`) */
-        if ((lc && l->type == RAY_LIST) || (rc && r->type == RAY_LIST)) return ray_list_new(0);
+        /* the same carried-type law as map_unary: a generic () on either side is () (`2+()`, `\`ab+()`), once
+         * the verb's unary step admits y (`()-\`ab` is 'type, IsItQ) */
+        if ((lc && l->type == RAY_LIST) || (rc && r->type == RAY_LIST)) {
+            ray_t* e = neg_step(fn, r);
+            return e ? e : ray_list_new(0);
+        }
         ray_t* la = lc ? probe_atom(l) : l;
         ray_t* ra = rc ? probe_atom(r) : r;
         ray_t* probe = (la && ra) ? fn(la, ra) : NULL;
@@ -1096,6 +1107,13 @@ static ray_t* each_flip(ray_t* fv, const q_op_t* row, ray_t* l, ray_t* x) {
     return r;
 }
 
+/* whether a unary aggregate's rank-2 law takes x: one holding a nested item, and for a columns row every
+ * general list — flip owns its shape, so `var ()` is `()` and a list of mixed atoms is 'rank (IsItQ) */
+static int agg_rank2(const q_op_t* row, ray_t* x) {
+    return row && row->nested &&
+           (q_index_any_nested_item(x) || (row->nested == QNEST_COLUMNS && x->type == RAY_LIST));
+}
+
 /* THE rank-2 arm.  The fold group reduces the OUTER axis with its atomic dyad,
  * so null propagation is the DYAD's (basics/math.md "Aggregating nulls");
  * QNEST_MEAN scales that fold by the outer count (ref/avg.md). */
@@ -1201,7 +1219,7 @@ static ray_t* agg1(ray_t* fv, const q_op_t* row, ray_t* x) {
         return q_eval_apply(fv, row, &v, 1);
     }
     if (x && x->type == RAY_TABLE) return reduce_cols(fv, row, x, NULL, 0);
-    if (row && row->nested && q_index_any_nested_item(x)) return agg_nested(fv, row, x);
+    if (agg_rank2(row, x)) return agg_nested(fv, row, x);
     return q_err(QE_TYPE);
 }
 
@@ -2001,8 +2019,7 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
                 ray_release(e);
                 return r;
             }
-            if (n == 1 && (is_container(args[0]) ||
-                           (row->nested && q_index_any_nested_item(args[0]))))
+            if (n == 1 && (is_container(args[0]) || agg_rank2(row, args[0])))
                 return agg1(fv, row, args[0]);
             if (n == 2 && (is_container(args[0]) || is_container(args[1]) ||
                            (row->nested && (q_index_any_nested_item(args[0]) || q_index_any_nested_item(args[1])))))
