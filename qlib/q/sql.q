@@ -378,14 +378,14 @@
 / one: column (the first column's), int32up (short and boolean sum to int), wsum (a real where a real meets an int or
 / a real, as q types x*y, multiplied as stored); identity, the value a NULL answer becomes, coalesced inside any cast
 / (0N: none, DuckDB's NULL being q's null, but a symbol's NULL is the empty string); nulls, NaN where DuckDB computes
-/ a float NaN (0/0, opposite infinities) that q calls null.  cov's averages each skip their own null rows, as q's do.
+/ a float NaN (0/0, opposite infinities) that q calls null.  cov drops a null with its pair, as q's does.
 / Left to q: med (q ranks a null lowest, which no SQL quantile does), sum of temporals, prd of ints (DuckDB's product
 / is a double), min of symbols (q refuses them, ref/min.md:91-92), char, string and INTERVAL columns.  An argument may
 / be a text column cast to symbol (.sql.i.cast).
 .sql.i.AGGS:([] verb:((count);(sum);(avg);(dev);(var);(sdev);(svar);(max);(min);(first);(last);(prd);(cor);(cov);(wsum);(wavg));
   sql:(`count,`$"*";(`cast;`T;`sum`x);`avg`x;`stddev_pop`x;`var_pop`x;`stddev_samp`x;`var_samp`x;`max`x;`min`x;
     (`first;`x;(`$"order by";`i));(`last;`x;(`$"order by";`i));(`cast;`T;`product`x);`corr`x`y;
-    (`$"-";(`avg;(`$"*";`X;`Y));(`$"*";`avg`x;`avg`y));(`cast;`T;(`sum;(`$"*";`x;`y)));
+    `covar_pop`x`y;(`cast;`T;(`sum;(`$"*";`x;`y)));
     (`$"/";(`sum;(`$"*";`X;`Y));(`sum;(`$"*";`x;(`cast;`INTEGER;(`$"is not null";`y))))));
   arity:1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 2;
   classes:(enlist `$()),(enlist `int`float`bool),(5#enlist `int`float),(enlist `int`float`symbol`temporal),(enlist `int`float`temporal),(2#enlist `int`float`symbol`temporal),
