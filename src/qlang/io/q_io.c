@@ -2000,7 +2000,7 @@ ray_t* q_hdel_wrap(ray_t* x) {
     ray_t* pr = q_provider_hdel(x);
     if (pr) return pr;
     ray_t* path = q_io_file_path(x);
-    if (!path) return q_err(QE_TYPE);
+    if (!path) return q_err(QE_NYI);       /* a plain symbol: not `ab is 'nyi (owner 2026-12-09 Dzlyat, IsItQ) */
     ray_t* out = io_remove_any(ray_str_ptr(path)) ? q_err_os(ray_str_ptr(path), ray_str_len(path)) : x;
     ray_release(path);
     if (out == x) ray_retain(x);

@@ -857,6 +857,9 @@ static ray_t* atomic1(ray_unary_fn f, ray_t* x) {
     }
     if (x->type == RAY_TABLE)
         return q_table_map_cols(atomic1_col, (void*)(uintptr_t)f, x);
+    /* a named kdb irregularity (IsItQ 90_enumerated.q:412, owner 2026-12-09 Dzlyat): not of a symbol vector is 'type
+     * at any depth, though not of each symbol item is hdel's 'nyi or a delete */
+    if (x->type == RAY_SYM && q_vecop_is_not(f)) return q_err(QE_TYPE);
     if (is_coll(x)) return map_unary(f, x);
     return f(x);
 }

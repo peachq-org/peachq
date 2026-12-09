@@ -1124,6 +1124,8 @@ ray_t* q_eval_value_wrap(ray_t* x) {
         ray_t** e = (ray_t**)ray_data(x);
         ray_t* h = e[0];
         if (!h) return q_err(QE_TYPE);
+        /* named kdb irregularity (owner 2026-12-09 Dxtwlb): value enlist "1+2" is 'length (IsItQ 14_parse_forms.q:25) */
+        if (argc == 0 && h->type == RAY_CHARV) return q_err(QE_LENGTH);
         ray_t* fv;
         if (h->type == -RAY_SYM || h->type == RAY_CHARV ||
             h->type == -RAY_CHARV)

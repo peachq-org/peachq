@@ -706,7 +706,9 @@ static ray_t* str_like_elem(ray_t* e, void* pattern) {
  * working (which regex's strict single-subject leaf deliberately does not). */
 ray_t* q_like_wrap(ray_t* x, ray_t* pattern) {
     const char* pp; int64_t pn;
-    if (!x || !q_str_text_bytes(pattern, &pp, &pn)) return q_err(QE_TYPE);
+    /* a char atom is no string on either side: "a" like "a" and `ab like "a" are 'type (owner 2026-12-09 Dwrvio, IsItQ) */
+    if (!x || x->type == -RAY_CHARV || pattern->type == -RAY_CHARV || !q_str_text_bytes(pattern, &pp, &pn))
+        return q_err(QE_TYPE);
     if (x->type == RAY_DICT || q_str_subject_many(x))
         return q_str_subject_map(x, str_like_elem, pattern, RAY_BOOL);
     return str_like_leaf(x, pp, (size_t)pn);

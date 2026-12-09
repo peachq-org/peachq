@@ -265,8 +265,8 @@ ray_t* q_ratios_wrap(ray_t* x) {
  * Non-numeric -> 'type. */
 ray_t* q_prd_wrap(ray_t* x) {
     if (!x) return q_err(QE_TYPE);
-    if (x->type == -RAY_STR || x->type == RAY_SYM)
-        return q_err(QE_TYPE);
+    if (x->type == -RAY_STR || x->type == RAY_CHARV || x->type == RAY_SYM)   /* owner 2026-12-09 Dyaeid: */
+        return q_err(QE_TYPE);                       /* prd "abac" is 'type (IsItQ 90_enumerated.q:883) */
     if (ray_is_atom(x)) return agg_atom_result(x);
     if (x->type == RAY_LIST) {
         int64_t n = q_count(x);

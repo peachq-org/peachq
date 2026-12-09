@@ -313,7 +313,7 @@
         .sql.i.arm[(enlist `nullable)!enlist 1b;0b;r`keepsnull;c;(r`sql;c;.sql.i.lit v)]]];
     :$[(r[`sql] in `$'"<>") and (type v) in -5 -6 -7 -8 -9h; .sql.i.compare[cls;fr;0b;@[r;`classes;:;enlist `float];(c;"f"$v)]; (::)]];
   if[(`pattern<>r`shape) or not .sql.i.class[cls c][`class] in r`classes; :(::)];
-  p:$[-10h=type v; enlist v; v]; if[10h<>type p; :(::)]; n:(p in "?*[\000")?1b; if[0=n; :(::)];
+  p:.sql.i.pattern v; if[10h<>type p; :(::)]; n:(p in "?*[\000")?1b; if[0=n; :(::)];
   if[@[{[p] "" like p; 0b};p;{[e] 1b}]; :(::)];
   if[c in key fr; c:fr[c] 0]; $[null c; (::); (`starts_with;c;.sql.i.lit n#p)]};
 
@@ -552,10 +552,14 @@
   w:$[0h<>type v; (::); (1<count v) and (enlist)~first v; 1_v; 1=count v; first v; (::)];
   $[(0h=type w) and 0<count w; $[all 10h=type each w; w; (::)]; (::)]};
 
+/ a like pattern as the string q matches with: a char atom is no pattern, q refuses it (IsItQ 07_tables_qsql.q:86), so a
+/ one-char pattern is written enlist "x", which parses to (enlist;"x")
+.sql.i.pattern:{[v] $[(0h=type v) and 2=count v; $[(enlist~first v) and -10h=type last v; enlist last v; v]; v]};
+
 / the pattern of a like that GLOB answers exactly as q, :: for any other: literal bytes under at most one leading and one
 / trailing star.  GLOB alone escapes with a backslash and spells a negated set [!x]; q refuses a pattern with further stars.
 .sql.i.glob:{[v]
-  p:$[-10h=type v; enlist v; v];
+  p:.sql.i.pattern v;
   $[10h<>type p; (::); (any p in "?[]\\\000") or "*" in 1_-1_p; (::); p]};
 
 / a text column under a cast between symbol and string, as (column;class row;SQL), :: for anything else.  `$c of a string

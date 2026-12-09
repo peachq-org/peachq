@@ -19,6 +19,7 @@
 #include "qlang/ops/q_index.h" /* q_index_elem_at — the one element accessor; q_index_amend_at */
 #include "qlang/io/q_splay.h"  /* q_splay_contained — a result entering the list a map or scan assembles */
 #include "qlang/ops/q_dollar.h"
+#include "qlang/ops/q_vecop.h"  /* q_vecop_is_not — `~:` over symbols goes item by item */
 #include "table/dict.h"
 #include "core/pardbg.h"   /* ray_pardbg_env: temporary scaffolding */
 #include "qlang/q_env.h"   /* q_env_secondary_enter — Each Parallel's items as secondary tasks */
@@ -426,12 +427,15 @@ uint64_t q_adverb_replaced(void) { return atomic_load_explicit(&g_replaced, memo
 
 /* Each of an atomic value over simple vectors of one length IS the value applied once (ref/maps.md:66, "Each is
  * redundant with atomic functions"): the lift maps the same items.  An Each result is built item by item, so the
- * attribute a kernel may carry over is dropped.  NULL: the items go one at a time. */
+ * attribute a kernel may carry over is dropped.  NULL: the items go one at a time.  `~:` over a symbol vector goes item
+ * by item, each item a file name (hdel): not `a`b is 'type, hdel each `:a`:b deletes (Dzlyat). */
 static ray_t* map_direct(ray_t* fv, const q_op_t* frow, ray_t** av, int64_t n, uint64_t iter, int64_t len) {
     const q_op_t* row;
     if (g_no_replace || len <= 0 || n > 2) return NULL;
     for (int64_t p = 0; p < n; p++)
-        if (!(iter >> p & 1) || !ray_is_vec(av[p]) || av[p]->type == RAY_STR) return NULL;
+        if (!(iter >> p & 1) || !ray_is_vec(av[p]) || av[p]->type == RAY_STR ||
+            (av[p]->type == RAY_SYM && fv->type == RAY_UNARY && q_vecop_is_not((ray_unary_fn)(uintptr_t)fv->i64)))
+            return NULL;
     if (!q_eval_apply_lifts_atomic_at(fv, frow, n, &row)) return NULL;
     atomic_fetch_add_explicit(&g_replaced, 1, memory_order_relaxed);
     ray_t* r = q_eval_apply(fv, row, av, n);

@@ -1749,11 +1749,11 @@ static P parse_e_body(Parser *p, QCtx ctx, int head) {
             int j = p->pos + 1;
             while (j < p->t.n && p->t.t[j].kind == T_ADVERB) j++;
             TKind ak = (j < p->t.n) ? p->t.t[j].kind : T_EOF;
-            /* kdb-published class: THE GLYPH ITSELF (`$42` -> '$, `+d` -> '+
-             * — basics/parsetrees.md "//$ unary form disabled in q") */
+            /* kdb-published class: THE GLYPH AS SPELLED (`$42` -> '$, `+d` -> '+ — basics/parsetrees.md "//$ unary
+             * form disabled in q"; `#:1 2 3` -> '#:, IsItQ 11_functions.q:67) */
             if (ak == T_NOUN || ak == T_LPAREN || ak == T_LBRACE || ak == T_VERB) {
                 g_die_at = st->start;
-                die_signal(QE_NAME, &p->src[st->start], 1);
+                die_signal(QE_NAME, &p->src[st->start], (size_t)st->len);
             }
         }
     }
