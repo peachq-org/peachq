@@ -569,9 +569,9 @@ typedef struct {
 } identity_t;
 
 static const identity_t IDENTITY[] = {
-    { "+",  0, 1, 1, 0 },
+    { "+",  0, 1, 0, 0 },   /* fills: none, ref/add.md:58 "d+e has upsert semantics" — a one-side value keeps its type */
     { "-",  0, 0, 1, 0 },   /* element: ref/deltas.md; seeds: (-/)x folds from x[0] (euler i506); fills: ref/subtract.md:46 (0-y) */
-    { "*",  1, 1, 1, 0 },
+    { "*",  1, 1, 0, 0 },
     { "%",  1, 0, 0, 0 },   /* element: ref/ratios.md; seeds: ref/divide.md:38 ((%/)x is x[0]%x[1]); fills: ref/divide.md:65 (passes through) */
     { ",", ID_EMPTY, 1, 0, 0 },   /* seeds LIVE, not inert: `,` has no mono_scan, so `(,\)2 3 4` reaches the generic
                                  * fold and its first item is ,2 ONLY because () seeds the first evaluation
