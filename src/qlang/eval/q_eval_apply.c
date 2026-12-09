@@ -710,7 +710,7 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
     int8_t to_l = 0, to_r = 0;
     if (l->type != r->type && q_vecop_is_compare(fn)) {   /* only unlike types pair, and only under a comparison */
         int8_t lt = (int8_t)-q_type_elem_tag(l), rt = (int8_t)-q_type_elem_tag(r);
-        if (q_type_cmp_refuses(lt, rt) && q_vecop_is_ordering(fn)) return q_err(QE_TYPE);
+        if (q_type_cmp_refuses(lt, rt)) return q_err(QE_TYPE);
         to_l = q_type_cmp_as(lt, rt);
         to_r = to_l ? 0 : q_type_cmp_as(rt, lt);
     }
@@ -2580,15 +2580,6 @@ int q_eval_apply_truthy(ray_t* v, ray_t** err) {
         ray_release(v);
         *err = q_err(QE_TYPE);
         return 0;
-    }
-    /* strings decide by EMPTINESS — the provisional string model's divergence
-     * (kdb 'types on char vectors); the "b"$ cast is per-char and can't. */
-    {
-        const char* p; int64_t n;
-        if (q_str_text_bytes(v, &p, &n)) {
-            ray_release(v);
-            return n > 0;
-        }
     }
     ray_t* b = q_dollar_cast(RAY_BOOL, v);
     ray_release(v);

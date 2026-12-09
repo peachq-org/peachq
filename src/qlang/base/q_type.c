@@ -197,12 +197,12 @@ int8_t q_type_cmp_as(int8_t a, int8_t b) {
     return dated && duration_unit_ns((int8_t)-b) ? b : 0;
 }
 
-static int type_cmp_unordered(int8_t a, int8_t b) {
+static int type_cmp_unsupported(int8_t a, int8_t b) {
     int clock = duration_unit_ns((int8_t)-b) != 0;
     return (a == RAY_MONTH && (clock || b == RAY_DATETIME)) || (a == RAY_DATE && clock);
 }
 
-int q_type_cmp_refuses(int8_t a, int8_t b) { return type_cmp_unordered(a, b) || type_cmp_unordered(b, a); }
+int q_type_cmp_refuses(int8_t a, int8_t b) { return type_cmp_unsupported(a, b) || type_cmp_unsupported(b, a); }
 
 int8_t q_type_diff(int8_t t) {
     switch (t) {

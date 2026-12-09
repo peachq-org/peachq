@@ -99,8 +99,7 @@ static ray_t* cast_bool(ray_t* x) {
     if (!x) return q_err(QE_TYPE);
     if (x->type == -RAY_BOOL || x->type == RAY_BOOL) { ray_retain(x); return x; }
     /* text: chars ARE bytes (string-C3), so "b"$ is per-char nonzero-code —
-     * "b"$" ",.Q.an -> 64#1b (cast/cast golden).  Truthiness keeps its own
-     * string-emptiness law at its one home (q_eval_apply_truthy). */
+     * "b"$" ",.Q.an -> 64#1b (cast/cast golden). */
     if (x->type == RAY_CHARV || x->type == -RAY_CHARV || x->type == -RAY_STR) {
         ray_t* b = cast_u8(x);
         if (!b || RAY_IS_ERR(b)) return b;
@@ -757,8 +756,7 @@ ray_t* q_dollar_enum(ray_t* x, ray_t* y) {
 }
 
 /* `$` as matrix multiply / dot product (ref/mmu.md: `$` is mmu's glyph form).
- * Same home as the `mmu` keyword; q_dollar dispatches here only when BOTH
- * operands mmu-classify, so every non-mmu shape keeps its cast-path behavior. */
+ * Same home as the `mmu` keyword; q_dollar dispatches here whenever t is a float vector or matrix. */
 ray_t* q_dollar_mmu(ray_t* x, ray_t* y) {
     return q_mmu_wrap(x, y);
 }
@@ -985,20 +983,20 @@ static ray_t* dollar_leaf(void* ctx, ray_t* col) {
  * WHOLE args and self-distributes.  DICT/TABLE are UNIFORM structure — dollar_lift
  * re-enters q_dollar per value/column (keys/colnames kept), so every overload
  * inherits them.  Then LEFT-operand dispatch: a LONG width is
- * PAD; mmu-shaped float operands (both sides) are matrix multiply; a LONG
+ * PAD; a float vector or matrix t is matrix multiply; a LONG
  * width vector or a multi-designator LHS ("fiij", `int`float, 5 6h, (`int;"i";6h)) zips over x,
  * RE-ENTERING q_dollar per pair (ref/cast.md pins (`int;"i";6h)$10 -> 10 10
  * 10i: an ATOM rhs is broadcast); a single designator resolves via
  * q_cast_designator into q_dollar_cast / q_dollar_tok, each of which owns its
  * own string/list boundary; a non-designator sym is a temporal component or
- * Enumerate.  LIST stays inside the leaves so it cannot preempt the mmu form. */
+ * Enumerate; any other t is 'type.  LIST stays inside the leaves so it cannot preempt the mmu form. */
 ray_t* q_dollar(ray_t* t, ray_t* x) {
     ray_t* lifted = dollar_lift(dollar_leaf, t, x);
     if (lifted) return lifted;
     if (t && t->type == -RAY_I64) return q_dollar_pad(t->i64, x);
     int64_t k;
-    if (q_mmu_class(t, &k) != QMMU_BAD && q_mmu_class(x, &k) != QMMU_BAD)
-        return q_dollar_mmu(t, x);   /* ragged included: mmu owns its 'length */
+    if (q_mmu_class(t, &k) != QMMU_BAD)
+        return q_dollar_mmu(t, x);   /* a float t is no designator: mmu owns its 'type and 'length */
     if (t && (t->type == RAY_F32 || t->type == -RAY_F32))
         return q_err(QE_TYPE);       /* a real is no designator, and mmu takes floats only (ref/mmu.md) */
     int multi = t && ((t->type == -RAY_STR && ray_str_len(t) > 1) ||
@@ -1051,7 +1049,7 @@ ray_t* q_dollar(ray_t* t, ray_t* x) {
             if (comp) return comp;
             return q_dollar_enum(t, x);
         }
-        return q_err(QE_NYI);
+        return q_err(QE_TYPE);
     }
     /* `10h$`/`` `char$``/`"c"$` all land here with is_tok=0 and reinterpret via
      * q_dollar_cast; the UPPERCASE char token `"C"$` carries is_tok=1 and Toks

@@ -60,7 +60,7 @@ char q_type_row(const char* row, int8_t tag);
 /* The tag `a` is cast to before it compares with `b`, 0 = as it stands (basics/comparison.md:78-87,132). */
 int8_t q_type_cmp_as(int8_t a, int8_t b);
 
-/* The orderings refuse m vs z/n/u/v/t and d vs n/u/v/t, either order (ref/less-than.md:86-95). */
+/* Every comparison refuses m vs z/n/u/v/t and d vs n/u/v/t, either order (basics/comparison.md:78-87). */
 int q_type_cmp_refuses(int8_t a, int8_t b);
 
 /* The type of x-x for two items of vector tag t (ref/subtract.md's diagonal): the ints up to int and an absolute
