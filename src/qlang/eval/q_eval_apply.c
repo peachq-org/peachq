@@ -1924,6 +1924,10 @@ int q_eval_apply_lifts_atomic(ray_t* fv, int64_t n) {
 
 /* A builtin applied to all its arguments: an enum pair's position space, then its family's lift, then the kernel. */
 static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
+    /* a named kdb irregularity (IsItQ on q 5.0.20260723): Fill refuses a list x with an atom y */
+    if (n == 2 && fv->type == RAY_BINARY && q_vecop_picks((ray_binary_fn)(uintptr_t)fv->i64) &&
+        (is_coll(args[0]) || args[0]->type == RAY_ENUM) && ray_is_atom(args[1]))
+        return q_err(QE_NYI);
     if (row && n == 2 && (q_enum_is(args[0]) || q_enum_is(args[1]))) {
         ray_t* er = enum_route(fv, row, args);
         if (er) return er;
