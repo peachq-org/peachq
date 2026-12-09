@@ -313,7 +313,7 @@ static ray_t* pair_i32(int64_t a, int64_t b) {
  * The common shapes: `arg`/`alen` is the already-tokenized FIRST argument
  * (empty when absent); `rest`/`restlen` is the FULL argument region (first
  * token through EOL, trailing `/ comment` included) for the multi-token
- * commands (`\c`/`\C`/`\t`/`\ts`); `rep` is the `:n` repeat count (`\t:n`).
+ * commands (`\c`/`\C`/`\t`/`\ts`); `sfx`/`slen` is the `:n` repeat suffix (`\t:n`).
  * Return: OWNED value | NULL (silent) | OWNED error. */
 
 static ray_t* h_d(const char* arg, size_t alen) {
@@ -753,10 +753,22 @@ static ray_t* parse_session_expr(const char* expr, size_t len, expr_scope_t* sco
     return ast;
 }
 
-static ray_t* time_expr(const char* expr, size_t len, int64_t reps,
+/* The `:n` suffix is do's count (ref/do.md), a q expression read at the session scope: `\t:3`, `\t:n`. */
+static ray_t* time_expr(const char* expr, size_t len, const char* sfx, size_t slen,
                           double* ms, int64_t* bytes) {
-    if (reps < 0) reps = 0;                              /* `\t:0` → do[0;e] = no runs */
+    int64_t reps = 1;
     expr_scope_t scope;
+    if (sfx) {
+        ray_t* nast = parse_session_expr(sfx, slen, &scope);
+        if (RAY_IS_ERR(nast)) return nast;
+        ray_t* cnt = q_eval_apply_concrete(q_eval(nast));
+        close_expr_scope(scope);
+        ray_release(nast);
+        if (RAY_IS_ERR(cnt)) return cnt;
+        int ok = cnt && !RAY_ATOM_IS_NULL(cnt) && q_type_strict_i64(cnt, &reps);
+        ray_release(cnt);
+        if (!ok || reps < 0) return q_err(QE_TYPE);
+    }
     ray_t* ast = parse_session_expr(expr, len, &scope);
     if (RAY_IS_ERR(ast)) return ast;
     tsmeas_t m;
@@ -821,20 +833,21 @@ ray_t* q_sys_ts_apply(ray_t* f, ray_t* args) {
  *   `\t exp`     a LONE-integer argument is the timer above; ANY other argument
  *                (`\t log til 100000`, the multi-token `\t 2 + 2`) is a timed
  *                expression → run it once, return the elapsed whole ms.
- *   `\t:n exp`   a `:n` suffix (rep >= 0) is ALWAYS expression timing: run exp
+ *   `\t:n exp`   a `:n` suffix is ALWAYS expression timing: run exp
  *                n times (`do[n; exp]`), return the TOTAL whole ms.
  * Reentrancy note: `ray_timers_fire_expired` pops the timer before the
  * callback, so a `\t 0`/`\t N` issued from INSIDE `.z.ts` cannot delete the
  * in-flight timer — the thunk's q_sys_timer_active() guard stops a reentrant
  * `\t 0` from re-invoking `.z.ts`; a reentrant interval change may transiently
  * double-fire (documented edge). */
-static ray_t* h_t(const char* arg, size_t alen, const char* rest, size_t restlen, int64_t rep) {
+static ray_t* h_t(const char* arg, size_t alen, const char* rest, size_t restlen,
+                  const char* sfx, size_t slen) {
     if (alen == 0) return ray_i32((int32_t)g_timer_ms);  /* getter → int; capped at INT32_MAX below */
 
     /* Timer-vs-expression disambiguation.  A `:n` suffix is always expression
      * timing; without one, only a LONE integer (whole arg region, trailing
      * /comment allowed) is the timer — anything else is a timed expression. */
-    bool      expr_form = (rep >= 0);
+    bool      expr_form = sfx != NULL;
     int64_t   v         = 0;
     if (!expr_form) {
         if (!parse_i64(arg, alen, &v)) {
@@ -849,7 +862,7 @@ static ray_t* h_t(const char* arg, size_t alen, const char* rest, size_t restlen
     if (expr_form) {                                     /* `\t exp` / `\t:n exp` */
         double  ms;
         int64_t bytes;
-        ray_t*  err = time_expr(rest, restlen, rep < 0 ? 1 : rep, &ms, &bytes);
+        ray_t*  err = time_expr(rest, restlen, sfx, slen, &ms, &bytes);
         if (err) return err;
         return ray_i64((int64_t)ms);                     /* kdb shows whole ms */
     }
@@ -900,11 +913,11 @@ static ray_t* h_t(const char* arg, size_t alen, const char* rest, size_t restlen
  * Unlike `\t`, `\ts` has NO integer-timer form — every argument is a timed
  * expression, including a lone integer (`\ts 42`).  See time_expr for the
  * space-metric divergence from kdb. */
-static ray_t* h_ts(size_t alen, const char* rest, size_t restlen, int64_t rep) {
+static ray_t* h_ts(size_t alen, const char* rest, size_t restlen, const char* sfx, size_t slen) {
     if (alen == 0) return q_err(QE_NYI);        /* `\ts` needs an expression */
     double  ms;
     int64_t bytes;
-    ray_t*  err = time_expr(rest, restlen, rep < 0 ? 1 : rep, &ms, &bytes);
+    ray_t*  err = time_expr(rest, restlen, sfx, slen, &ms, &bytes);
     if (err) return err;
     return pair_i64((int64_t)ms, bytes);               /* `(ms; bytes)` 2-long */
 }
@@ -1573,20 +1586,18 @@ ray_t* q_sys_run(const char* line, size_t n) {
     const char* cmd = line + c0;
     size_t cmd_len = i - c0;
 
-    /* Optional `:`-repetition suffix (\t:100, \ts:10000) — its count is the
-     * `do[n; exp]` reps for the timing commands; rep = -1 means no suffix (a
-     * non-integer/negative one also leaves -1, so the handler takes the
-     * non-repeat form).  Then the first whitespace-delimited token (arg/alen)
-     * and the WHOLE argument region (rest/restlen, first token through EOL,
-     * trailing `/ comment` included — parsed by the multi-token commands). */
-    int64_t rep = -1;
+    /* Optional `:`-repetition suffix (\t:100, \ts:n) — the timing commands'
+     * `do[n; exp]` count, read by time_expr; sfx = NULL means no suffix.  Then
+     * the first whitespace-delimited token (arg/alen) and the WHOLE argument
+     * region (rest/restlen, first token through EOL, trailing `/ comment`
+     * included — parsed by the multi-token commands). */
+    const char* sfx = NULL;
+    size_t slen = 0;
     bool has_suffix = i < n && line[i] == ':';
     if (has_suffix) {
-        i++;                                         /* skip the ':' */
-        size_t d0 = i;
+        sfx = line + ++i;
         while (i < n && line[i] != ' ' && line[i] != '\t') i++;
-        int64_t rv;
-        if (parse_i64(line + d0, i - d0, &rv) && rv >= 0) rep = rv;
+        slen = (size_t)(line + i - sfx);
     }
     while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
     size_t a0 = i;
@@ -1627,7 +1638,7 @@ ray_t* q_sys_run(const char* line, size_t n) {
             case 'w': return h_w(arg, alen);                     /* workspace stats     */
             case 'l': return q_sys_load(rest, path_len(rest, restlen)); /* load q script */
             case 'p': return h_p(arg, alen);                     /* listening port      */
-            case 't': return h_t(arg, alen, rest, restlen, rep); /* timer / \t exp      */
+            case 't': return h_t(arg, alen, rest, restlen, sfx, slen); /* timer / \t exp */
             case 'b': return h_bB(0, arg, alen);                 /* views               */
             case 'B': return h_bB(1, arg, alen);                 /* pending views       */
             case 'E': return h_E(arg, alen);                     /* TLS server mode     */
@@ -1656,7 +1667,7 @@ ray_t* q_sys_run(const char* line, size_t n) {
         if (!alen || has_suffix) return q_err(QE_OPTION);
         return profile_expr(rest, restlen);
     } else if (cmd_len == 2 && cmd[0] == 't' && cmd[1] == 's') {
-        return h_ts(alen, rest, restlen, rep);                   /* time and space      */
+        return h_ts(alen, rest, restlen, sfx, slen);             /* time and space      */
     } else if (cmd_len == 2 && cmd[0] == 'c' && cmd[1] == 'd') {
         return h_cd(rest, path_len(rest, restlen));              /* change directory    */
     } else if (cmd_len == 7 && memcmp(cmd, "classic", 7) == 0) {

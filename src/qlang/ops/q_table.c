@@ -679,7 +679,7 @@ static ray_t* table_append_inplace(ray_t* flat, ray_t* rows) {
  * (ref/join.md:186); a nested (list) target accepts anything; an enum column coerces the payload into its domain
  * whole and keeps 20h (the FK write law; a LINKED column carries its mapping onto the adopted ints); a 0-row
  * payload has nothing to check.  The payload re-made with the cast columns under the target's names, owned — for
- * an EMPTY target that remake IS the appended table. */
+ * an EMPTY target that remake's columns ARE the appended table's, a lettered one joined onto its empty column. */
 ray_t* q_table_rows_typed(ray_t* flat, ray_t* rows) {
     int64_t nc = ray_table_ncols(flat);
     int checked = q_count(rows) > 0;
@@ -738,20 +738,24 @@ static ray_t* table_col_join(ray_t* oc, ray_t* pc, int strict) {
 }
 
 /* Append normalized rows to a flat table.  An EMPTY target (0 rows — e.g.
- * `([]name:();age:())`) adopts the payload columns wholesale: that is how the
- * first insert types an untyped empty schema (insert.qcmd `meta u`), and how a
- * TYPED 0-row column takes what the strictness law let through.  Column name
- * set is the target's either way. */
+ * `([]name:();age:())`) adopts the payload columns: that is how the first
+ * insert types an untyped empty schema (insert.qcmd `meta u`), and how a TYPED
+ * 0-row column takes what the strictness law let through.  A lettered empty
+ * column is still an append: it joins like any other, so the retention law
+ * keeps its s/u/g where the data allows (ref/set-attribute.md:31).  Column
+ * name set is the target's either way. */
 ray_t* q_table_append(ray_t* flat, ray_t* rows, int exclusive, int strict) {
     int64_t nc = ray_table_ncols(flat);
     ray_t* typed = strict ? q_table_rows_typed(flat, rows) : (ray_retain(rows), rows);
-    if (q_count(flat) == 0 || RAY_IS_ERR(typed)) return typed;
+    if (RAY_IS_ERR(typed)) return typed;
     rows = typed;                                                          /* owned from here */
+    int empty = q_count(flat) == 0;
     ray_t* out = NULL;
-    if (!exclusive || !(out = table_append_inplace(flat, rows))) {
+    if (empty || !exclusive || !(out = table_append_inplace(flat, rows))) {
         out = ray_table_new(nc > 0 ? nc : 1);
         for (int64_t c = 0; c < nc && !RAY_IS_ERR(out); c++) {
-            ray_t* joined = table_col_join(ray_table_get_col_idx(flat, c), ray_table_get_col_idx(rows, c), strict);
+            ray_t* oc = ray_table_get_col_idx(flat, c), *pc = ray_table_get_col_idx(rows, c);
+            ray_t* joined = !empty || q_attr_letter(oc) ? table_col_join(oc, pc, strict) : (ray_retain(pc), pc);
             if (!joined || RAY_IS_ERR(joined)) { ray_release(out); out = joined ? joined : q_err(QE_OOM); break; }
             out = ray_table_add_col(out, ray_table_col_name(flat, c), joined);
             ray_release(joined);
