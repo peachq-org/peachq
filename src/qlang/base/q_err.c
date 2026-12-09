@@ -68,6 +68,11 @@ ray_t* q_err_name(const char* p, size_t n) {
     return e;
 }
 
+ray_t* q_err_name_sym(int64_t id) {
+    ray_t* s = ray_sym_str(id);                     /* borrowed */
+    return s ? q_err_name(ray_str_ptr(s), ray_str_len(s)) : q_err(QE_NAME);
+}
+
 /* kdb keeps the tail of a long one: 255 bytes, the first two `..` (releases/ChangesIn4.0.md:97-100) */
 ray_t* q_err_os(const char* path, size_t n) {
     const char* why = strerror(errno);

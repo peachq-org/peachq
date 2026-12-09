@@ -361,15 +361,6 @@ static int adv_id(ray_t* x) {
     return -1;
 }
 
-/* ref/signal.md: an undefined word signals the word itself */
-static ray_t* name_error(int64_t id) {
-    ray_t* s = ray_sym_str(id);
-    if (!s || RAY_IS_ERR(s)) return q_err(QE_NAME);
-    ray_t* e = q_err_name(ray_str_ptr(s), ray_str_len(s));
-    ray_release(s);
-    return e;
-}
-
 /* A symbol is ONLY ever a global lookup (owner kdb transcript 2026-11-07): env (scopes + globals), then `.z.*`.
  * A keyword exists only at parse, which binds its value, so neither the registry nor `.q` is read here.  Owned
  * result or NULL. */
@@ -425,7 +416,7 @@ ray_t* q_eval_dot_cast(int64_t id) {
 static ray_t* name_value(ray_t* sym) {
     ray_t* v = resolve(sym);
     if (!v) v = q_eval_dot_cast(sym->i64);
-    return v ? v : name_error(sym->i64);
+    return v ? v : q_err_name_sym(sym->i64);
 }
 
 static ray_t* operand_value(ray_t* F, const q_op_t** row_out) {

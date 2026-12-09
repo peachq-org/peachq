@@ -38,6 +38,8 @@ ray_t* q_err(q_err_e e);
 /* kdb signals the offending name itself (undefined `word` -> 'word, `\d .a.b`
  * -> '.a.b): 'name-classed, full name as payload — untruncated on display. */
 ray_t* q_err_name(const char* p, size_t n);
+/* q_err_name of an interned symbol: an undefined name signals that name (ref/signal.md) */
+ray_t* q_err_name_sym(int64_t id);
 
 /* A file the OS refused, from errno: 'os-classed, its text '<path>. OS reports: <strerror>'.  `path` is the OS path,
  * without the file symbol's colon. */

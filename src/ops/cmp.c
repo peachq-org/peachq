@@ -199,11 +199,7 @@ ray_t* ray_min2_fn(ray_t* a, ray_t* b) { return cmp_pick(a, b, 1); }
 ray_t* ray_max2_fn(ray_t* a, ray_t* b) { return cmp_pick(a, b, 0); }
 
 ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
-    /* Handle null forms (RAY_NULL_OBJ, typed null atoms) */
     RAY_ASSERT_VALUE(a); RAY_ASSERT_VALUE(b);
-    int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
-    if (na && nb) return make_bool(1);
-    if (na || nb) return make_bool(0);
     { int c; if (char_str_cmp(a, b, &c) == 0) return make_bool(c == 0 ? 1 : 0); }
     if (a->type == -RAY_BOOL && b->type == -RAY_BOOL)
         return make_bool(a->b8 == b->b8 ? 1 : 0);
@@ -211,9 +207,13 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 == b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(ray_guid_eq(ray_guid_bytes(a), ray_guid_bytes(b)));
+    if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "=: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    /* a numeric or temporal null equals only a null; an incomparable pair is 'type above (IsItQ: 0N=`ab) */
+    int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
+    if (na && nb) return make_bool(1);
+    if (na || nb) return make_bool(0);
     if (CROSS_TEMPORAL(a, b))
         return make_bool(temporal_as_ns(a) == temporal_as_ns(b) ? 1 : 0);
-    if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "=: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     /* An f64-backed temporal (datetime) forces the FLOAT lane: as_i64 on it
      * would return the raw bit pattern (codex r2 P2). */
     if (is_float_op(a, b) || RAY_IS_TEMPORALF(-a->type) || RAY_IS_TEMPORALF(-b->type))
@@ -222,11 +222,7 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
-    /* Handle null forms (RAY_NULL_OBJ, typed null atoms) */
     RAY_ASSERT_VALUE(a); RAY_ASSERT_VALUE(b);
-    int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
-    if (na && nb) return make_bool(0);
-    if (na || nb) return make_bool(1);
     { int c; if (char_str_cmp(a, b, &c) == 0) return make_bool(c != 0 ? 1 : 0); }
     if (a->type == -RAY_BOOL && b->type == -RAY_BOOL)
         return make_bool(a->b8 != b->b8 ? 1 : 0);
@@ -234,9 +230,12 @@ ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
         return make_bool(a->i64 != b->i64 ? 1 : 0);
     if (a->type == -RAY_GUID && b->type == -RAY_GUID)
         return make_bool(!ray_guid_eq(ray_guid_bytes(a), ray_guid_bytes(b)));
+    if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "<>: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
+    int na = RAY_ATOM_IS_NULL(a), nb = RAY_ATOM_IS_NULL(b);
+    if (na && nb) return make_bool(0);
+    if (na || nb) return make_bool(1);
     if (CROSS_TEMPORAL(a, b))
         return make_bool(temporal_as_ns(a) != temporal_as_ns(b) ? 1 : 0);
-    if (!is_numeric_or_temporal(a) || !is_numeric_or_temporal(b)) return ray_error("type", "<>: incomparable operand types, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     /* f64-backed temporal: float lane (see ray_eq_fn). */
     if (is_float_op(a, b) || RAY_IS_TEMPORALF(-a->type) || RAY_IS_TEMPORALF(-b->type))
         return make_bool(ray_cmp_tol_eq(as_f64(a), as_f64(b)) ? 0 : 1);
