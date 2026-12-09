@@ -513,7 +513,7 @@ static ray_t* mwin(ray_t* nx, ray_t* x, q_mw_kind k) {
     int isf = q_vec_is_float(x) || RAY_IS_TEMPORALF(x->type);
     /* msum is a difference of running sums (sum.md:224), so it answers in the difference type: a char has none */
     int8_t otype = k == MW_SUM ? q_type_diff(x->type) : (k == MW_MAX || k == MW_MIN) ? x->type
-                 : k == MW_COUNT ? RAY_I64 : RAY_F64;
+                 : k == MW_COUNT ? RAY_I32 : RAY_F64;   /* mcount is int (IsItQ 19_math.q:8 on q 5) */
     if (!otype) return q_err(QE_TYPE);
     ray_t* out = agg_vec_out(otype, n); if (RAY_IS_ERR(out)) return out;
     const void* d = ray_data(x);
