@@ -21,6 +21,7 @@
 #include "qlang/ops/q_dollar.h"
 #include "table/dict.h"
 #include "core/pardbg.h"   /* ray_pardbg_env: temporary scaffolding */
+#include "qlang/q_env.h"   /* q_env_secondary_enter — Each Parallel's items as secondary tasks */
 #include <string.h>
 
 /* An iterated dict argument IS its values — for the maps, and for the
@@ -699,10 +700,14 @@ ray_t* q_adverb_apply(int adv, ray_t* fv, const q_op_t* frow,
         return q_adverb_each(fv, frow, args, n);
     }
     if (adv == 3) {                                        /* `':` */
-        /* a rank-1 value makes `':` Each Parallel, a rank-2 one Each Prior
-         * (ref/maps.md); we have no secondary tasks, so parallel IS each */
-        if (n == 1 && q_eval_apply_rank(fv) == 1)
-            return map_zip(fv, frow, args, 1, 1);
+        /* a rank-1 value makes `':` Each Parallel, a rank-2 one Each Prior (ref/maps.md); the parallel items run on
+         * this thread under the secondary mark */
+        if (n == 1 && q_eval_apply_rank(fv) == 1) {
+            int was = q_env_secondary_enter(args[0]);
+            ray_t* r = map_zip(fv, frow, args, 1, 1);
+            if (was >= 0) q_env_secondary_set(was);
+            return r;
+        }
         if (n == 1) return prior_each(fv, frow, NULL, args[0]);
         if (n == 2) return prior_each(fv, frow, args[0], args[1]);
         return q_err(QE_RANK);
@@ -719,7 +724,7 @@ ray_t* q_adverb_apply(int adv, ray_t* fv, const q_op_t* frow,
 
 /* keyword-HOF row (each/peach/over/scan/prior): adverb_hof -> adv id */
 int q_adverb_hof_id(const char* hof) {
-    if (strcmp(hof, "map") == 0)   return 0;
+    if (strcmp(hof, "map") == 0 || strcmp(hof, "parallel") == 0) return 0;
     if (strcmp(hof, "fold") == 0)  return 1;
     if (strcmp(hof, "scan") == 0)  return 2;
     if (strcmp(hof, "prior") == 0) return 3;

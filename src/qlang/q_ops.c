@@ -375,7 +375,7 @@ static const q_op_t Q_OPS[] = {
     { "over",  QLEX_KW,        QR_NONE,                        QR_QSRC("over"),   "fold", 1, 0, "none", NULL },
     { "scan",  QLEX_KW,        QR_NONE,                        QR_QSRC("scan"),   "scan", 1, 0, "none", NULL },
     { "prior", QLEX_KW,        QR_NONE,                        QR_QSRC("prior"),  "prior", 1, 0, "none", NULL },
-    { "peach", QLEX_KW,        QR_NONE,                        QR_QSRC("peach"),  "map", 1, 0, "none", NULL },
+    { "peach", QLEX_KW,        QR_NONE,                        QR_QSRC("peach"),  "parallel", 1, 0, "none", NULL },
     /* ---- keyword-prefix monads (pass-through/rename) ---- */
     /* QR_ALIAS twins: reserved keyword spellings of a glyph's k unary form,
      * SHARING its value — kdb prints `~:`/`@:` for them (basics/parsetrees.md
