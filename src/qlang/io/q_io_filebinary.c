@@ -206,7 +206,7 @@ static ray_t* fb_save(ray_t* fsym, ray_t* y) {
         else ray_retain(v);
         if (!v || RAY_IS_ERR(v)) { ray_release(path); return v ? v : q_err(QE_OOM); }
         uint8_t esz = fb_width(v);                /* 0: an atom enlist boxes */
-        if (!esz || v->type == RAY_STR || v->type == RAY_SYM) {
+        if (!esz || v->type == RAY_STR || v->type == RAY_SYM || v->type == RAY_ENUM) {   /* symbols, enumerated too */
             ray_release(v);
             ray_release(path);
             return q_err(QE_NYI);

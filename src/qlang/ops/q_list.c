@@ -192,7 +192,8 @@ ray_t* q_typed_empty_like(ray_t* collapsed, ray_t* proto) {
     if (collapsed->type != RAY_LIST || q_count(collapsed) != 0) return collapsed;
     ray_t* cp = (proto && proto->type == RAY_LIST) ? q_list_collapse(proto) : NULL;
     ray_t* p  = cp ? cp : proto;
-    ray_t* tv = (p && ray_is_vec(p) && p->type != RAY_LIST) ? q_type_empty(p->type) : NULL;
+    ray_t* tv = p && p->type == RAY_ENUM ? q_enum_null_col(q_enum_domain(p), 0)   /* its domain kept */
+              : (p && ray_is_vec(p) && p->type != RAY_LIST) ? q_type_empty(p->type) : NULL;
     if (cp) ray_release(cp);
     if (!tv || RAY_IS_ERR(tv)) { if (tv) ray_release(tv); return collapsed; }
     ray_release(collapsed);
@@ -203,7 +204,12 @@ ray_t* q_typed_empty_like(ray_t* collapsed, ray_t* proto) {
  * Env-bound before registry init, so the monadic `,` snapshot picks this wrapper up too. */
 ray_t* q_enlist_wrap(ray_t** args, int64_t n) {
     ray_t* t = n == 1 && args[0] && args[0]->type == RAY_DICT ? dict_rows_table(args, 1) : NULL;
-    return t ? t : ray_enlist_fn(args, n);
+    if (t) return t;
+    ray_t* r = ray_enlist_fn(args, n);
+    if (!r || RAY_IS_ERR(r) || r->type != RAY_LIST) return r;
+    t = q_list_collapse_atoms(r);               /* a run of one domain's enum atoms is one 20h vector, as any run */
+    ray_release(r);
+    return t;
 }
 
 /* q `til` — any non-negative integer atom (ref/til.md: bool/byte/short/int
@@ -340,6 +346,12 @@ ray_t* q_xprev_wrap(ray_t* nx, ray_t* x) {
  * through; other shapes are deferred cells. */
 ray_t* q_fills_wrap(ray_t* x) {
     if (x && (ray_is_atom(x) || (x->type == RAY_LIST && q_count(x) == 0))) { ray_retain(x); return x; }
+    if (x && x->type == RAY_ENUM) {          /* Fill picks an item, so one domain's positions fill and keep it */
+        ray_t* p = q_enum_positions_view(x);
+        ray_t* r = !p || RAY_IS_ERR(p) ? p : q_fills_wrap(p);
+        if (p && !RAY_IS_ERR(p)) ray_release(p);
+        return r ? q_enum_stamp(r, q_enum_domain(x)) : q_err(QE_OOM);
+    }
     if (!x || !ray_is_vec(x) || x->type == RAY_LIST || x->type == RAY_STR)
         return q_err(QE_NYI);
     int8_t t = x->type;

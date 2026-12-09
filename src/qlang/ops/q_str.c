@@ -397,7 +397,7 @@ static ray_t* str_trim_leaf(ray_t* x, int64_t mode) {
         }
         return out;
     }
-    if (ray_is_vec(x)) {        /* simple non-string vector -> strip NULL ends */
+    if (ray_is_vec(x) || x->type == RAY_ENUM) {   /* simple non-string vector -> strip NULL ends */
         int64_t n = q_count(x), a = 0, b = n;
         if (mode != 2) while (a < b && q_type_vec_is_null(x, a)) a++;
         if (mode != 1) while (b > a && q_type_vec_is_null(x, b - 1)) b--;
@@ -405,12 +405,9 @@ static ray_t* str_trim_leaf(ray_t* x, int64_t mode) {
         ray_t* idx = ray_vec_new(RAY_I64, b - a);
         if (RAY_IS_ERR(idx)) return idx;
         for (int64_t i = a; i < b; i++) idx = ray_vec_append(idx, &i);
-        ray_t* r = ray_at_fn(x, idx);
+        ray_t* r = q_index_at(x, &idx, 1);
         ray_release(idx);
-        if (!r || RAY_IS_ERR(r)) return r;
-        ray_t* c = q_list_collapse(r);   /* boxed slice -> typed vector display */
-        ray_release(r);
-        return c;
+        return r ? r : q_err(QE_TYPE);
     }
     /* string-atomic (ref/trim.md "Implicit iteration"): a general list, dict
      * or table recurses to string leaves; typed vectors keep the null-strip
@@ -558,6 +555,13 @@ static bool str_ss_match_at(const char* s, size_t sn, size_t i, const char* p, s
 }
 
 bool q_str_subject_bytes(ray_t* x, const char** p, int64_t* n) {
+    if (x && x->type == -RAY_ENUM) {                  /* a symbol enumeration's text is its symbol's, interned past s */
+        ray_t* s = q_enum_decay(x);
+        bool ok = s && !RAY_IS_ERR(s) && s->type == -RAY_SYM && q_str_subject_bytes(s, p, n);
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+        else if (s) ray_error_free(s);
+        return ok;
+    }
     if (x && x->type == -RAY_SYM) {
         ray_t* s = ray_sym_str(x->i64);               /* borrowed */
         *p = s ? ray_str_ptr(s) : "";
@@ -568,7 +572,7 @@ bool q_str_subject_bytes(ray_t* x, const char** p, int64_t* n) {
 }
 
 bool q_str_subject_many(ray_t* x) {
-    return x && (x->type == RAY_LIST || x->type == RAY_SYM || x->type == RAY_STR);
+    return x && (x->type == RAY_LIST || x->type == RAY_SYM || x->type == RAY_STR || x->type == RAY_ENUM);
 }
 
 /* item i of x as a symbol: an enumeration's is the decay of that one position (the null symbol outside the domain) */
@@ -670,7 +674,7 @@ ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx
     if (RAY_IS_ERR(out)) return out;
     for (int64_t i = 0; !per_id && i < n; i++) {
         ray_t* ia = ray_i64(i);
-        ray_t* e = ray_at_fn(x, ia);
+        ray_t* e = q_enum_is(x) ? sym_domain_item(x, i) : ray_at_fn(x, ia);
         ray_release(ia);
         if (!e || RAY_IS_ERR(e)) { ray_release(out); return e; }
         ray_t* r = one(e, ctx);

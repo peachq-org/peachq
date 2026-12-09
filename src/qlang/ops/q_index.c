@@ -45,6 +45,9 @@ static int is_coll(ray_t* v) {
     return v && !RAY_IS_ERR(v) && (ray_is_vec(v) || v->type == RAY_LIST);
 }
 
+/* the items a dictionary join reads and writes, an enum's included (ref/join.md:92-94 joins whatever the types) */
+static int is_items(ray_t* v) { return is_coll(v) || (v && v->type == RAY_ENUM); }
+
 static ray_t* collapse(ray_t* l) {                   /* consumes l */
     ray_t* c = q_list_collapse(l);
     ray_release(l);
@@ -822,8 +825,8 @@ static ray_t* grow_misses(ray_t** nk, ray_t** nv, ray_t* ky, ray_t* vy, const in
     ray_t* mj = first_misses(d, m, n0, added);
     if (RAY_IS_ERR(mj)) return mj;
     const int64_t* f = (const int64_t*)ray_data(mj);
-    ray_t* mk = ray_is_vec(ky) ? q_index_at(ky, &mj, 1) : items(ky, f, added);
-    ray_t* mv = ray_is_vec(vy) ? q_index_at(vy, &mj, 1) : items(vy, f, added);
+    ray_t* mk = ray_is_vec(ky) || ky->type == RAY_ENUM ? q_index_at(ky, &mj, 1) : items(ky, f, added);
+    ray_t* mv = ray_is_vec(vy) || vy->type == RAY_ENUM ? q_index_at(vy, &mj, 1) : items(vy, f, added);
     ray_release(mj);
     int8_t kt = (*nk)->type;
     if (mk && !RAY_IS_ERR(mk) && (kt == RAY_I32 || kt == RAY_I64) && mk->type != kt) {   /* the int/long miss */
@@ -853,7 +856,8 @@ static ray_t* grow_misses(ray_t** nk, ray_t** nv, ray_t* ky, ray_t* vy, const in
  * a repeat overwrites it: last wins): a table slot's items are rows, so the amend's table level stores them; else one
  * typed scatter when the shapes allow, else the item store; in place at rc 1 either way.  NULL on success. */
 static ray_t* store_run(ray_t** nv, ray_t* pos, ray_t* vy) {
-    ray_t* r = (*nv)->type == RAY_TABLE ? q_index_amend(*nv, &pos, 1, NULL, vy) : scatter_store(*nv, pos, vy);
+    int amend = (*nv)->type == RAY_TABLE || (*nv)->type == RAY_ENUM;   /* the amend home writes rows and domains */
+    ray_t* r = amend ? q_index_amend(*nv, &pos, 1, NULL, vy) : scatter_store(*nv, pos, vy);
     if (r && RAY_IS_ERR(r)) return r;
     if (r) { *nv = r; return NULL; }
     const int64_t* d = (const int64_t*)ray_data(pos);
@@ -1191,7 +1195,7 @@ ray_t* q_index_dict_join(ray_t* x, ray_t* y, int strict) {
     if (q_type_is_table(slots[1])) return q_count(ray_dict_slots(y)[0]) ? dict_join_rows(x, y, strict) : x;
     ray_t* ky = ray_dict_slots(y)[0];
     ray_t* vy = ray_dict_slots(y)[1];
-    if (!is_coll(slots[0]) || !is_coll(slots[1]) || !is_coll(ky) || !q_type_is_iter(vy)) return q_err(QE_TYPE);
+    if (!is_items(slots[0]) || !is_items(slots[1]) || !is_items(ky) || !q_type_is_iter(vy)) return q_err(QE_TYPE);
     int64_t m = q_count(ky);
     if (m == 0) return x;
     ray_t* pos = dict_pos(x, ky);

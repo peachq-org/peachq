@@ -1292,10 +1292,14 @@ static ray_t* modassign_eval(ray_t* opv, const q_op_t* row, ray_t* target, ray_t
         /* `x,:y` on a name IS the by-name append (`x upsert y <=> x,y`), and
          * the Append home (q_join_amend) owns its type law: park the binding
          * as indexed_assign does so x can grow where it stands.  An enum
-         * payload decays first, as the apply catalogue would (`,` keeps 20h
-         * only for a same-domain pair, and that pair took the arm above) */
+         * payload de-enumerates into anything but `()`, Join's identity
+         * (ref/join.md:229; owner 2026-12-08: (),e is e) */
         rv = q_eval_apply_concrete(rv);
-        if (!RAY_IS_ERR(rv) && q_enum_is(rv)) { ray_t* d = q_enum_decay(rv); ray_release(rv); rv = d; }
+        if (!RAY_IS_ERR(rv) && q_enum_is(rv) && !q_type_is_empty_list(cur)) {
+            ray_t* d = q_enum_decay(rv);
+            ray_release(rv);
+            rv = d;
+        }
         if (RAY_IS_ERR(rv)) { ray_release(cur); return rv; }
         stole = local ? q_env_local_take(target->i64, cur)
                       : q_env_take(target->i64, cur);

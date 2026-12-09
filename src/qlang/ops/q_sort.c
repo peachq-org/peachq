@@ -339,11 +339,21 @@ static ray_t* grade_dict(ray_t* d, int desc) {
     return reindex_collapse(keys, grade);             /* releases grade */
 }
 
+/* an enum grades by its symbols: anything matched by order resolves (q_enum_meet), as a table's enum key does */
+static ray_t* grade_enum(ray_t* x, int desc) {
+    ray_t* v = grade_key(x);
+    if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_TYPE);
+    ray_t* g = desc ? q_idesc_wrap(v) : q_iasc_wrap(v);
+    ray_release(v);
+    return g;
+}
+
 ray_t* q_iasc_wrap(ray_t* x) {
     if (x && x->type < 0 && !q_type_is_str_atom(x)) return q_err(QE_RANK);
     if (q_type_is_dict(x))         return grade_dict(x, 0);
     if (q_type_is_table(x))        return grade_table(x, 0);
     if (x && x->type == RAY_LIST)  return grade_general(x, 0);
+    if (x && x->type == RAY_ENUM)  return grade_enum(x, 0);
     return ray_iasc_fn(x);
 }
 ray_t* q_idesc_wrap(ray_t* x) {
@@ -351,6 +361,7 @@ ray_t* q_idesc_wrap(ray_t* x) {
     if (q_type_is_dict(x))         return grade_dict(x, 1);
     if (q_type_is_table(x))        return grade_table(x, 1);
     if (x && x->type == RAY_LIST)  return grade_general(x, 1);
+    if (x && x->type == RAY_ENUM)  return grade_enum(x, 1);
     return ray_idesc_fn(x);
 }
 

@@ -223,8 +223,20 @@ static ray_t* base_encode(ray_t* x, ray_t* y, int64_t w) {
     return rows;
 }
 
+/* ` vs and ` sv read an enumeration's symbols */
+static ray_t* sym_values(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
+    ray_t* side[2];
+    ray_t* r = q_enum_meet(x, y, 1, side);
+    if (r) return r;
+    r = f(side[0], side[1]);
+    ray_release(side[0]);
+    ray_release(side[1]);
+    return r;
+}
+
 ray_t* q_vs_wrap(ray_t* x, ray_t* y) {
     if (!x || !y) return q_err(QE_TYPE);
+    if (q_enum_is(x) || q_enum_is(y)) return sym_values(q_vs_wrap, x, y);
     const char *xp, *yp; int64_t xl, yl;
     int8_t lane = lane_of(x);
     /* --- partition: x names the result lane; a text x splits a char atom as a 1-char string, a byte x leaves
@@ -413,6 +425,7 @@ static ray_t* base_decode(ray_t* x, ray_t* y) {
 
 ray_t* q_sv_wrap(ray_t* x, ray_t* y) {
     if (!x || !y) return q_err(QE_TYPE);
+    if (q_enum_is(x) || q_enum_is(y)) return sym_values(q_sv_wrap, x, y);
     const char* xp; int64_t xl;
     int8_t lane = lane_of(x);
     if (lane && y->type == RAY_LIST && q_str_text_or_bytes(x, &xp, &xl)) return str_join(y, xp, xl, 0, lane);
