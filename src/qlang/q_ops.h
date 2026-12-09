@@ -215,6 +215,9 @@ const q_op_t* q_ops_alias_target(const q_op_t* row);
  * derives from the manifest and needs no roster.  NULL for the other laws. */
 const q_op_t* q_ops_nested_dyad(const q_op_t* row);
 
+/* The first dyad row whose `mono` names `keyword` ("sum" -> `+`, a glyph ahead of its keyword spelling), or NULL. */
+const q_op_t* q_ops_fold_dyad(const char* keyword);
+
 /* True iff s[0..len) is a keyword row with a dyadic recipe — the builtin half of the infix rule
  * (q_registry_is_infix).  Static-only: no runtime registry dependency. */
 int q_lex_is_kw_infix(const char* s, int len);
