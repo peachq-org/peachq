@@ -127,7 +127,8 @@ typedef enum {
                      * "If x is a nested list, null items make the average null" */
     QNEST_COLUMNS   /* agg each flip x (on a DYAD, BOTH args' columns zipped):
                      * the 4.1t "traverse columns of tables and general/anymap/
-                     * nested lists" rule (ref/dev.md, ref/var.md, ref/avg.md) */
+                     * nested lists" rule (ref/dev.md, ref/var.md, ref/avg.md).
+                     * A unary row takes EVERY general list, nested or not */
 } q_nested_law;
 
 /* a `family` spelling as a value; Q_FAM_UNSET = no family (an alias row) or a spelling outside the vocabulary */
