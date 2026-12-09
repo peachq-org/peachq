@@ -333,7 +333,7 @@ void ray_vec_set_i64(ray_t* vec, int64_t idx, int64_t v) {
 
 double ray_vec_get_f64(ray_t* vec, int64_t idx) {
     if (!vec || idx < 0 || idx >= vec->len) return 0.0;
-    if (vec->type == RAY_F64) return ((const double*)ray_data(vec))[idx];
+    if (vec->type == RAY_F64 || RAY_IS_TEMPORALF(vec->type)) return ((const double*)ray_data(vec))[idx];
     if (vec->type == RAY_F32) return ((const float*)ray_data(vec))[idx];
     return 0.0;
 }
