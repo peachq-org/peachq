@@ -354,13 +354,12 @@ static ray_t* splice(ray_t* c, int64_t ix, ray_t* v) {
 }
 
 /* Can a SIMPLE list hold v as one item?  A general list holds anything; a typed
- * vector takes an atom of its own type (a typed null passes as the sentinel).
+ * vector takes an atom of its own type, its null included (ref/assign.md).
  * THE amend-write law, shared by the vector and dict-value stores. */
 static int elem_fits(ray_t* x, ray_t* v) {
     if (!x || x->type == RAY_LIST) return 1;
     if (!ray_is_vec(x) || x->type == RAY_STR) return 0;
-    return ray_is_atom(v) &&
-           (RAY_ATOM_IS_NULL(v) || (int8_t)-v->type == x->type);
+    return ray_is_atom(v) && (int8_t)-v->type == x->type;
 }
 
 /* a store takes the int/long pair cast to the storage's type (owner ruling 2026-10-03); consumes v */
@@ -726,7 +725,7 @@ static ray_t* scatter_store(ray_t* x, ray_t* sel, ray_t* y) {
     if (bc) {
         int guid = x->type == RAY_GUID && y->type == -RAY_GUID;
         if (!guid && !q_eval_apply_store_elem_ok(x->type)) return NULL;
-        if (!guid && !RAY_ATOM_IS_NULL(y) && (int8_t)-y->type != x->type) return NULL;
+        if (!guid && (int8_t)-y->type != x->type) return NULL;
     } else {
         if (y->type != x->type || (y->attrs & RAY_ATTR_SLICE)) return NULL;
     }
