@@ -1813,7 +1813,8 @@ static ray_t* io_stdin_read(void) {
 /* q `read0 x` — ref/read0.md.  read0 IS read1's bytes decoded: a file symbol,
  * `(f;o)` and `(f;o;n)` split into lines (LF/CRLF delimiters removed; KDB-X
  * ref/read0, owner-provided 2026-12-08: "Returns the lines in the n bytes of
- * the file", a one-line range included — Dkqddt), and `(fifo;n)` gives exactly what was read.
+ * the file", a one-line range included — Dkqddt), `(fifo;n)` gives exactly what was read, and a fifo
+ * handle alone the lines one read finds (KX taq test/streamToPubSub.q:17-20).
  * Handle 0 is stdin: a line on a tty, the whole stream on a pipe.  Offsets accept 0
  * (superset of the doc). */
 static ray_t* read0_wrap_impl(ray_t* x);
@@ -1825,13 +1826,17 @@ ray_t* q_read0_wrap(ray_t* x) {
 }
 static ray_t* read0_wrap_impl(ray_t* x) {
     if (x && q_type_is_int_atom(x) && q_type_iatom_val(x) == 0) return io_stdin_read();
-    ray_t* b = read1_wrap_impl(x);
-    if (!b || RAY_IS_ERR(b)) return b;
+    int64_t fd;
+    int some = x && q_type_is_int_atom(x) && q_type_strict_i64(x, &fd) && q_handles_kind(fd) == Q_HANDLE_FIFO;
+    ray_t* one = some ? ray_i64(0) : NULL;           /* a count makes it one read, not a read to EOF */
+    ray_t* b = some ? q_handles_read1(fd, one) : read1_wrap_impl(x);
+    if (one) ray_release(one);
+    if (!b || RAY_IS_ERR(b)) return b ? b : q_err(QE_NYI);
     int64_t n = q_count(b);
     const char* p = n ? (const char*)ray_data(b) : "";
     ray_t* r;
     ray_t** e = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
-    if (x->type == -RAY_SYM || (e && e[0] && e[0]->type == -RAY_SYM))
+    if (some || x->type == -RAY_SYM || (e && e[0] && e[0]->type == -RAY_SYM))
         r = q_str_split_lines(p, (size_t)n);
     else
         r = ray_charv(p, n);

@@ -1823,7 +1823,7 @@ static ray_t* wf_write_nested(ray_t* path, ray_t* col, int8_t elem,
 /* The compound-form classifier (kb/splayed-tables.md:80 — EVERY row a simple
  * vector of ONE element type; never first-item, whose law belongs to meta and
  * would corrupt a later divergent row).  Returns the element tag, 0 for not
- * compound: sym rows and mixed rows are kx's anymap lane, deferred to 'type. */
+ * compound: sym rows and mixed rows are the anymap lane's. */
 static int8_t wf_col_nested_tag(ray_t* col) {
     if (!col) return 0;
     if (!q_count(col)) {                         /* only an empty column read from a nested file stays nested */
@@ -1851,8 +1851,8 @@ static int8_t wf_col_nested_tag(ray_t* col) {
 
 /* One column file as the splay writer writes it: an enumerated or reference column as it is, a symbol column
  * enumerated against the named domain (*dompath resolved from domsym on first use, the caller's to release), a
- * compound column as its nested pair, an empty string column as the empty general list, a simple vector as itself;
- * anything else 'type. */
+ * compound column as its nested pair, an empty string column as the empty general list, a simple vector as itself,
+ * any other general list as `set` writes one (the anymap trio); anything else 'type. */
 static ray_t* wf_write_col(ray_t* cp, ray_t* col, ray_t* domsym, ray_t** dompath, int lbs, int alg, int lvl) {
     int8_t nt;
     ray_t* bad = NULL;
@@ -1899,8 +1899,8 @@ static ray_t* wf_write_col(ray_t* cp, ray_t* col, ray_t* domsym, ray_t** dompath
         ray_t* img = wf_write_b(col, (uint8_t)col->type);
         bad = RAY_IS_ERR(img) ? img : wf_put(cp, img, lbs, alg, lvl);
         if (!RAY_IS_ERR(img) && img != bad) ray_release(img);
-    } else {
-        bad = q_err(QE_TYPE);                        /* kb: vectors/compound only */
+    } else if (!wf_write_anymap(cp, col, lbs, alg, lvl, &bad)) {
+        bad = q_err(QE_TYPE);
     }
     if (dec) ray_release(dec);
     return bad;
