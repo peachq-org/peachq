@@ -61,9 +61,8 @@
 .q.peach:{x':[y]}
 / `max 0,`/`max 1,` stand in for k's `0|`/`1|` (dyadic | lands in wave 3)
 .q.sublist:{$[2=count x;x[0]_((sum x)&count y)#y;0<=x;(x&count y)#y;(max 0,x+count y)_y]}
-/ ref/sum.md "equivalent to {sum x*y}", float ONLY "when both x and y are
-/ integer lists" - booleans among them (KX ml fresh absEnergy); an atom never promotes
-.q.wsum:{sum x*$[(type x)in 1 5 6 7h;$[(type y)in 1 5 6 7h;"f"$y;y];y]}
+/ kdbx/ref/sum.md:141 vectors float, "except that a long vector with a boolean vector returns a long"
+.q.wsum:{t:(type x),type y; sum x*$[(all t in 1 5 6 7h)&not 1 7h~(min t;max t);"f"$y;y]}
 / kdbx/ref/cov.md:10 "Nulls, along with their pairs, are ignored"; :76 prints scov
 .q.cov:{x:"f"$x; y:"f"$y; x:?[null y;0n;x]; y:?[null x;0n;y]; avg[x*y]-avg[x]*avg y}
 .q.scov:{cov[x;y]*n%-1+n:count[x]-sum null x+y}

@@ -262,7 +262,7 @@ static ray_t* ques_from_n(ray_t* t, int64_t* nkey, int hops, ray_t* names, ray_t
     if (t->type == -RAY_SYM) {
         if (hops >= QUES_FROM_HOPS) return q_err(QE_TYPE);
         ray_t* v = q_env_handle_resolve(t->i64);
-        if (!v) return q_err(QE_NAME);
+        if (!v) return q_err_name_sym(t->i64);
         if (RAY_IS_ERR(v)) return v;
         ray_t* r = ques_from_n(v, nkey, hops + 1, names, q, qn, lead);
         ray_release(v);
@@ -2355,7 +2355,7 @@ static ray_t* bang_qsql(ray_t** args) {
             return tslot;
         }
         src = q_env_handle_resolve(name);
-        if (!src) return q_err(QE_NAME);
+        if (!src) return q_err_name_sym(name);
         if (RAY_IS_ERR(src)) return src;
     } else if (tslot) {
         ray_retain(src = tslot);
