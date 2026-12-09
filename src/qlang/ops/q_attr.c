@@ -15,6 +15,7 @@
 #include "qlang/base/q_type.h"  /* q_type_* guards */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — the retention scan composes on `<=` */
 #include "qlang/ops/q_table.h"   /* q_attr_index_keys — declared beside its group/distinct callers */
+#include "qlang/ops/q_index.h"   /* q_index_at — an enum index's keys gathered with their domain */
 #include "ops/idxop.h"     /* .attr.* engine calls: ray_attr_*, RAY_IDX_*, RAY_MARK_* */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS / RAY_ATTR_SORTED, ray_cow */
 #include "table/sym.h"     /* ray_sym_intern_runtime, ray_read_sym */
@@ -557,7 +558,8 @@ ray_t* q_attr_index_keys(ray_t* x, ray_t** rows) {
             keys = ray_vec_append(keys, &id);
         }
         if (!RAY_IS_ERR(keys)) ray_sym_vec_adopt_domain(keys, x);
-    } else keys = ray_gather_by_idx(x, (int64_t*)ri, k);     /* carries HAS_NULLS, which `in` reads off its needles */
+    } else if (x->type == RAY_ENUM) keys = q_index_at(x, &r, 1);   /* a key is an item: the gather keeps its domain */
+    else keys = ray_gather_by_idx(x, (int64_t*)ri, k);     /* carries HAS_NULLS, which `in` reads off its needles */
     if (!keys || RAY_IS_ERR(keys)) { ray_release(r); return keys ? keys : q_err(QE_OOM); }
     if (rows) *rows = r; else ray_release(r);
     return keys;

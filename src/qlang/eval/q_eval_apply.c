@@ -781,9 +781,11 @@ static ray_t* atomic1_col(void* ctx, ray_t* col) {
 
 static ray_t* atomic1(ray_unary_fn f, ray_t* x) {
     if (!x) return q_err(QE_TYPE);
-    if (q_enum_is(x)) {                                    /* an enum INSIDE a container: the boundary's decay law */
+    if (q_enum_is(x)) {                                    /* an atomic monad reads values: a text unit per symbol */
+        ray_t* r = map_unary_per_sym(f, x);
+        if (r) return r;
         ray_t* v = q_enum_decay(x);
-        ray_t* r = !v || RAY_IS_ERR(v) ? v : atomic1(f, v);
+        r = !v || RAY_IS_ERR(v) ? v : atomic1(f, v);
         if (v) elem_drop(v, r);
         return r ? r : q_err(QE_TYPE);
     }
@@ -982,14 +984,15 @@ static ray_t* table_pair(const q_op_t* row, ray_t* x, ray_t* y, q_eval_zip_fn f,
 
 static ray_t* atomic2(ray_binary_fn f, const q_op_t* row, ray_t* x, ray_t* y) {
     if (!x || !y) return q_err(QE_TYPE);
-    if (q_enum_is(x) || q_enum_is(y)) {                    /* inside a container the pair meets by value */
+    if (q_enum_is(x) || q_enum_is(y)) {                    /* it reads values, unless it picks within one domain */
+        int keep = q_vecop_picks(f) && q_enum_is(x) && q_enum_is(y) && q_enum_domain(x) == q_enum_domain(y);
         ray_t* m[2];
-        ray_t* r = q_enum_meet(x, y, 1, m);
+        ray_t* r = q_enum_meet(x, y, !keep, m);
         if (r) return r;
         r = atomic2(f, row, m[0], m[1]);
         ray_release(m[0]);
         ray_release(m[1]);
-        return r;
+        return keep ? q_enum_stamp(r, q_enum_domain(x)) : r;
     }
     int xd = x->type == RAY_DICT, yd = y->type == RAY_DICT;
     a2ctx c = { f, row, NULL, 0 };
@@ -1728,157 +1731,49 @@ static ray_t* compose_apply(ray_t** args, int64_t n) {
     return r;
 }
 
-/* ===== enumerations (exception catalogue): decay-by-default ==============
- * A 20h arg at a verb boundary either reaches an ENUM-AWARE arm untouched
- * ($ cast, key, value, type, enlist, attr; amend forms go to the amend home),
- * rides the structural PRESERVE set (take/drop/sublist/xprev/reverse/first/last/
- * distinct/group/concat — strip to positions, apply, re-stamp the domain; indexing
- * preserves via noun_index above), or DECAYS to its resolved symlist so kernels never
- * meet tag 20 (2026-08-22 enum plan; ref/enumerate.md is the resolution law).  An enum
- * INSIDE a container meets the same law where the atomic lifts reach it. */
+/* ===== enumerations (exception catalogue): an enum decays only where a verb reads its values ==========
+ * A 20h arg reaches every verb as itself, so a verb that moves items moves them through the element-read and gather
+ * home, which keeps the domain.  The atomic lifts and the order, string and cast homes read values and decay it
+ * themselves (ref/enumerate.md is the resolution law); Find and the equality verbs ask position space first. */
 
 static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n);
-static int lifts_atomic(const ray_t* fv, const q_op_t* row, int64_t n);
 
-/* what of the answer is the enum's own items, to take the domain back: nothing, the value, a dictionary's keys */
-enum { ENUM_STAMP_NONE, ENUM_STAMP, ENUM_STAMP_KEYS };
-
-static ray_t* enum_strip_apply(ray_t* fv, const q_op_t* row, ray_t** args,
-                               int64_t n, int64_t at, int restamp) {
-    ray_t* p = q_enum_positions(args[at]);
-    if (!p || RAY_IS_ERR(p)) return p ? p : q_err(QE_OOM);
-    ray_t* av[2] = { args[0], n > 1 ? args[1] : NULL };
-    av[at] = p;
-    /* concrete before the stamp: an env kernel may answer a lazy handle */
-    ray_t* r = q_eval_apply_concrete(apply_inner(fv, row, av, n));
-    int64_t dom = q_enum_domain(args[at]);
-    ray_release(p);
-    if (restamp == ENUM_STAMP_KEYS && r && r->type == RAY_DICT) {
-        ray_t* k = ray_dict_keys(r);
-        ray_t* v = ray_dict_vals(r);
-        ray_retain(k);
-        ray_retain(v);
-        ray_release(r);
-        k = q_enum_stamp(k, dom);
-        if (!k || RAY_IS_ERR(k)) { ray_release(v); return k ? k : q_err(QE_OOM); }
-        return ray_dict_new(k, v);
-    }
-    return restamp == ENUM_STAMP ? q_enum_stamp(r, dom) : r;
-}
-
-/* A pair of enums through the verb as they MEET (q_enum_meet): one domain's as plain positions. */
-static ray_t* enum_pair_apply(ray_t* fv, const q_op_t* row, ray_t** args) {
+/* The arguments through the verb as they MEET (q_enum_meet): one domain's enums as positions unless matched by
+ * order, anything else by value; a monad meets its argument with itself. */
+static ray_t* enum_meet_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n, int ordered) {
     ray_t* side[2];
-    ray_t* r = q_enum_meet(args[0], args[1], 0, side);
+    ray_t* r = q_enum_meet(args[0], args[n - 1], ordered, side);
     if (r) return r;
-    r = q_eval_apply_concrete(apply_inner(fv, row, side, 2));
+    r = q_eval_apply_concrete(apply_inner(fv, row, side, n));
     ray_release(side[0]);
     ray_release(side[1]);
     return r;
 }
 
-/* `e,y`: ONLY a same-domain enum pair joins as positions and keeps 20h; every
- * other operand pairing decays (NULL — R6: result type must not depend on
- * values, so an in-domain sym promotes to 11h exactly like an out-of-domain
- * one; the domain-ENFORCING append is `,:`, in modassign_eval). */
-static ray_t* enum_concat(ray_t* fv, const q_op_t* row, ray_t** args) {
-    if (!(q_enum_is(args[0]) && q_enum_is(args[1]) &&
-          q_enum_domain(args[0]) == q_enum_domain(args[1])))
-        return NULL;
-    return q_enum_stamp(enum_pair_apply(fv, row, args), q_enum_domain(args[0]));
-}
-
 /* `=`/`<>`/`in` against an enum ride POSITION SPACE (owner amendment
  * 2026-08-22): a sym constant translates to its position and the stored
  * positions scan in place (q_enum_cmp — no gather, no materialization);
- * same-domain enum pairs compare positions through the kernel.  NULL =
- * cross-domain or non-sym shapes — the decay law stands for those. */
+ * every other pairing meets as the pair law says. */
 static ray_t* enum_cmp_route(ray_t* fv, const q_op_t* row, ray_t** args, int op) {
     int ex = q_enum_is(args[0]), ey = q_enum_is(args[1]);
-    if (ex && ey) {
-        if (q_enum_domain(args[0]) != q_enum_domain(args[1])) return NULL;
-        return enum_pair_apply(fv, row, args);
-    }
-    if (op <= 1)                         /* =/<> commute over position space */
-        return q_enum_cmp(ex ? args[0] : args[1], ex ? args[1] : args[0], op);
-    return ex ? q_enum_cmp(args[0], args[1], 2)      /* e in set */
-              : q_enum_cmp(args[1], args[0], 3);     /* y in e   */
+    ray_t* r = ex && ey ? NULL
+             : op <= 1  ? q_enum_cmp(ex ? args[0] : args[1], ex ? args[1] : args[0], op)   /* =/<> commute */
+             : ex       ? q_enum_cmp(args[0], args[1], 2)                                  /* e in set */
+                        : q_enum_cmp(args[1], args[0], 3);                                 /* y in e   */
+    return r ? r : enum_meet_apply(fv, row, args, 2, 0);
 }
 
-static ray_t* enum_decay_apply(ray_t* fv, const q_op_t* row, ray_t** args,
-                               int64_t n) {
-    ray_t* av[APPLY_MAX_ARGS];
-    if (n == 1 && lifts_atomic(fv, row, 1)) {              /* an atomic monad answers per position, nothing decayed */
-        ray_t* r = map_unary_per_sym((ray_unary_fn)(uintptr_t)fv->i64, args[0]);
-        if (r) return r;
+static ray_t* enum_route(ray_t* fv, const q_op_t* row, ray_t** args) {
+    const char* t = row->dyad.target;
+    if (!t) return NULL;
+    if (row == q_ops_find("?", 1) && !q_type_is_int_atom(args[0])) {   /* Find; an atom x (Enum Extend) reads values */
+        ray_t* r = args[0]->type == RAY_ENUM ? q_enum_find(args[0], args[1]) : NULL;   /* an indexed enum by position */
+        return r ? r : enum_meet_apply(fv, row, args, 2, ray_is_atom(args[0]));
     }
-    for (int64_t i = 0; i < n; i++) {
-        av[i] = args[i];
-        if (!q_enum_is(args[i])) continue;
-        av[i] = q_enum_decay(args[i]);
-        if (!av[i] || RAY_IS_ERR(av[i])) {
-            ray_t* e = av[i];
-            for (int64_t j = 0; j < i; j++)
-                if (av[j] != args[j]) ray_release(av[j]);
-            return e ? e : q_err(QE_TYPE);
-        }
-    }
-    ray_t* r = apply_inner(fv, row, av, n);
-    for (int64_t i = 0; i < n; i++)
-        if (av[i] != args[i]) ray_release(av[i]);
-    return r;
-}
-
-static ray_t* enum_route(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
-    const char* t = (n == 1) ? row->mon.target : row->dyad.target;
-    if (n == 2 && row == q_ops_find("?", 1) && q_enum_is(args[0])) {   /* Find asks an indexed enum by position */
-        ray_t* r = q_enum_find(args[0], args[1]);
-        if (r) return r;
-    }
-    if (t) {
-        if (n == 1 && args[0]->type == -RAY_ENUM && !strcmp(t, "enlist"))
-            return enum_strip_apply(fv, row, args, n, 0, 1);   /* -20h atom ->
-                                                                * 1-elem 20h */
-        if (!strcmp(t, "as") || !strcmp(t, "key") || !strcmp(t, "value") ||
-            !strcmp(t, "type") || !strcmp(t, "enlist") || !strcmp(t, "attr") ||
-            !strcmp(t, "at") || !strcmp(t, "apply") || !strcmp(t, "show") ||
-            !strcmp(t, "dict") || !strcmp(t, "set-g") ||
-            !strcmp(t, "except") || !strcmp(t, "sect") || !strcmp(t, "match"))
-            return NULL;      /* enum-aware arms (show/-3! render 20h itself;
-                               * enlist of a 20h VECTOR boxes like any list;
-                               * set writes the reference SHAPE, wf_ref_image;
-                               * except/inter gather through q_index_at) */
-        if (n == 2 && !strcmp(t, "upsert") && q_io_is_fsym(args[0]))
-            return NULL;      /* a file takes the positions, as `.[f;();,;e]` hands them over */
-        if (n == 1 && q_enum_is(args[0]) &&
-            (!strcmp(t, "reverse") || !strcmp(t, "first") || !strcmp(t, "last") || !strcmp(t, "distinct")))
-            return enum_strip_apply(fv, row, args, n, 0, ENUM_STAMP);
-        if (n == 1 && q_enum_is(args[0]) && !strcmp(t, "group"))
-            return enum_strip_apply(fv, row, args, n, 0, ENUM_STAMP_KEYS);
-        if (n == 1 && q_enum_is(args[0]) && !strcmp(t, "count"))
-            return enum_strip_apply(fv, row, args, n, 0, 0);
-        if (n == 2 && q_enum_is(args[1]) &&
-            (!strcmp(t, "take") || !strcmp(t, "drop") || !strcmp(t, "sublist") || !strcmp(t, "xprev"))) {
-            if (!strcmp(t, "take") && args[0] && args[0]->type == -RAY_SYM)
-                return NULL;    /* `p#e — take's set-attribute arm is enum-aware */
-            /* `x _ i`: the enum is the INDEX, its position into a list and its value into a dictionary */
-            if (!strcmp(t, "drop") && args[1]->type == -RAY_ENUM && !ray_is_atom(args[0]) && !q_enum_is(args[0]))
-                return args[0]->type == RAY_DICT ? enum_decay_apply(fv, row, args, n)
-                                                 : enum_strip_apply(fv, row, args, n, 1, ENUM_STAMP_NONE);
-            return enum_strip_apply(fv, row, args, n, 1, ENUM_STAMP);
-        }
-        if (n == 2 && !strcmp(t, "concat")) {
-            ray_t* r = enum_concat(fv, row, args);
-            if (r) return r;
-        }
-        int ne = row == q_ops_find("<>", 2);    /* its target names its parts, not a kernel */
-        if (n == 2 && (!strcmp(t, "==") || ne || !strcmp(t, "in"))) {
-            int op = !strcmp(t, "==") ? 0 : ne ? 1 : 2;
-            ray_t* r = enum_cmp_route(fv, row, args, op);
-            if (r) return r;
-        }
-    }
-    return enum_decay_apply(fv, row, args, n);
+    int ne = row == q_ops_find("<>", 2);    /* its target names its parts, not a kernel */
+    if (!strcmp(t, "==") || ne || !strcmp(t, "in"))
+        return enum_cmp_route(fv, row, args, !strcmp(t, "==") ? 0 : ne ? 1 : 2);
+    return NULL;
 }
 
 /* kx's magic value: a hole in a WRITTEN argument list is an elision — a value of rank > 1, or an index into a
@@ -2034,16 +1929,11 @@ int q_eval_apply_lifts_atomic(ray_t* fv, int64_t n) {
     return q_eval_apply_is_fnval(fv) && q_eval_apply_lifts_atomic_at(fv, NULL, n, &row);
 }
 
-/* A builtin applied to all its arguments: the enum boundary, then its family's lift, then the kernel. */
+/* A builtin applied to all its arguments: an enum pair's position space, then its family's lift, then the kernel. */
 static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
-    /* enum args at a verb boundary: aware arm, preserve set, or decay */
-    if (row && n >= 1 && n <= 2) {
-        int has = 0;
-        for (int64_t i = 0; i < n && !has; i++) has = q_enum_is(args[i]);
-        if (has) {
-            ray_t* er = enum_route(fv, row, args, n);
-            if (er) return er;
-        }
+    if (row && n == 2 && (q_enum_is(args[0]) || q_enum_is(args[1]))) {
+        ray_t* er = enum_route(fv, row, args);
+        if (er) return er;
     }
 
     if (lifts_atomic(fv, row, n))
@@ -2053,6 +1943,10 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
     q_family_t fam = q_registry_family(row);
     if (fam != Q_FAM_UNSET) {
         if (fam == Q_FAM_AGGREGATE) {
+            /* a mean or a deviation reads values (ref/avg.md, ref/var.md), so it meets an enum as its symbols; a
+             * fold of one item is that item */
+            int means = row->nested == QNEST_MEAN || row->nested == QNEST_COLUMNS;
+            if (means && (q_enum_is(args[0]) || q_enum_is(args[n - 1]))) return enum_meet_apply(fv, row, args, n, 1);
             /* the fold group folds `()` to `()`: a list with no type has no identity (owner ruling 2026-11-05,
              * #87); avg keeps `avg 0#0`, its SQL-compat 0n */
             if (n == 1 && row->nested == QNEST_FOLD && q_type_is_empty_list(args[0])) return ray_list_new(0);
@@ -2082,9 +1976,9 @@ static ray_t* verb_apply(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) 
         } else if (fam == Q_FAM_INDEX) {
             /* as for `atomic`, a two-valence row's family describes the DYAD —
              * the monadic sibling (`#:` count, `_:` floor) derives no index */
-            if (n == 1 && row->dyad.kind == QK_NONE && is_container(args[0]))
+            if (n == 1 && row->dyad.kind == QK_NONE && (is_container(args[0]) || args[0]->type == RAY_ENUM))
                 return index_lift(fv, args, 1);
-            if (n == 2 && is_container(args[1]) && q_type_is_int_atom(args[0]))
+            if (n == 2 && (is_container(args[1]) || args[1]->type == RAY_ENUM) && q_type_is_int_atom(args[0]))
                 return index_lift(fv, args, 2);
         }
     } else if (fv->attrs & RAY_FN_ATOMIC) {

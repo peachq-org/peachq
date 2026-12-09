@@ -1101,6 +1101,20 @@ ray_t* q_group_wrap(ray_t* x) {
         return ray_dict_new(gk, nv);
     }
     if (x->type == RAY_LIST) return group_list(x);
+    if (x->type == RAY_ENUM) {             /* one domain: items are equal where their positions are, a key is an item */
+        ray_t* p = q_enum_positions_view(x);
+        ray_t* g = !p || RAY_IS_ERR(p) ? p : q_group_wrap(p);
+        if (p && !RAY_IS_ERR(p)) ray_release(p);
+        if (!g || RAY_IS_ERR(g)) return g ? g : q_err(QE_OOM);
+        ray_t* k = ray_dict_keys(g);
+        ray_t* v = ray_dict_vals(g);
+        ray_retain(k);
+        ray_retain(v);
+        ray_release(g);
+        k = q_enum_stamp(k, q_enum_domain(x));
+        if (!k || RAY_IS_ERR(k)) { ray_release(v); return k ? k : q_err(QE_OOM); }
+        return ray_dict_new(k, v);
+    }
     return ray_group_fn(x);
 }
 

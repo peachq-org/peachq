@@ -702,8 +702,8 @@ static ray_t* qj_uj_unkeyed(ray_t* x, ray_t* y) {
         ray_t* yc = ray_table_get_col(y, nm);              /* borrowed or NULL */
         ray_t* col;
         if (yc) {
-            ray_t* av[2] = { xc, yc };                     /* an enum joins as `,` joins it (ref/join.md:58-80) */
-            col = q_enum_is(xc) || q_enum_is(yc) ? q_eval_apply_value(q_registry_lookup_name(",", 1, Q_DYADIC), av, 2)
+            /* an enum joins as `,` joins it (ref/join.md:58-80) */
+            col = q_enum_is(xc) || q_enum_is(yc) ? q_join_wrap(xc, yc)
                                                  : ray_concat_fn(xc, yc);
         } else {
             for (int64_t i = 0; i < nx + ny; i++) xi[i] = (i < nx) ? i : -1;
@@ -1382,8 +1382,9 @@ static ray_t* join_core(ray_t* x, ray_t* y, int exclusive, int append) {
     if (x && y) {
         ray_t* t = (x->type == RAY_LIST && q_count(x) == 0)   ? y
                  : (y->type == RAY_LIST && q_count(y) == 0)   ? x : NULL;
-        int plain_vec = t && ray_is_vec(t) && t->type != RAY_STR && !q_enum_is(t) && !(t->attrs & RAY_ATTR_HAS_INDEX) &&
-                        !q_attr_letter(t);   /* boxing it through base concat cost ~40ns an item */
+        /* boxing it through base concat cost ~40ns an item */
+        int plain_vec = t && (ray_is_vec(t) || t->type == RAY_ENUM) && t->type != RAY_STR &&
+                        !(t->attrs & RAY_ATTR_HAS_INDEX) && !q_attr_letter(t);
         if (plain_vec || q_type_is_table(t) || q_type_is_dict(t) || (q_type_is_iter(t) && q_count(t) == 0)) {
             ray_retain(t);
             return t;
@@ -1469,7 +1470,21 @@ ray_t* q_join_wrap(ray_t* x, ray_t* y) {
         ray_t* t = q_count(x) == 0 ? y : q_count(y) == 0 ? x : NULL;
         if (t) { ray_retain(t); return t; }
     }
-    return join_core(x, y, 0, 0);
+    if (!q_enum_is(x) && !q_enum_is(y)) return join_core(x, y, 0, 0);
+    /* `()` is Join's identity, so (),e is e (owner 2026-12-08); else ref/join.md:58-86: one domain joins as its
+     * positions and stays enumerated, two atoms of different kinds are a general list, a list beside anything else
+     * de-enumerates */
+    ray_t* e = q_enum_is(x) ? x : y;
+    if (q_type_is_empty_list(e == x ? y : x)) return ray_is_atom(e) ? q_enlist_wrap(&e, 1) : (ray_retain(e), e);
+    int same = q_enum_is(x) && q_enum_is(y) && q_enum_domain(x) == q_enum_domain(y);
+    if (!same && ray_is_atom(x) && ray_is_atom(y)) return join_core(x, y, 0, 0);
+    ray_t* m[2];
+    ray_t* r = q_enum_meet(x, y, 0, m);
+    if (r) return r;
+    r = join_core(m[0], m[1], 0, 0);
+    ray_release(m[0]);
+    ray_release(m[1]);
+    return same ? q_enum_stamp(r, q_enum_domain(x)) : r;
 }
 
 /* The vector half of q_join_grow: a vector at rc 1 takes a same-type atom or vector in the slack its buddy block
@@ -1533,13 +1548,12 @@ ray_t* q_join_grow(ray_t** px, ray_t* y) {
     return r;
 }
 
-/* One step acc,e of Join Over, consuming acc.  It grows in place, except that an enum takes the apply module's
- * enum route through `,`.  A hole is an item here, never an elision (`raze 10#enlist mv`, function/projection). */
-static ray_t* raze_step(ray_t* join, ray_t* acc, ray_t* e) {
+/* One step acc,e of Join Over, consuming acc.  It grows in place, except that an enum takes Join's enum law.  A
+ * hole is an item here, never an elision (`raze 10#enlist mv`, function/projection). */
+static ray_t* raze_step(ray_t* acc, ray_t* e) {
     ray_t* r;
     if ((q_enum_is(acc) || q_enum_is(e)) && !Q_IS_HOLE(e)) {
-        ray_t* av[2] = { acc, e };
-        r = q_eval_apply_value(join, av, 2);
+        r = q_join_wrap(acc, e);
     } else {
         r = q_join_grow(&acc, e);
         if (r && !RAY_IS_ERR(r)) return r;
@@ -1557,24 +1571,21 @@ ray_t* q_raze_wrap(ray_t* x) {
     /* a simple vector, empty included, is its own fold (owner 2026-10-04: `raze ""` is `""`); keeping its
      * attribute is the one liberty, and `~` cannot see it */
     if (simple) {
-        if (q_enum_is(x)) return q_enum_decay(x);
         ray_retain(x);
         return x;
     }
     /* one fixed-width type throughout: the fold is the plain concatenation, which the kernel presizes; an enum
-     * item instead takes the apply module's route below */
+     * item instead takes q_join_wrap's enum law through raze_step */
     ray_t* fast = x->type == RAY_LIST && !q_enum_is(((ray_t**)ray_data(x))[0]) ? ray_raze_presized(x) : NULL;
     if (fast) return fast;
-    ray_t* join = q_registry_lookup_name(",", 1, Q_DYADIC);
-    if (!join) return q_err(QE_TYPE);
     ray_t* acc = ray_list_new(0);
     if (RAY_IS_ERR(acc)) return acc;
-    if (!q_type_is_iter(x)) return raze_step(join, acc, x);
+    if (!q_type_is_iter(x)) return raze_step(acc, x);
     int64_t n = q_count(x);
     for (int64_t i = 0; i < n && !RAY_IS_ERR(acc); i++) {
         ray_t* e = q_index_elem_at(x, i);
         if (!e || RAY_IS_ERR(e)) { ray_release(acc); return e ? e : q_err(QE_TYPE); }
-        acc = raze_step(join, acc, e);
+        acc = raze_step(acc, e);
         ray_release(e);
     }
     return acc;

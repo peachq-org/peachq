@@ -163,7 +163,7 @@ ray_t* q_distinct_wrap(ray_t* x) {
     if (x->type == RAY_TABLE) return table_distinct(x);   /* row dedup */
     if (x->type == -RAY_STR)
         return q_err(QE_NYI);
-    if (ray_is_vec(x)) {
+    if (ray_is_vec(x) || x->type == RAY_ENUM) {
         if (ray_index_has(x) && q_attr_letter(x) == 'u' && !(x->attrs & RAY_ATTR_HAS_NULLS) &&
             ray_index_payload(x->index)->built_for_len == q_count(x))
             return ray_attr_drop_fn(x);
@@ -174,7 +174,7 @@ ray_t* q_distinct_wrap(ray_t* x) {
         }
         ray_t* ik = q_attr_index_keys(x, NULL);
         if (ik) return ik;
-        ray_t* g = ray_group_fn(x);
+        ray_t* g = q_group_wrap(x);
         if (!g || RAY_IS_ERR(g)) return g ? g : q_err(QE_TYPE);
         ray_t* k = ray_dict_keys(g);
         ray_retain(k);

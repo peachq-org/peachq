@@ -677,6 +677,15 @@ static ray_t* bin_lane_search(ray_t* x, ray_t* y, int right) {
 
 static ray_t* bin_search(ray_t* x, ray_t* y, int right) {
     if (!x || !y) return q_err(QE_TYPE);
+    if (q_enum_is(x) || q_enum_is(y)) {                    /* an ordered search reads values (q_enum_meet) */
+        ray_t* m[2];
+        ray_t* r = q_enum_meet(x, y, 1, m);
+        if (r) return r;
+        r = bin_search(m[0], m[1], right);
+        ray_release(m[0]);
+        ray_release(m[1]);
+        return r;
+    }
     if (q_type_is_table(x)) return bin_rows(x, y, right);
     /* keyed domain (bin.md "y needs to contain all value columns, and it is
      * the keys that are returned"): the same dict law as below, over rows. */

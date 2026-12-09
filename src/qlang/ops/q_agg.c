@@ -560,13 +560,15 @@ ray_t* q_ema_wrap(ray_t* a, ray_t* x) {
 
 /* q `first x` IS `x[0]` and `last x` IS `x[count[x]-1]`, so an EMPTY collection
  * answers from the index miss law rather than from a second copy of it: `() 0`
- * is `()`, a typed empty its own typed null.  Everything non-empty (and every
- * lazy/DAG input) keeps the base aggregate, whose answer the index home agrees
- * with by construction. */
+ * is `()`, a typed empty its own typed null.  An enum reads its item there too,
+ * keeping its domain.  Everything else non-empty (and every lazy/DAG input)
+ * keeps the base aggregate, whose answer the index home agrees with by
+ * construction. */
 static ray_t* end_item(ray_t* x, int64_t i, ray_t* (*base)(ray_t*)) {
     if (!x || RAY_IS_ERR(x) || ray_is_lazy(x) ||
-        !(x->type == RAY_LIST || ray_is_vec(x)) || q_count(x) != 0)
+        !(x->type == RAY_LIST || ray_is_vec(x) || x->type == RAY_ENUM) || (q_count(x) != 0 && x->type != RAY_ENUM))
         return base(x);
+    if (i < 0) i += q_count(x);
     ray_t* ia = ray_i64(i);
     ray_t* r  = q_index_at(x, (ray_t* const[]){ ia }, 1);
     ray_release(ia);

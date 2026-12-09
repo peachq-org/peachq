@@ -40,7 +40,7 @@ static ray_t* slice_at(ray_t* y, int64_t start, int64_t w, int64_t total,
  * columns, tables holding them) pay the index walk, via the enum home.  Also
  * the BOOLEAN count q_type_strict_i64 refuses (phrases). */
 static ray_t* take_kernel(ray_t* y, ray_t* n) {
-    if (q_type_is_keyed(y)) {   /* (n#key y)!n#value y: an enum key column must reach the enum home on its own */
+    if (q_type_is_dict(y)) {   /* (n#key y)!n#value y: an enum key or key column must reach the enum home on its own */
         ray_t* k = take_kernel(ray_dict_keys(y), n);
         if (RAY_IS_ERR(k)) return k;
         ray_t* v = take_kernel(ray_dict_vals(y), n);
@@ -141,7 +141,7 @@ static ray_t* reshape(ray_t* shape, ray_t* y) {
     int64_t* d = (r <= 8) ? sbuf : malloc((size_t)r * sizeof(int64_t));
     if (!d) return q_err(QE_WSFULL);
     for (int64_t i = 0; i < r; i++) d[i] = q_type_ivec_get(shape, i);
-    ray_t* enl = (y && ray_is_atom(y)) ? ray_enlist_fn(&y, 1) : NULL;
+    ray_t* enl = (y && ray_is_atom(y)) ? q_enlist_wrap(&y, 1) : NULL;
     ray_t* res = (enl && RAY_IS_ERR(enl)) ? enl
                                           : reshape_law(enl ? enl : y, d, r);
     if (enl && !RAY_IS_ERR(enl)) ray_release(enl);
@@ -152,7 +152,7 @@ static ray_t* reshape(ray_t* shape, ray_t* y) {
 /* int-VECTOR x: y sliced at the cut positions — index ranges, so a TABLE cuts
  * like a list (ref/cut.md) */
 static ray_t* cut_at(ray_t* pos, ray_t* y) {
-    if (!y || (!ray_is_vec(y) && y->type != RAY_LIST && !q_type_is_table(y)))
+    if (!y || (!ray_is_vec(y) && !q_type_is_iter(y)))
         return q_err(QE_TYPE);
     int64_t len = len_of(y), np = q_count(pos);
     if (len < 0) return q_err(QE_TYPE);
@@ -203,7 +203,8 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
             return r;
         }
     }
-    if (RAY_IS_NULL(y) || q_eval_apply_is_fn(y)) {   /* an atom with no element lane: `::` or a function (`3#{x}`) */
+    /* enlisted before the gather: `::` and a function (`3#{x}`) have no element lane, an enum atom keeps its domain */
+    if (RAY_IS_NULL(y) || q_eval_apply_is_fn(y) || y->type == -RAY_ENUM) {
         ray_t* e = q_enlist_wrap(&y, 1);
         if (!e || RAY_IS_ERR(e)) return e ? e : q_err(QE_TYPE);
         ray_t* r = q_take_wrap(x, e);
@@ -270,9 +271,9 @@ ray_t* q_drop_wrap(ray_t* x, ray_t* y) {
         return q_funsql_entries_drop(y, x);
     if (x && y && !ray_is_atom(x) && (q_type_is_keyed(y) || (x->type == RAY_SYM && q_type_is_table(y))))
         return q_funsql_entries_drop(x, y);   /* keyed tables + table columns */
-    int64_t i;
-    if (x && (ray_is_vec(x) || x->type == RAY_LIST || q_type_is_table(x)) &&
-        q_type_strict_i64(y, &i)) {           /* x _ i — delete the item at i; a table's items are its rows */
+    int64_t i;                                /* an enum index is its position (ref/enumerate.md:32) */
+    int at = y && y->type == -RAY_ENUM ? (i = y->i64, 1) : q_type_strict_i64(y, &i);
+    if (x && (ray_is_vec(x) || q_type_is_iter(x)) && at) {   /* x _ i — delete item i; a table's are its rows */
         int64_t len = q_count(x);
         if (i < 0 || i >= len) { ray_retain(x); return x; }   /* Drop is tolerant */
         ray_t* idx = ray_vec_new(RAY_I64, len > 1 ? len - 1 : 1);
