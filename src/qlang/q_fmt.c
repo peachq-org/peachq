@@ -1,7 +1,6 @@
 /* q_fmt — the q-style value formatter (q_fmt.h); non-q shapes -> ray_fmt. */
 #include "qlang/q_count.h"
 #include "qlang/q_fmt.h"
-#include "qlang/q_fmt_internal.h" /* q_fmt_cell — shared with the pipe renderer */
 #include "qlang/q_console.h"
 #include "qlang/base/q_classic.h"
 #include "qlang/q_registry.h" /* q_registry_list_value — hidden literal head */
@@ -252,20 +251,7 @@ void q_fmt(ray_t* val, char* buf, size_t bufsz);   /* fwd */
 void q_fmt_krepr(ray_t* val, char* buf, size_t bufsz);   /* fwd (impl at EOF) */
 static size_t char_esc(unsigned char ch, char out[8]);   /* fwd — fmt_dict_elem shares it */
 static int elem_tok(ray_t* a, char* out, size_t n);      /* fwd — THE cell law, defined below */
-static int col_uniform_type(ray_t* col);                 /* fwd — its precondition */
-
-/* A column's gaps, asked ONCE per column (the scan is the whole column): a null is a gap in any column, an
- * empty-list cell only in a column of nothing else (peachq#101's all-() column; a kdb .Q.s golden prints ()
- * beside other values). */
-enum { CELL_GAP_NULL = 1, CELL_GAP_EMPTY = 2 };
-static int cell_gaps(ray_t* col) {
-    if (!col || col->type != RAY_LIST) return CELL_GAP_NULL;
-    int64_t n = q_count(col);
-    ray_t** e = (ray_t**)ray_data(col);
-    for (int64_t i = 0; i < n; i++)
-        if (!q_type_is_empty_list(e[i])) return CELL_GAP_NULL;
-    return CELL_GAP_NULL | CELL_GAP_EMPTY;
-}
+static int col_uniform_type(ray_t* col, int64_t nr);     /* fwd — the gate on elem_tok */
 
 /* A token that fills its buffer is read as a cut one; an exact fit costs the caller one retry. */
 static int tok_filled(const char* out, size_t n) { return strlen(out) + 1 >= n; }
@@ -326,9 +312,9 @@ static int fmt_elem_inline(ray_t* e, char* out, size_t cap) {
 }
 
 /* Uniformly-singleton nested column collapses (`1| 10`); mixed keeps `,50`. */
-static int col_uniform_singleton(ray_t* col) {
+static int col_uniform_singleton(ray_t* col, int64_t nr) {
     if (!col || col->type != RAY_LIST) return 0;
-    int64_t n = q_count(col);
+    int64_t n = q_count(col) < nr ? q_count(col) : nr;
     if (n == 0) return 0;
     ray_t** e = (ray_t**)ray_data(col);
     for (int64_t i = 0; i < n; i++) {
@@ -339,14 +325,26 @@ static int col_uniform_singleton(ray_t* col) {
     return 1;
 }
 
+/* A column's facts over its first nr rows, the rows the display prints: asked ONCE per column, never per cell, so
+ * drawing r rows of an n-row table costs r (owner 2026-12-08).  An empty-list cell is a gap only in a column of
+ * nothing else (peachq#101's all-() column; a kdb .Q.s golden prints () beside other values). */
+enum { CELL_GAP_EMPTY = 1, CELL_TYPED = 2, CELL_SINGLETON = 4 };
+static int cell_facts(ray_t* col, int64_t nr) {
+    int f = (col_uniform_type(col, nr) ? CELL_TYPED : 0) | (col_uniform_singleton(col, nr) ? CELL_SINGLETON : 0);
+    if (!col || col->type != RAY_LIST) return f;
+    int64_t n = q_count(col) < nr ? q_count(col) : nr;
+    ray_t** e = (ray_t**)ray_data(col);
+    for (int64_t i = 0; i < n; i++)
+        if (!q_type_is_empty_list(e[i])) return f;
+    return f | CELL_GAP_EMPTY;
+}
 
-/* THE cell renderer — table, keyed table, dict and aligned row.  `gaps` (non-zero
- * = a COLUMN, cell_gaps) says which cells show as a gap: a null (ref/lj.md,
- * ref/log.md:50-52), and an empty general list `()` under CELL_GAP_EMPTY; a general
- * list keeps its token, and so does the generic null `::` in any cell (owner
- * witness 2026-10-08).  A cell sheds the suffix only where the CONTAINER names
- * the type — `col_uniform_type`, the same gate the dict rows use. */
-static int cell_into(ray_t* col, int64_t row, int gaps, char* out, size_t outsz) {
+/* THE cell renderer — table, keyed table, dict and aligned row.  A cell shows as a gap when it is a typed null
+ * (ref/lj.md, ref/log.md:50-52), or an empty general list `()` under CELL_GAP_EMPTY; a general list keeps its token,
+ * and so does the generic null `::` in any cell (owner witness 2026-10-08).  A cell sheds the suffix only where the
+ * CONTAINER names the type (CELL_TYPED, the `col_uniform_type` gate the dict rows use), and its enlist comma only in
+ * a column of one-item lists (CELL_SINGLETON).  `facts` is cell_facts of the COLUMN. */
+static int cell_into(ray_t* col, int64_t row, int facts, char* out, size_t outsz) {
     out[0] = '\0';
     if (col && col->type == -RAY_STR) {     /* char-column shim: bare char */
         size_t l = ray_str_len(col);
@@ -396,33 +394,29 @@ static int cell_into(ray_t* col, int64_t row, int gaps, char* out, size_t outsz)
     ray_t* c  = ray_at_fn(col, ia);
     ray_release(ia);
     if (!c || RAY_IS_ERR(c)) { if (c) ray_release(c); return 0; }
-    if ((gaps & CELL_GAP_EMPTY) && q_type_is_empty_list(c)) {
+    if ((facts & CELL_GAP_EMPTY) && q_type_is_empty_list(c)) {
         ray_release(c);
         return 0;
     }
-    if ((gaps & CELL_GAP_NULL) && ray_is_atom(c) && c->type != -RAY_STR &&
+    if (ray_is_atom(c) && c->type != -RAY_STR &&
         c->type != -RAY_SYM && !Q_IS_GENERIC_NULL(c) && RAY_ATOM_IS_NULL(c)) {
         ray_release(c);
         return 0;
     }
     int cut;
-    if (col_uniform_type(col) && elem_tok(c, out, outsz)) cut = tok_filled(out, outsz);
+    if ((facts & CELL_TYPED) && elem_tok(c, out, outsz)) cut = tok_filled(out, outsz);
     else {
         cut = fmt_elem_inline(c, out, outsz);
-        if (out[0] == ',' && col_uniform_singleton(col))
+        if (out[0] == ',' && (facts & CELL_SINGLETON))
             memmove(out, out + 1, strlen(out));
     }
     ray_release(c);
     return cut;
 }
 
-void q_fmt_cell(ray_t* col, int64_t row, int blank_null, char* out, size_t outsz) {
-    (void)cell_into(col, row, blank_null, out, outsz);
-}
-
 /* The cell whole, or as wide as b may get. */
-static const char* cell_text(ray_t* col, int64_t row, int gaps, qcell* b) {
-    while (cell_into(col, row, gaps, b->s, b->cap) && qcell_grow(b)) {}
+static const char* cell_text(ray_t* col, int64_t row, int facts, qcell* b) {
+    while (cell_into(col, row, facts, b->s, b->cap) && qcell_grow(b)) {}
     return b->s;
 }
 
@@ -449,23 +443,23 @@ static int dict_is_tabular(ray_t* val) {
 
 /* A list of cells that is itself a matrix: its first n cells laid out as lines, else `line` is NULL and cells render
  * alone. */
-typedef struct { int64_t n; char** line; int gaps; } col_mx;
+typedef struct { int64_t n; char** line; int facts; } col_mx;
 
 static int is_matrix(ray_t** e, int64_t n);        /* fwd */
 static char** matrix_lines(ray_t** e, int64_t nr);  /* fwd */
 
-/* Lays out col's first nr cells.  A table column aligns simple vectors only; `boxed` admits general-list cells (a
- * dict's value rows, a list's own items). */
+/* Lays out col's first nr cells, judged by those cells alone.  A table column aligns simple vectors only; `boxed`
+ * admits general-list cells (a dict's value rows, a list's own items). */
 static void col_mx_init(col_mx* m, ray_t* col, int64_t nr, int boxed) {
-    m->n = 0; m->line = NULL; m->gaps = cell_gaps(col);
+    m->n = 0; m->line = NULL; m->facts = cell_facts(col, nr);
     int64_t n = col && col->type == RAY_LIST ? q_count(col) : 0;
+    if (n > nr) n = nr;
     ray_t** e = n > 0 ? (ray_t**)ray_data(col) : NULL;
     for (int64_t i = 0; i < n && !boxed; i++)
         if (!e[i] || e[i]->type <= 0 || e[i]->type == RAY_LIST) return;
     if (!e || !is_matrix(e, n)) return;
-    if (nr > n) nr = n;
-    m->line = matrix_lines(e, nr);
-    if (m->line) m->n = nr;
+    m->line = matrix_lines(e, n);
+    if (m->line) m->n = n;
 }
 
 static void col_mx_free(col_mx* m, int64_t nc) {
@@ -483,7 +477,7 @@ static void col_mx_trim(col_mx* m) {
 
 /* A cell past the laid-out lines is past what the page or the line shows. */
 static const char* col_cell(ray_t* col, const col_mx* m, int64_t r, qcell* b) {
-    if (!m->line) return cell_text(col, r, m->gaps, b);
+    if (!m->line) return cell_text(col, r, m->facts, b);
     return r < m->n ? m->line[r] : "";
 }
 
@@ -830,15 +824,15 @@ static int elem_tok(ray_t* a, char* out, size_t n) {
     return atom_tok(a, 0, out, n);
 }
 
-/* THE cell-law predicate, asked at every cell site: does this container NAME a
+/* THE cell-law predicate, over the first nr items, asked once per container: does this container NAME a
  * type its elements may shed?  A typed vector does, and so does a boxed list of
  * one atom type (ref/apply.md's bare sym column).  A general list names none —
  * `meta ([]a:(1;3f))` reports a blank `t` — so its elements keep their own
  * (`xyz| 321f`, `([]a:(1;3f))` -> `3f`). */
-static int col_uniform_type(ray_t* col) {
+static int col_uniform_type(ray_t* col, int64_t nr) {
     if (!col || col->type < 0) return 0;
     if (col->type != RAY_LIST) return 1;
-    int64_t n = q_count(col);
+    int64_t n = q_count(col) < nr ? q_count(col) : nr;
     if (n == 0) return 0;
     ray_t** e = (ray_t**)ray_data(col);
     for (int64_t i = 0; i < n; i++)
@@ -846,14 +840,14 @@ static int col_uniform_type(ray_t* col) {
     return 1;
 }
 
-/* A dict key and a dict value row are both ELEMENTS of `col`.
+/* A dict key and a dict value row are both ELEMENTS of a column; `typed` is its col_uniform_type.
  * The char atom is the exception: bare like a sym key but via char_esc, keeping
  * control/non-ASCII bytes safe (#320) — an escape a grid cell must not carry,
  * char_esc also quoting `"`. */
-static int fmt_dict_elem(ray_t* col, ray_t* e, char* out, size_t cap) {
+static int fmt_dict_elem(int typed, ray_t* e, char* out, size_t cap) {
     out[0] = '\0';
     if (!e || RAY_IS_ERR(e)) return 0;
-    if (col_uniform_type(col)) {
+    if (typed) {
         if (e->type == -RAY_CHARV) {
             char esc[8];
             size_t el = char_esc(e->u8, esc);
@@ -1007,7 +1001,7 @@ static char** matrix_lines(ray_t** e, int64_t nr) {
 
 static void q_fmt_body(ray_t* val);   /* fwd */
 
-/* Attributed vectors get `` `s#`` (q_attr_letter — shared with `attr`); table columns stay bare via q_fmt_cell. */
+/* Attributed vectors get `` `s#`` (q_attr_letter — shared with `attr`); table columns stay bare via cell_into. */
 static void fmt_render(ray_t* val) {
     if (!val) return;
     char al = (ray_is_vec(val) || val->type == RAY_ENUM)
@@ -1079,7 +1073,7 @@ static void qp_line(qp_out* o, const char* s, int32_t cols) {
 
 /* ---- columns ------------------------------------------------------------- */
 
-typedef struct { ray_t* col; ray_t* side; int64_t at; char name[QP_CELL]; const char* type; int gaps; } qp_col;
+typedef struct { ray_t* col; ray_t* side; int64_t at; char name[QP_CELL]; const char* type; int facts; } qp_col;
 
 /* Type-row name via q_type_qname (the cast home); char-column shim = `char`
  * (as `key x` names it); a nested/mixed list has no vector-type name — blank. */
@@ -1102,7 +1096,6 @@ static int64_t qp_take(ray_t* t, qp_col* cs, int64_t at, int64_t max) {
         cs[at].at   = c;
         cs[at].col  = side_col(t, c);                /* borrowed */
         cs[at].type = qp_typename(cs[at].col);
-        cs[at].gaps = cell_gaps(cs[at].col);
     }
     return at;
 }
@@ -1137,7 +1130,7 @@ static void qp_widths(qp_col* cs, int64_t nc, int64_t shown, int* w, qcell* cb) 
         int t = (int)strlen(cs[c].type);
         if (t > m) m = t;
         for (int64_t r = 0; r < shown; r++) {
-            int l = (int)strlen(cell_text(cs[c].col, r, cs[c].gaps, cb));
+            int l = (int)strlen(cell_text(cs[c].col, r, cs[c].facts, cb));
             if (l > m) m = l;
         }
         w[c] = m;
@@ -1198,6 +1191,7 @@ static int64_t qp_distinct(ray_t* col, int64_t nr, bool* capped) {
     if (!ht) return 0;
     int esz = (ray_is_vec(col) && col->type != RAY_LIST) ? ray_elem_size(col->type) : 0;
     const char* d = esz > 0 ? (const char*)ray_data(col) : NULL;
+    int facts = d ? 0 : cell_facts(col, nr);
     int64_t n = 0;
     for (int64_t i = 0; i < nr; i++) {
         if (n >= QP_DIST_CAP) { *capped = true; break; }
@@ -1206,7 +1200,7 @@ static int64_t qp_distinct(ray_t* col, int64_t nr, bool* capped) {
             h = ray_hash_bytes(d + i * esz, (size_t)esz);
         } else {
             char cb[QP_CELL];
-            q_fmt_cell(col, i, 1, cb, sizeof cb);
+            cell_into(col, i, facts, cb, sizeof cb);
             h = ray_hash_bytes(cb, strlen(cb));
         }
         qp_ht_add(ht, &n, h);
@@ -1393,6 +1387,7 @@ static void fmt_pipe_render(ray_t* val, char* buf, size_t bufsz, int* trunc) {
     int   w[QP_MAXCOL];
     qcell cb;
     qcell_init(&cb, cols);
+    for (int64_t c = 0; c < nc; c++) cs[c].facts = cell_facts(cs[c].col, shown);
     qp_widths(cs, nc, shown, w, &cb);
 
     /* a grid line is staged only as far as it shows: two bytes past `\c`, which is what makes qp_line cut it */
@@ -1418,7 +1413,7 @@ static void fmt_pipe_render(ray_t* val, char* buf, size_t bufsz, int* trunc) {
 
     for (int64_t r = 0; r < shown; r++) {
         p = 0;
-        for (int64_t c = 0; c < nc; c++) qp_cell(line, lsz, &p, cell_text(cs[c].col, r, cs[c].gaps, &cb), w[c]);
+        for (int64_t c = 0; c < nc; c++) qp_cell(line, lsz, &p, cell_text(cs[c].col, r, cs[c].facts, &cb), w[c]);
         qp_cell(line, lsz, &p, NULL, 0);
         qp_line(&o, line, cols);
     }
@@ -1901,13 +1896,14 @@ static void q_fmt_body(ray_t* val) {
         qcell_init(&vb, qe_clip_cols());
         col_mx_init(&vm, v && q_count(v) == n ? v : NULL, n_size, 1);
         col_mx_trim(&vm);
+        int ktyped = col_uniform_type(k, n_size), vtyped = col_uniform_type(v, n_size);
         for (int pass = 0; pass < 2; pass++) {
             int64_t n_pass = (pass == 0) ? n_size : n;
             for (int64_t i = 0; i < n_pass; i++) {
                 ray_t* ia = ray_i64(i);
                 ray_t* ke = ray_at_fn(k, ia);
                 ray_release(ia);
-                while (fmt_dict_elem(k, ke, kb.s, kb.cap) && qcell_grow(&kb)) {}
+                while (fmt_dict_elem(ktyped, ke, kb.s, kb.cap) && qcell_grow(&kb)) {}
                 if (ke && !RAY_IS_ERR(ke)) ray_release(ke);
                 size_t kl = strlen(kb.s);
                 if (pass == 0) {
@@ -1922,7 +1918,7 @@ static void q_fmt_body(ray_t* val) {
                     ray_release(ja);
                     if (ve && RAY_IS_ERR(ve)) { ray_release(ve); ve = NULL; }
                     /* len-1 strings render "c" NOT ,"c" (list/first pins `c| "h"`); a carrier renders after the bar */
-                    while (ve && ve->type != RAY_QFN && fmt_dict_elem(v, ve, vb.s, vb.cap) && qcell_grow(&vb)) {}
+                    while (ve && ve->type != RAY_QFN && fmt_dict_elem(vtyped, ve, vb.s, vb.cap) && qcell_grow(&vb)) {}
                 }
                 const char* vs = vm.line ? col_cell(v, &vm, i, &vb) : vb.s;
                 int fits = qe_fits((i ? 1 : 0) + (kl > maxk ? kl : maxk) + 2 + strlen(vs));
@@ -2221,13 +2217,14 @@ static void fmt_bound_arg(ray_t* a) {
 
 static RAY_TLS int32_t g_lines_rows, g_lines_cols;   /* fmt_grow passes no context: q_fmt_lines' clip size */
 static RAY_TLS int64_t g_cell_row;                   /* and q_fmt_cells' element */
+static RAY_TLS int     g_cell_facts;
 
 static void fmt_lines_into(ray_t* val, char* buf, size_t bufsz, int* trunc) {
     fmt_sized_into(val, g_lines_rows, g_lines_cols, buf, bufsz, trunc);
 }
 
 static void fmt_cell_into(ray_t* vec, char* buf, size_t bufsz, int* trunc) {
-    *trunc = cell_into(vec, g_cell_row, 1, buf, bufsz);
+    *trunc = cell_into(vec, g_cell_row, g_cell_facts, buf, bufsz);
 }
 
 ray_t* q_fmt_lines(ray_t* val, int64_t rows, int64_t cols) {
@@ -2255,6 +2252,7 @@ ray_t* q_fmt_lines(ray_t* val, int64_t rows, int64_t cols) {
 ray_t* q_fmt_cells(ray_t* vec) {
     int64_t n = q_count(vec);
     ray_t* out = ray_list_new(n);
+    g_cell_facts = cell_facts(vec, n);
     for (int64_t i = 0; i < n && !RAY_IS_ERR(out); i++) {
         size_t len;
         g_cell_row = i;
