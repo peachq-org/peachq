@@ -774,7 +774,6 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
 }
 
 int q_vecop_is_compare(ray_t* (*f)(ray_t*, ray_t*)) { return answers_bool(op_of(f)); }
-int q_vecop_is_ordering(ray_t* (*f)(ray_t*, ray_t*)) { vop_t op = op_of(f); return op >= VO_LT && op <= VO_GE; }
 /* a kernel whose answer is an item of one argument (Fill), so one domain's enums keep their domain through it */
 int q_vecop_picks(ray_t* (*f)(ray_t*, ray_t*)) { return op_of(f) == VO_FILL; }
 

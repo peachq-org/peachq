@@ -60,12 +60,13 @@ static double nkind_get(ray_t* v, int64_t i) {
     return fkind(v) ? ray_vec_get_f64(v, i) : (double)ikind_get(v, i);
 }
 
-/* split y on the byte string sep -> list of lane pieces (keeps empties; an empty sep is one piece) */
+/* split y on the byte string sep -> list of lane pieces (keeps empties; an empty sep is 'length) */
 static ray_t* str_split(const char* y, int64_t yl, const char* sep, int64_t sl, int8_t lane) {
+    if (sl == 0) return q_err(QE_LENGTH);        /* IsItQ 10_text.q:26 */
     ray_t* out = ray_list_new(4);
     if (RAY_IS_ERR(out)) return out;
     int64_t seg = 0;
-    for (int64_t i = 0; sl > 0 && i + sl <= yl; ) {
+    for (int64_t i = 0; i + sl <= yl; ) {
         if (memcmp(y + i, sep, (size_t)sl) == 0) {
             ray_t* s = lane_new(lane, y + seg, i - seg);
             out = ray_list_append(out, s); ray_release(s);
