@@ -180,9 +180,9 @@ const q_op_t* q_ops_find(const char* s, int len);
 
 /* Which USE a q_ops_identity caller is — a parameter naming the asking site,
  * never verb knowledge (which verbs seed/fill stays in the q_ops.c table).
- * QI_VALUE: the bare element — empty-Over answer (accumulators.md), Each Prior
- * seed (maps.md; ref/deltas.md "The predecessor of the first item is 0",
- * ref/ratios.md "... is 1"), `x op: y` default (ref/assign.md:138).
+ * QI_VALUE: the bare element — empty-Over answer (accumulators.md), which Each
+ * Prior reads as its seed (maps.md; ref/deltas.md "The predecessor of the first
+ * item is 0", ref/ratios.md "... is 1"), `x op: y` default (ref/assign.md:138).
  * QI_SEED: a non-empty fold's seed — answered only for a two-sided identity
  * (accumulators.md Unary application; `-`/`%` fold from the first item,
  * ref/divide.md:38).  QI_FILL: a dict key-union's missing side — its own
