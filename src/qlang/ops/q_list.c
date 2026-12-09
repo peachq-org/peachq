@@ -200,14 +200,16 @@ ray_t* q_typed_empty_like(ray_t* collapsed, ray_t* proto) {
     return tv;
 }
 
-/* A non-empty symbol-keyed dict enlists to a 1-row table (enlist.md:55), any other dict to a 1-item list.
+/* A non-empty symbol-keyed dict enlists to a 1-row table (enlist.md:55), any other dict to a 1-item list; several
+ * arguments are the list a paren literal of them is (enlist.md:16), never the base kernel's int/float promotion.
  * Env-bound before registry init, so the monadic `,` snapshot picks this wrapper up too. */
 ray_t* q_enlist_wrap(ray_t** args, int64_t n) {
     ray_t* t = n == 1 && args[0] && args[0]->type == RAY_DICT ? dict_rows_table(args, 1) : NULL;
     if (t) return t;
-    ray_t* r = ray_enlist_fn(args, n);
+    ray_t* r = n < 2 ? ray_enlist_fn(args, n) : ray_list_new(n);
+    for (int64_t i = 0; n > 1 && i < n && !RAY_IS_ERR(r); i++) r = ray_list_append(r, args[i]);
     if (!r || RAY_IS_ERR(r) || r->type != RAY_LIST) return r;
-    t = q_list_collapse_atoms(r);               /* a run of one domain's enum atoms is one 20h vector, as any run */
+    t = n < 2 ? q_list_collapse_atoms(r) : q_list_collapse(r);   /* a run of one domain's enum atoms is one 20h vector, as any run */
     ray_release(r);
     return t;
 }
