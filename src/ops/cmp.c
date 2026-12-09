@@ -95,6 +95,10 @@ static inline int int_cmp_lane(ray_t* x) {
 #define CROSS_TEMPORAL(a, b) \
     (a->type != b->type && is_temporal(a) && is_temporal(b))
 
+/* A typed symbol atom beside another typed atom, its null too (IsItQ on q 5, 90_enumerated.q:4438 `ab=0N 'type) */
+#define SYM_MIX(a, b) \
+    (a->type < 0 && b->type < 0 && (a->type == -RAY_SYM) != (b->type == -RAY_SYM))
+
 /* Comparison.  `tol` — ordering is defined off the tolerance (`a>b` is `a>b and not a=b`),
  * so inside the band < and > are both 0b, <= and >= both 1b; cmp_pick passes 0 (Lesser/
  * Greater are absent from precision.md §Use — a tolerant pick returns the wrong OPERAND).
@@ -200,6 +204,7 @@ ray_t* ray_max2_fn(ray_t* a, ray_t* b) { return cmp_pick(a, b, 0); }
 
 ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
     RAY_ASSERT_VALUE(a); RAY_ASSERT_VALUE(b);
+    if (SYM_MIX(a, b)) return ray_error("type", "=: a symbol meets only a symbol, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     { int c; if (char_str_cmp(a, b, &c) == 0) return make_bool(c == 0 ? 1 : 0); }
     if (a->type == -RAY_BOOL && b->type == -RAY_BOOL)
         return make_bool(a->b8 == b->b8 ? 1 : 0);
@@ -223,6 +228,7 @@ ray_t* ray_eq_fn(ray_t* a, ray_t* b) {
 
 ray_t* ray_neq_fn(ray_t* a, ray_t* b) {
     RAY_ASSERT_VALUE(a); RAY_ASSERT_VALUE(b);
+    if (SYM_MIX(a, b)) return ray_error("type", "<>: a symbol meets only a symbol, got %s and %s", ray_type_name(a->type), ray_type_name(b->type));
     { int c; if (char_str_cmp(a, b, &c) == 0) return make_bool(c != 0 ? 1 : 0); }
     if (a->type == -RAY_BOOL && b->type == -RAY_BOOL)
         return make_bool(a->b8 != b->b8 ? 1 : 0);

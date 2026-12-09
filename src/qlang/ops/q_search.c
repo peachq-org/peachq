@@ -29,11 +29,11 @@
 
 /* ===== q `x within y` — inclusive bounds =================================== */
 
-/* `x >= y[k]` / `x <= y[k]` — the bound at k against the whole of x, taken
+/* `x op y[k]` — y's item at k (an atom is its own) against the whole of x, taken
  * through the apply seam so the atomic lift and every shape law come with it
  * and this file owns no type knowledge. */
-static ray_t* bound_cmp(ray_t* x, ray_t* y, int64_t k, const char* op) {
-    ray_t* b = q_index_elem_at(y, k);
+static ray_t* item_cmp(ray_t* x, ray_t* y, int64_t k, const char* op) {
+    ray_t* b = ray_is_atom(y) ? (ray_retain(y), y) : q_index_elem_at(y, k);
     if (!b || RAY_IS_ERR(b)) return b ? b : q_err(QE_TYPE);
     ray_t* f = q_registry_lookup_name(op, 2, Q_DYADIC);       /* borrowed */
     ray_t* av[2] = { x, b };
@@ -50,9 +50,9 @@ static ray_t* bound_cmp(ray_t* x, ray_t* y, int64_t k, const char* op) {
 ray_t* q_within_wrap(ray_t* x, ray_t* y) {
     if (!x || !y || ray_is_atom(y)) return q_err(QE_TYPE);
     if (q_count(y) != 2) return q_err(QE_LENGTH);
-    ray_t* ge = bound_cmp(x, y, 0, ">=");
+    ray_t* ge = item_cmp(x, y, 0, ">=");
     if (RAY_IS_ERR(ge)) return ge;
-    ray_t* le = bound_cmp(x, y, 1, "<=");
+    ray_t* le = item_cmp(x, y, 1, "<=");
     if (RAY_IS_ERR(le)) { ray_release(ge); return le; }
     ray_t* f = q_registry_lookup_name("&", 1, Q_DYADIC);      /* borrowed */
     ray_t* av[2] = { ge, le };
@@ -81,16 +81,6 @@ static int seq_has_item(ray_t* y, ray_t* v) {
     return 0;
 }
 
-/* The pairs an atom or 1-item y mixes beyond Find's law (in.md:83-99): the numerics but byte (owner ruling
- * 2026-11-16), and temporal against numeric, which no source rules, so it keeps the kernel's answer. */
-static int atom_mix(int8_t a, int8_t b) {
-    a = a < 0 ? (int8_t)-a : a;
-    b = b < 0 ? (int8_t)-b : b;
-    int an = q_type_is_num_tag(a), bn = q_type_is_num_tag(b);
-    int at = RAY_IS_TEMPORAL(a) || RAY_IS_TEMPORALF(a), bt = RAY_IS_TEMPORAL(b) || RAY_IS_TEMPORALF(b);
-    return (an && bn && !ray_is_byte_only(a) && !ray_is_byte_only(b)) || (at && bn) || (an && bt);
-}
-
 /* q `x in y` — membership (ref/in.md).  Where y is a TYPED vector the test is
  * left-atomic (delegates to base ray_in_fn).  Where y is a general LIST or a
  * TABLE, "in uses Find" (in.md:63) is the whole law: the flag is
@@ -99,10 +89,9 @@ static int atom_mix(int8_t a, int8_t b) {
  * dict's membership is its RANGE's (`x in value y`, owner ruling 2026-09-17;
  * `y?x` would answer a KEY, which a null key could not distinguish from a
  * miss).  A dict LEFT of an atom or vector y is left-atomic (in.md:22):
- * `(key x)!(value x) in y`; of a list y it is one item sought whole (in.md:34).  Mixed numeric families (float x vs int y) are allowed only against
- * an ATOM or 1-item y (elementwise equality); longer/empty mixed vectors are
- * 'type.  A 1-char string x against string y unwraps the base char row to an
- * ATOM bool. */
+ * `(key x)!(value x) in y`; of a list y it is one item sought whole (in.md:34).  An atom or 1-item y Find refuses is
+ * compared with `=`, the wider type mix; any longer or empty vector is Find's domain, of x's type.  A 1-char string x
+ * against string y unwraps the base char row to an ATOM bool. */
 ray_t* q_in_wrap(ray_t* x, ray_t* y) {
     if (!x || !y) return q_err(QE_TYPE);
     if (q_type_is_plain_dict(y)) {
@@ -135,6 +124,14 @@ ray_t* q_in_wrap(ray_t* x, ray_t* y) {
         ray_release(n);
         return r ? r : q_err(QE_TYPE);
     }
+    /* an atom or 1-item y takes the wider type mix of a comparison, `x=first y` (in.md "Mixed argument types"):
+     * the pairs `=` refuses are 'type, the rest compare, a numeric null meeting a numeric null, `()` answering
+     * `()`.  A pair Find admits stays Find's, exact (basics/precision.md:217-221); byte against another type falls
+     * to Find's 'type (owner ruling 2026-11-16); a general x is asked item by item below */
+    int narrow = (ray_is_atom(y) && !q_type_is_str_atom(y)) || (ray_is_vec(y) && y->type != RAY_STR && q_count(y) == 1);
+    if (narrow && (x->type == RAY_LIST ? q_count(x) == 0 : !q_search_admits(y, x) &&
+                   ray_is_byte_only(-q_type_elem_tag(x)) == ray_is_byte_only(-q_type_elem_tag(y))))
+        return item_cmp(x, y, 0, "=");
     if (x->type == RAY_LIST && y->type != RAY_STR) {
         /* left-atomic to the LEAVES (in.md:22), whatever the first item's rank: `x in\:y`, Each Left's own loop */
         if (q_count(x) == 0) return q_type_empty(RAY_BOOL);
@@ -145,37 +142,8 @@ ray_t* q_in_wrap(ray_t* x, ray_t* y) {
     /* STR-vector y (peachq list-of-strings): whole-item membership -> atom */
     if (y->type == RAY_STR && x->type == -RAY_STR)
         return ray_bool(seq_has_item(y, x) != 0);
-    /* mixed numeric families (ref/in.md Mixed argument types): allowed only
-     * against an ATOM or 1-item y — elementwise numeric equality (q_velem_f
-     * reads both families; nulls never match). */
-    int narrow = ray_is_atom(y) || q_count(y) == 1;
-    if (q_type_is_num_tag(x->type) && q_type_is_num_tag(y->type)) {
-        int xf = q_type_is_float_tag(x->type), yf = q_type_is_float_tag(y->type);
-        if (xf != yf) {
-            if (!narrow || !atom_mix(x->type, y->type))
-                return q_err(QE_TYPE);
-            int yn; double yv = q_velem_f(y, 0, &yn);
-            if (ray_is_atom(x)) {
-                int nu; double v = q_velem_f(x, 0, &nu);
-                return ray_bool(!nu && !yn && v == yv);
-            }
-            int64_t n = q_count(x);
-            ray_t* out = ray_vec_new(RAY_BOOL, n > 0 ? n : 1);
-            if (RAY_IS_ERR(out)) return out;
-            out->len = n;
-            bool* o = (bool*)ray_data(out);
-            for (int64_t i = 0; i < n; i++) {
-                int nu; double v = q_velem_f(x, i, &nu);
-                o[i] = !nu && !yn && v == yv;
-            }
-            return out;
-        }
-    }
-    /* a typed domain is Find's (ref/find.md:102 "Find is implicit in ... in"), so its type law rules here at
-     * every length; an atom or 1-item y adds atom_mix's pairs, and a needle that is not typed data keeps the
-     * kernel's answer there, which no source rules */
-    if ((y->type < 0 || (ray_is_vec(y) && y->type != RAY_STR)) && !q_search_admits(y, x) &&
-        !(narrow && (atom_mix(x->type, y->type) || !(x->type < 0 || ray_is_vec(x)))))
+    /* any other typed domain is Find's (ref/find.md:102 "Find is implicit in ... in"), so its type law rules */
+    if ((y->type < 0 || (ray_is_vec(y) && y->type != RAY_STR)) && !q_search_admits(y, x))
         return q_err(QE_TYPE);
     /* Against a non-list y the comparison is left-atomic (ref/in.md) — one
      * boolean per item of x, and NONE is still boolean, where the base kernel
@@ -395,10 +363,11 @@ int64_t q_search_find_item(ray_t* x, ray_t* v, int64_t cnt) {
 
 /* Find is type-specific relative to x (ref/find.md:42; owner ruling 2026-09-15): a needle reaches a typed domain at
  * the domain's own type or across the int/long pair (learn/python/examples/list.md:91 finds a long in an int
- * vector), and is 'type otherwise; a general-list needle is a run under the rank law, so each item is asked, and
- * an empty needle has nothing to compare.  Byte never mixes with the integers (owner ruling 2026-11-16).  The
- * pairs the owner has not ruled keep the kernel's coercion: short in the integer family, real against float, an
- * enum on a sym domain.  x a typed vector or atom, never STR. */
+ * vector; IsItQ on q 5 04_lists_indexing.q:139-140), and is 'type otherwise, short included (IsItQ
+ * 90_enumerated.q:9106,12672); a general-list needle is a run under the rank law, so each item is asked, and an
+ * empty needle has nothing to compare.  Byte never mixes with the integers (owner ruling 2026-11-16).  The pairs
+ * no source rules keep the kernel's coercion: real against float, an enum on a sym domain.  x a typed vector or
+ * atom, never STR. */
 int q_search_admits(ray_t* x, ray_t* y) {
     if (!y) return 1;
     if (y->type == RAY_LIST) {
