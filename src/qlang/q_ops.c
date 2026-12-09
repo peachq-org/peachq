@@ -269,9 +269,9 @@ static const q_op_t Q_OPS[] = {
     { ".",     QLEX_GLYPH,     QR_FN1("value", q_eval_value_wrap), QR_FNV("apply", q_eval_dot_wrap), NULL, 0, 1, "none", NULL, .name_lift = 1, QKOP(19) },
     /* ---- keyword-infix ---- */
     { "div",   QLEX_KW,        QR_NONE,                        QR_FN2A("div", q_div_wrap), NULL, 1, 0, "atomic", NULL, QKOP(31) },
-    /* PURE RENAME: rayfall `%` IS floored modulo, sign following the divisor,
-     * exactly kdb mod (audited: -3 -2 mod 3 -> 0 1; 7 mod -2 -> -1) but for a float y beside an int x (Dmrqzv). */
-    { "mod",   QLEX_KW,        QR_NONE,                        QR_ENV("%"),       NULL, 1, 0, "atomic", NULL },
+    /* rayfall `%` IS floored modulo, sign following the divisor, exactly kdb mod
+     * (audited: -3 -2 mod 3 -> 0 1; 7 mod -2 -> -1); q_mod_wrap adds div's rounded float divisor. */
+    { "mod",   QLEX_KW,        QR_NONE,                        QR_FN2A("mod", q_mod_wrap), NULL, 1, 0, "atomic", NULL },
     /* ref/exp.md, ref/log.md. */
     { "xexp",  QLEX_KW,        QR_NONE,                        QR_FN2A("xexp", q_xexp_wrap), NULL, 1, 0, "atomic", NULL, QKOP(32) },
     { "xlog",  QLEX_KW,        QR_NONE,                        QR_FN2A("xlog", q_xlog_wrap), NULL, 1, 0, "atomic", NULL },

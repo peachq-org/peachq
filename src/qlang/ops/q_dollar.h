@@ -45,7 +45,7 @@ static inline int64_t q_dollar_float_lane(int8_t tag, double v) {
 
 /* Convert x to the tag type with q semantics: a boxed list distributes per
  * element (collapsed); a float reaches an integer or int-backed temporal
- * through q_dollar_float_lane; symbol target is identity on syms and Tok on strings; "c"$
+ * through q_dollar_float_lane; symbol target is identity on syms and refuses a string (Tok is q_dollar_tok); "c"$
  * packs an int list into one string; an empty general list becomes the typed
  * empty.  Typed vectors are cast WHOLE.  Returns owned; 'type when x has no conversion to tag. */
 ray_t* q_dollar_cast(int8_t tag, ray_t* x);

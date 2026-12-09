@@ -384,13 +384,7 @@ static int is_sym_t(int8_t t) { return t == RAY_SYM || t == -RAY_SYM; }
  * which is what keeps an int-backed temporal off the double path. */
 static ray_t* fill_conform(int8_t rt, ray_t* v) {
     ray_t* c;
-    int8_t vt = (int8_t)-q_type_elem_tag(v);
-    if (vt == rt) { ray_retain(v); c = v; }
-    else if (vt == RAY_CHARV) {                  /* a char meets a temporal as its code */
-        ray_t* code = q_dollar_cast(RAY_I64, v);
-        c = !code || RAY_IS_ERR(code) ? code : q_dollar_cast(rt, code);
-        if (c != code) ray_release(code);
-    }
+    if (q_type_elem_tag(v) == (int8_t)-rt) { ray_retain(v); c = v; }
     else c = q_dollar_cast(rt, v);
     if (!c || RAY_IS_ERR(c)) return c;
     if (ray_is_atom(c)) { ray_t* e = ray_enlist_fn(&c, 1); ray_release(c); c = e; }
