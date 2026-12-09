@@ -260,7 +260,7 @@ ray_t* ray_avg_fn(ray_t* x) {
     if (RAY_IS_PARTED(x->type)) return agg_parted_avg(x);
     if (ray_is_atom(x)) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);
-        if (is_numeric(x)) return make_f64(as_f64(x));
+        if (is_numeric_or_temporal(x)) return make_f64(as_f64(x));
         ray_retain(x); return x;
     }
     if (ray_is_vec(x)) {
@@ -624,7 +624,7 @@ static ray_t* var_stddev_core(ray_t* x, int sample, int take_sqrt) {
     if (RAY_IS_ERR(x)) return x;
     if (ray_is_atom(x)) {
         if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);
-        if (is_numeric(x)) return sample ? ray_typed_null(-RAY_F64) : make_f64(0.0);
+        if (is_numeric_or_temporal(x)) return sample ? ray_typed_null(-RAY_F64) : make_f64(0.0);
         return ray_error("type", "var/stddev expects a numeric atom, got %s", ray_type_name(x->type));
     }
 

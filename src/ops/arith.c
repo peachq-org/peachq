@@ -194,6 +194,11 @@ ray_t* ray_add_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESPAN);
         return ray_timespan(wrap_add64(a->i64, b->i64));
     }
+    /* d + d and m + m -> i, the type d - d and m - m answer (ref/add.md:97-98) */
+    if (a->type == b->type && (a->type == -RAY_DATE || a->type == -RAY_MONTH)) {
+        if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_I32);
+        return make_i32((int32_t)wrap_add64(as_i64(a), as_i64(b)));
+    }
 
     if (!is_numeric(a) || !is_numeric(b) || arith_char_refused(a->type, b->type))
         return ray_error("type", "cannot add %s and %s",
@@ -489,19 +494,21 @@ ray_t* ray_sqrt_fn(ray_t* x) {
     return ray_error("type", "sqrt: expects a numeric argument, got %s", ray_type_name(x->type));
 }
 
-/* log: natural logarithm, returns f64 */
+/* log: natural logarithm, returns f64; a datetime returns itself */
 ray_t* ray_log_fn(ray_t* x) {
+    if (x->type == -RAY_DATETIME) { ray_retain(x); return x; }   /* ref/log.md:22 "a datetime, returns x" */
     if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);
     if (x->type == -RAY_F64) return make_f64(log(x->f64));
-    if (is_numeric(x)) return make_f64(log(as_f64(x)));
+    if (is_numeric_or_temporal(x)) return make_f64(log(as_f64(x)));
     return ray_error("type", "log: expects a numeric argument, got %s", ray_type_name(x->type));
 }
 
-/* exp: e^x, returns f64 */
+/* exp: e^x, returns f64; a datetime returns itself */
 ray_t* ray_exp_fn(ray_t* x) {
+    if (x->type == -RAY_DATETIME) { ray_retain(x); return x; }   /* ref/exp.md:75-76: z -> z */
     if (RAY_ATOM_IS_NULL(x)) return ray_typed_null(-RAY_F64);
     if (x->type == -RAY_F64) return make_f64(exp(x->f64));
-    if (is_numeric(x)) return make_f64(exp(as_f64(x)));
+    if (is_numeric_or_temporal(x)) return make_f64(exp(as_f64(x)));
     return ray_error("type", "exp: expects a numeric argument, got %s", ray_type_name(x->type));
 }
 
