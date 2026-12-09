@@ -132,17 +132,19 @@ static void j_nyi(jbuf* b, int8_t t) {
 }
 
 /* json.k's `J[-t]@$x` (KxSystems/kdb e/json.k, Apache-2.0): types with no JSON
- * counterpart ship their q TOKEN as a string.  DASH8 maps `.`->`-` inside
- * `8#x` — POSITIONAL, which is why month keeps its `m` and a timestamp keeps
- * both its `D` and its fractional dot.  ABSENT (the whole temporal family, and
- * only it — a guid's null IS the zero UUID) sends 0N/0W/-0W to JSON `null`
- * instead of leaking q syntax; owner ruling, see the suite header. */
-enum { JT_TOKEN = 1, JT_DASH8 = 2, JT_ABSENT = 4 };
+ * counterpart ship their q TOKEN as a string.  ISO8601 writes the date family
+ * as ISO 8601: json.k's positional `.`->`-` inside `8#x` (month keeps its `m`,
+ * a timestamp its fractional dot), and `T` between date and time, so a
+ * timestamp's `D` goes (KDB-X 5, owner 2026-12-09; json.k predates it).
+ * ABSENT (the whole temporal family, and only it — a guid's null IS the zero
+ * UUID) sends 0N/0W/-0W to JSON `null` instead of leaking q syntax; owner
+ * ruling, see the suite header. */
+enum { JT_TOKEN = 1, JT_ISO8601 = 2, JT_ABSENT = 4 };
 
 static int j_tok_flags(int8_t t) {
     switch (t) {
         case RAY_TIMESTAMP: case RAY_MONTH: case RAY_DATE: case RAY_DATETIME:
-            return JT_TOKEN | JT_DASH8 | JT_ABSENT;
+            return JT_TOKEN | JT_ISO8601 | JT_ABSENT;
         case RAY_TIMESPAN: case RAY_MINUTE: case RAY_SECOND: case RAY_TIME:
             return JT_TOKEN | JT_ABSENT;
         case RAY_GUID: case RAY_BYTE_ONLY:
@@ -164,9 +166,11 @@ static void j_tok(jbuf* b, ray_t* a, int flags) {
     q_fmt(a, t, sizeof t);
     char* s = t + (a->type == -RAY_BYTE_ONLY && t[0] == '0' && t[1] == 'x' ? 2 : 0);   /* `$x` of a byte is "0a" */
     size_t n = strlen(s);
-    if (flags & JT_DASH8)
+    if (flags & JT_ISO8601) {
         for (size_t i = 0; i < n && i < 8; i++)
             if (s[i] == '.') s[i] = '-';
+        if (n > 10 && s[10] == 'D') s[10] = 'T';
+    }
     jbuf_str(b, s, n);
 }
 
