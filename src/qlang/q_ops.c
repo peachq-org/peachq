@@ -338,7 +338,7 @@ static const q_op_t Q_OPS[] = {
     { "maxs",  QLEX_KW,        QR_COVER("maxs", q_maxs_wrap),  QR_NONE,           NULL, 1, 0, "map", NULL },
     { "mins",  QLEX_KW,        QR_COVER("mins", q_mins_wrap),  QR_NONE,           NULL, 1, 0, "map", NULL },
     { "avgs",  QLEX_KW,        QR_FN1("avgs", q_avgs_wrap),    QR_NONE,           NULL, 1, 0, "map", NULL },
-    { "ratios",QLEX_KW,        QR_COVER("ratios", q_ratios_wrap), QR_NONE,        NULL, 1, 0, "map", NULL },
+    { "ratios",QLEX_KW,        QR_QSRC("ratios"),              QR_NONE,           NULL, 1, 0, "map", NULL },
     /* ---- weighted ---- wavg stays a wrapper: its q.q composition's
      * bool-multiply path measured 16x slower, so the structure that
      * composition would have given it is DECLARED: on a DYAD QNEST_COLUMNS is
