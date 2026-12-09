@@ -2192,7 +2192,9 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
             /* `f over x` IS `(f/) x` (ref/accumulators.md "Keywords scan and over"): derive, then apply */
             ray_t* d = q_eval_apply_deriv_new(adv, args[0], frow);
             if (RAY_IS_ERR(d)) return d;
+            int was = strcmp(hof->adverb_hof, "parallel") ? -1 : q_env_secondary_enter(args[1]);
             ray_t* r = q_eval_apply(d, NULL, args + 1, 1);
+            if (was >= 0) q_env_secondary_set(was);
             ray_release(d);
             return r;
         }

@@ -987,6 +987,7 @@ static int dbg_in_lambda(void) {
  * remote seams). */
 static int dbg_suspendable(ray_t* r) {
     if (q_eval_deadline_local() || (q_eval_deadline_fired() && q_err_is(r, QE_STOP))) return 0;
+    if (q_env_secondary()) return 0;     /* an interrupt in a secondary task stops it; the main thread may suspend */
     return g_reader && g_console_stmt && g_trap_depth == 0 && dbg_in_lambda();
 }
 
@@ -1005,6 +1006,7 @@ static ray_t* dbg_replace(ray_t* r, ray_t* rep) {
 
 static ray_t* dbg_observe(ray_t* r, ray_t* fv, ray_t** args, int64_t n) {
     if (!r || !RAY_IS_ERR(r) || q_err_is(r, QE_RETURN)) return r;
+    if (q_env_secondary()) return r;           /* a secondary task's error is observed where peach returns it */
     if (g_snap.err == r) return r;             /* already seen deeper */
     if (r == g_cut_err) {
         if (g_live_depth >= g_cut_depth) return r;

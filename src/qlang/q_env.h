@@ -37,14 +37,25 @@ ray_t* q_env_resolve(int64_t sym);
 ray_err_t q_env_set(int64_t sym, ray_t* val);
 
 /* The q error class a failed q_env_set means: 'nyi and 'type where the env
- * raised them deliberately, 'noupdate naming the global blocked mode refused, else the assignment itself failed
- * ('assign). */
+ * raised them deliberately, 'noupdate naming the global blocked mode refused (bare under the secondary mark), else the
+ * assignment itself failed ('assign). */
 ray_t* q_env_err(ray_err_t e);
 
 /* THE mutation refusal a by-name write asks before it computes anything (an amend's function included):
- * RAY_ERR_NOUPDATE under blocked mode (-b on a remote handle, reval), naming sym for q_env_err; set, unbind and the
- * park refuse the same way behind it. */
+ * RAY_ERR_NOUPDATE under blocked mode (-b on a remote handle, reval), naming sym for q_env_err, or under the secondary
+ * mark, naming nothing; set, unbind and the park refuse the same way behind it. */
 ray_err_t q_env_writable(int64_t sym);
+
+/* Whether this thread evaluates a secondary task's item; q_env_secondary_set marks it (on 1) or clears it (0) and
+ * returns the previous mark.  Under the mark every global write gate refuses with a bare 'noupdate, the engine's own
+ * writes aside. */
+int q_env_secondary(void);
+int q_env_secondary_set(int on);
+
+/* Each Parallel over x: with secondary threads admitted and more than one item, kdb runs the items on secondary threads
+ * (basics/peach.md#globals; IsItQ test_parallel.q:6-7: one item runs on the main thread).  peachq evaluates them here,
+ * under the secondary mark: sets it and returns the previous mark to restore, or -1 when the items are main-thread work. */
+int q_env_secondary_enter(ray_t* x);
 
 /* q_env_set for the engine's own cache write (a splay's enum domain), which blocked mode admits: that one write,
  * nothing it causes, a `.z.vs` hook's writes included. */

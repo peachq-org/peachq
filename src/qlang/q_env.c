@@ -25,6 +25,7 @@
 #include "qlang/io/q_splay.h"     /* q_splay_deferred_col — a dotted walk into a deferred table */
 #include "lang/internal.h"        /* ray_error */
 #include "lang/eval.h"            /* ray_eval_get_blocked — -b and reval refuse a global write */
+#include "core/pool.h"            /* ray_pool_admitted_total — whether secondary threads run Each Parallel */
 #include "table/sym.h"         /* ray_sym_intern_runtime, ray_sym_str, ray_read_sym */
 #include "table/dict.h"        /* ray_dict_* probes/upsert */
 #include "ops/linkop.h"        /* ray_link_has / ray_link_deref */
@@ -514,7 +515,22 @@ static ray_err_t env_link(int64_t sym, ray_t* old, ray_t* val) {
 static ray_t* env_addr_get(int64_t sym, int load);
 
 static _Thread_local int64_t g_engine_sym = -1;          /* the one write q_env_set_internal is making */
-static _Thread_local int64_t g_refused;                  /* the name the last refusal named, for q_env_err */
+static _Thread_local int64_t g_refused;                  /* the name the last refusal named, for q_env_err; -1 none */
+static _Thread_local int g_secondary;                    /* a secondary task runs here (q_env_secondary) */
+
+int q_env_secondary(void) { return g_secondary; }
+
+int q_env_secondary_set(int on) {
+    int was = g_secondary;
+    g_secondary = on;
+    return was;
+}
+
+int q_env_secondary_enter(ray_t* x) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || ray_pool_admitted_total(pool) < 2 || x->type < 0 || q_provider_carrier_is(x)) return -1;   /* maps once */
+    return q_count(x) > 1 ? q_env_secondary_set(1) : -1;
+}
 
 /* the engine's write q_env_set_internal makes, spent on its first gate so a `.z.vs` hook it fires is the query's */
 static int env_engine_admits(int64_t sym) {
@@ -527,8 +543,8 @@ static int env_engine_admits(int64_t sym) {
  * q_env_writable, which a by-name write asks before it computes, then set, unbind and the park — refuses before the
  * binding, a view or `.z.vs` is touched, so a refused write leaves the old value bound and fires nothing. */
 static int env_refuses(int64_t sym) {
-    if (!ray_eval_get_blocked() || env_engine_admits(sym)) return 0;
-    g_refused = sym;
+    if ((!ray_eval_get_blocked() && !g_secondary) || env_engine_admits(sym)) return 0;
+    g_refused = g_secondary ? -1 : sym;   /* a secondary thread's refusal names nothing: 'noupdate (basics/peach.md) */
     return 1;
 }
 
@@ -654,6 +670,7 @@ ray_err_t q_env_set(int64_t sym, ray_t* val) {
 
 /* q_env_err — see q_env.h. */
 ray_t* q_env_err(ray_err_t e) {
+    if (e == RAY_ERR_NOUPDATE && g_refused < 0) return q_err(QE_NOUPDATE);
     if (e == RAY_ERR_NOUPDATE) {
         int64_t ns = 0, full = q_env_fullname(g_refused, &ns);
         ray_t* fs = ray_sym_str(full);                          /* borrowed */
