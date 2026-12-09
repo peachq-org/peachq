@@ -1399,41 +1399,28 @@ static ray_t* by_mark_sorted(ray_t* r) {
     return r;
 }
 
-/* Exec-by, b a sym ATOM: plain dict keyed by the column's distinct values,
- * ascending like Select-by (law 15 — the hand-curated qsql/exec ledger decides
- * what the docs leave open); a=dict keys by a one-ANONYMOUS-column table
- * (funsql.md "Group by column"). */
+/* Exec-by, b a sym ATOM: keyed by the LIST of the column's distinct values, a
+ * dict a included (ref/exec.md:80 xtab:list!table), ascending like Select-by
+ * (law 15). */
 static ray_t* by_exec_atom(ray_t* names, ray_t* trees, ray_t* a, ray_t* t,
                            ray_t* idx) {
     if (is_empty_gen(a)) return q_err(QE_NYI);          /* matrix "-" */
     ray_t* gidxs = NULL;
     ray_t* kt = by_group(names, trees, t, idx, &gidxs); /* 1-col distinct */
     if (RAY_IS_ERR(kt)) return kt;
-    ray_t* r;
+    ray_t* vals;
     if (q_type_is_dict(a)) {
         ray_t* vcols = by_cols(ray_dict_vals(a), t, gidxs);
-        ray_t* vt = RAY_IS_ERR(vcols) ? vcols
-                    : named_table(ray_dict_keys(a), vcols);
-        if (!RAY_IS_ERR(vcols) && vt != vcols) ray_release(vcols);
-        if (!vt || RAY_IS_ERR(vt)) r = vt ? vt : q_err(QE_TYPE);
-        else {
-            ray_t* akt = ray_table_new(1);
-            akt = ray_table_add_col(akt, ray_sym_intern_runtime("", 0),
-                                    ray_table_get_col_idx(kt, 0));
-            if (RAY_IS_ERR(akt)) r = akt;
-            else r = q_bang(akt, vt), ray_release(akt);
-            ray_release(vt);
-        }
+        vals = RAY_IS_ERR(vcols) ? vcols : named_table(ray_dict_keys(a), vcols);
+        if (!RAY_IS_ERR(vcols) && vals != vcols) ray_release(vcols);
     } else {
         ray_t* rows = NULL;
-        ray_t* vl = by_col(a, t, gidxs, &rows);
+        vals = by_col(a, t, gidxs, &rows);
         if (rows) ray_release(rows);
-        if (!vl || RAY_IS_ERR(vl)) r = vl ? vl : q_err(QE_TYPE);
-        else {
-            r = q_bang(ray_table_get_col_idx(kt, 0), vl);
-            ray_release(vl);
-        }
     }
+    ray_t* r = !vals ? q_err(QE_TYPE) : RAY_IS_ERR(vals) ? vals
+             : q_bang(ray_table_get_col_idx(kt, 0), vals);
+    if (vals && !RAY_IS_ERR(vals)) ray_release(vals);
     ray_release(gidxs);
     ray_release(kt);
     return r;
