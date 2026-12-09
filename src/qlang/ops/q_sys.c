@@ -122,7 +122,7 @@ int64_t q_sys_ctx_named(const char* name, size_t len) {
 static ray_t* ctx_switch(const char* name, size_t len) {
     int64_t ctx = q_sys_ctx_named(name, len);
     if (ctx < 0) return q_err_name(name, len);
-    q_env_ctx_set(ctx);
+    q_env_ctx_set(ctx ? q_env_module_name(ctx) : 0);   /* `\d .z.m.x` is x in the module's namespace */
     return NULL;
 }
 

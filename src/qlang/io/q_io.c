@@ -1594,11 +1594,16 @@ static uint8_t* zip_ipc_encode(const uint8_t* src, size_t plain, size_t* len) {
     return out;
 }
 
+ray_t* q_io_zip_refuse(int lbs, int alg, int lvl) {
+    if (alg != ZIP_IPC && alg != ZIP_GZIP && alg != ZIP_LZ4) return q_err(QE_NYI);       /* 3/5: the request site */
+    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX || lvl < 0 || (alg == ZIP_GZIP && lvl > 9)) return q_err(QE_DOMAIN);
+    return NULL;
+}
+
 ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
                       int lbs, int alg, int lvl) {
-    if (alg != ZIP_IPC && alg != ZIP_GZIP && alg != ZIP_LZ4) return q_err(QE_NYI);       /* 3/5: the request site */
-    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX || lvl < 0 || (alg == ZIP_GZIP && lvl > 9) || n == 0)
-        return q_err(QE_DOMAIN);
+    ray_t* refused = q_io_zip_refuse(lbs, alg, lvl);
+    if (refused || n == 0) return refused ? refused : q_err(QE_DOMAIN);
     if (lvl > 16 && alg == ZIP_LZ4) lvl = 16;        /* kb/file-compression.md: lz4hc level>16 is 16 */
     int64_t bs = (int64_t)1 << lbs;
     int64_t nb = ((int64_t)n + bs - 1) / bs;

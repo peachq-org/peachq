@@ -159,8 +159,9 @@ int64_t q_env_ctx(void);
 #define Q_ENV_SCOPE_SESSION (-1)
 int64_t q_env_scope(int64_t scope);
 int64_t q_env_scope_ctx(void);   /* the context a relative name resolves against now (0 = root) */
-/* The module namespace (ref/dotz.md#zm-module-namespace; 0 = root): where the running lambda was written, whatever
- * scope a query in its body evaluates under; fresh text has the session's.  _name: the name `.z.m`/`.z.M` stand for
+/* The module namespace (ref/dotz.md#zm-module-namespace; 0 = root): the module the running lambda was written in
+ * (`.m.a` and its `0`-led segments, a `\d .z.m.x` below it included), whatever scope a query in its body evaluates
+ * under; fresh text has the session's.  _name: the name `.z.m`/`.z.M` stand for
  * (`` `. `` at the root) or, suffixed `.x`, its member x; any other name is itself.  q_env_set writes through it. */
 int64_t q_env_module_ctx(void);
 int64_t q_env_module_name(int64_t sym);
