@@ -24,11 +24,13 @@
 #include "qlang/io/q_io.h"             /* q_io_is_fsym / q_io_resource_table — resource From-resolve */
 #include "qlang/io/q_provider.h"         /* provider carriers: qsql push / materialize */
 #include "qlang/q_env.h"
-#include "lang/internal.h"             /* ray_til_fn, ray_typed_null, ray_sorted_span */
+#include "lang/internal.h"             /* ray_til_fn, ray_typed_null, ray_sorted_span, ray_sorted_bound */
 #include "ops/idxop.h"                 /* the kind-neutral index fronts + routing counters */
 #include "ops/rowsel.h"                /* ray_rowsel_to_indices */
 #include "table/dict.h"                /* ray_dict_slots — keyed-table halves */
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 
 static int is_empty_gen(ray_t* v) {
@@ -425,11 +427,14 @@ static ray_t* rows_new(int64_t n) {
     return r;
 }
 
-static ray_t* rows_span(int64_t lo, int64_t hi) {
-    ray_t* r = rows_new(hi > lo ? hi - lo : 0);
+/* the positions in [lo, hi) then in [lo2, hi2), read through the ascending ids pos, or as they are (pos NULL) */
+static ray_t* rows_runs(const int64_t* pos, int64_t lo, int64_t hi, int64_t lo2, int64_t hi2) {
+    int64_t a = hi > lo ? hi - lo : 0, b = hi2 > lo2 ? hi2 - lo2 : 0;
+    ray_t* r = rows_new(a + b);
     if (RAY_IS_ERR(r)) return r;
     int64_t* d = (int64_t*)ray_data(r);
-    for (int64_t i = lo; i < hi; i++) d[i - lo] = i;
+    for (int64_t i = 0; i < a; i++) d[i] = pos ? pos[lo + i] : lo + i;
+    for (int64_t i = 0; i < b; i++) d[a + i] = pos ? pos[lo2 + i] : lo2 + i;
     return r;
 }
 
@@ -481,15 +486,101 @@ static ray_t* rows_sorted_in(ray_t* col, ray_t* set) {
     return r;
 }
 
-typedef enum { WA_EQ, WA_IN, WA_WITHIN } where_attr_op;
+typedef enum { WA_EQ, WA_IN, WA_WITHIN, WA_NE, WA_LT, WA_LE, WA_GT, WA_GE } where_attr_op;
 
-/* The rows of the FULL column a constraint keeps, off its attribute — NULL when no lane applies, or the index would
- * return more than limit rows, and the verb answers.  The needle carries the column's own type (a widening pair is
- * the verb's law); a null needle stays with the verb. */
+/* The rows comparing as op, given the half-open bounds [lo, hi) in source positions of the items equal to the
+ * constant (`within`: inside the pair).  The rows are the positions 0..n-1, or the ascending ids sub keeps of them,
+ * where each bound is found by binary search, so the rows read are the rows kept.  Each op is one run, `<>` two. */
+static ray_t* rows_compare(where_attr_op op, int64_t lo, int64_t hi, int64_t n, ray_t* sub) {
+    const int64_t* pos = NULL;
+    if (sub) {
+        ray_t* k = rows_new(2);
+        if (RAY_IS_ERR(k)) return k;
+        ((int64_t*)ray_data(k))[0] = lo;
+        ((int64_t*)ray_data(k))[1] = hi;
+        n = q_count(sub);
+        lo = ray_sorted_bound(sub, 0, n, k, 0, 0);
+        hi = ray_sorted_bound(sub, 0, n, k, 1, 0);
+        ray_release(k);
+        pos = (const int64_t*)ray_data(sub);
+    }
+    switch (op) {
+    case WA_LT: return rows_runs(pos, 0, lo, 0, 0);
+    case WA_LE: return rows_runs(pos, 0, hi, 0, 0);
+    case WA_GT: return rows_runs(pos, hi, n, 0, 0);
+    case WA_GE: return rows_runs(pos, lo, n, 0, 0);
+    case WA_NE: return rows_runs(pos, 0, lo, hi, n);
+    default:    return rows_runs(pos, lo, hi, 0, 0);
+    }
+}
+
+static int64_t clip_position(double x, int64_t n) {
+    return x <= 0 ? 0 : x >= (double)n ? n : (int64_t)x;
+}
+
+/* lo and hi for `i op v` over n rows, by arithmetic: i is the source position (basics/qsql.md:248).  False where v is
+ * not a non-null long, int or float, an int is infinite, or the float tolerance (basics/precision.md) could make an
+ * integer next to v equal it. */
+static bool i_bounds(ray_t* v, int64_t n, int64_t* lo, int64_t* hi) {
+    if (!ray_is_atom(v) || RAY_ATOM_IS_NULL(v)) return false;
+    bool fl = q_type_is_float_tag(v->type), narrow = q_type_widens(v->type, RAY_I64);
+    if (!fl && !narrow && v->type != -RAY_I64) return false;
+    double d = as_f64(v), f = floor(d);
+    if (narrow && q_type_is_inf(v)) return false;
+    double near[3] = { f - 1, f, f + 1 };
+    for (int j = 0; fl && j < 3; j++)
+        if (near[j] != d && ray_cmp_tol_eq(near[j], d)) return false;
+    *lo = clip_position(ceil(d), n);
+    *hi = clip_position(f + 1, n);
+    return true;
+}
+
+/* The cells tolerantly equal to k from p outward (basics/precision.md:135): on a sorted column the values tolerantly
+ * equal to a finite k are one interval holding k, so from an exact bound they are a prefix, galloped then bisected. */
+static int64_t tolerant_band(ray_t* col, double k, int64_t p, int64_t dir, int64_t m) {
+    int64_t in = 0, out = m;
+    for (int64_t j = 0; j < out; j = 2 * j + 1) {
+        if (!ray_cmp_tol_eq(ray_vec_get_f64(col, p + dir * j), k)) out = j;
+        else in = j + 1;
+    }
+    while (in < out) {
+        int64_t j = in + (out - in) / 2;
+        if (ray_cmp_tol_eq(ray_vec_get_f64(col, p + dir * j), k)) in = j + 1;
+        else out = j;
+    }
+    return in;
+}
+
+/* lo and hi for a sorted column against v (`within`: the pair's ends), off ray_sorted_span and wherever it declines.
+ * Its search is exact, so on a real, float or datetime column each bound then moves across the cells tolerantly equal
+ * to its end: every verb here compares with tolerance (basics/precision.md § Use).  Guids take the lane for = and
+ * within only. */
+static bool sorted_bounds(ray_t* col, ray_t* v, where_attr_op op, int64_t* lo, int64_t* hi) {
+    if (op == WA_IN || q_enum_is(col) || !ray_attr_is_sorted(col)) return false;
+    if (op != WA_EQ && op != WA_WITHIN && col->type == RAY_GUID) return false;
+    if (op == WA_WITHIN ? !ray_is_vec(v) || q_count(v) != 2
+                        : !ray_is_atom(v) || v->type != -col->type || atom_is_oob_null(v)) return false;
+    ray_idx_consults[IDX_SITE_FILTER_RANGE]++;
+    ray_t* a = op == WA_WITHIN ? q_index_elem_at(v, 0) : (ray_retain(v), v);
+    ray_t* b = op == WA_WITHIN ? q_index_elem_at(v, 1) : NULL;
+    bool ok = a && !RAY_IS_ERR(a) && (op != WA_WITHIN || (b && !RAY_IS_ERR(b))) && ray_sorted_span(col, a, b, lo, hi);
+    if (ok && (q_type_is_float_tag(col->type) || RAY_IS_TEMPORALF(col->type))) {
+        *lo -= tolerant_band(col, as_f64(a), *lo - 1, -1, *lo);
+        *hi += tolerant_band(col, as_f64(b ? b : a), *hi, 1, q_count(col) - *hi);
+    }
+    if (a) ray_release(a);
+    if (b) ray_release(b);
+    if (ok) ray_idx_hits[IDX_SITE_FILTER_RANGE]++;
+    return ok;
+}
+
+/* The rows of the FULL column a constraint keeps, off its index or the sorted lane of `in` — NULL when neither
+ * applies, or the index would return more than limit rows.  The needle carries the column's own type (a widening
+ * pair is the verb's law); a null needle stays with the verb. */
 static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op, int64_t limit) {
-    if (!v || RAY_IS_ERR(v)) return NULL;
+    if (op != WA_EQ && op != WA_IN) return NULL;
     if (q_enum_is(col)) {                               /* an indexed enum is asked in position space */
-        ray_t* k = op != WA_WITHIN && ray_index_has(col) && ray_is_atom(v) == (op == WA_EQ) ? q_enum_keys(col, v) : NULL;
+        ray_t* k = ray_index_has(col) && ray_is_atom(v) == (op == WA_EQ) ? q_enum_keys(col, v) : NULL;
         if (!k) return NULL;
         ray_idx_consults[IDX_SITE_FILTER_HASH]++;
         ray_t* r = rows_of_rowsel(op == WA_EQ ? ray_index_eq_rowsel(col, k->i64, limit) : ray_index_in_rowsel(col, k, limit));
@@ -501,7 +592,7 @@ static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op, int64_t limit) {
      * nullable columns under their own type rules. */
     bool indexed = ray_index_has(col) &&
                    (!(col->attrs & RAY_ATTR_HAS_NULLS) || ray_index_wake(col) == RAY_IDX_PART);
-    int64_t key, lo, hi;
+    int64_t key;
     if (op == WA_IN) {
         if (!ray_is_vec(v)) return NULL;
         if (indexed) {
@@ -515,29 +606,12 @@ static ray_t* attr_rows(ray_t* col, ray_t* v, where_attr_op op, int64_t limit) {
         if (r) ray_idx_hits[IDX_SITE_FILTER_RANGE]++;
         return r;
     }
-    if (op == WA_WITHIN) {
-        if (!ray_is_vec(v) || q_count(v) != 2 || !ray_attr_is_sorted(col)) return NULL;
-        ray_t* a = q_index_elem_at(v, 0);
-        ray_t* b = q_index_elem_at(v, 1);
-        ray_idx_consults[IDX_SITE_FILTER_RANGE]++;
-        int ok = a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b) && ray_sorted_span(col, a, b, &lo, &hi);
-        if (a) ray_release(a);
-        if (b) ray_release(b);
-        if (!ok) return NULL;
-        ray_idx_hits[IDX_SITE_FILTER_RANGE]++;
-        return rows_span(lo, hi);
-    }
-    if (!ray_is_atom(v) || v->type != -col->type || atom_is_oob_null(v)) return NULL;
-    if (indexed && ray_index_atom_key(col, v, &key)) {
-        ray_idx_consults[IDX_SITE_FILTER_HASH]++;
-        ray_t* r = rows_of_rowsel(ray_index_eq_rowsel(col, key, limit));
-        if (r) { ray_idx_hits[IDX_SITE_FILTER_HASH]++; return r; }
-    }
-    if (!ray_attr_is_sorted(col)) return NULL;
-    ray_idx_consults[IDX_SITE_FILTER_RANGE]++;
-    if (!ray_sorted_span(col, v, NULL, &lo, &hi)) return NULL;
-    ray_idx_hits[IDX_SITE_FILTER_RANGE]++;
-    return rows_span(lo, hi);
+    if (!ray_is_atom(v) || v->type != -col->type || atom_is_oob_null(v) || !indexed) return NULL;
+    if (!ray_index_atom_key(col, v, &key)) return NULL;
+    ray_idx_consults[IDX_SITE_FILTER_HASH]++;
+    ray_t* r = rows_of_rowsel(ray_index_eq_rowsel(col, key, limit));
+    if (r) ray_idx_hits[IDX_SITE_FILTER_HASH]++;
+    return r;
 }
 
 /* The index answers a constraint only when the rows it reads are at most this share of the rows still selected, the
@@ -577,7 +651,8 @@ static ray_t* idx_restrict(ray_t* idx, bool ident, bool distinct, ray_t* rows) {
 }
 
 /* A `col = x` / `x = col` / `col in x` / `col within x` constraint on an attributed column (set-attribute.md:127:
- * the where clause is where `=`/`within` answer positions) takes its rows off the index.  A literal right operand
+ * the where clause is where `=`/`within` answer positions) takes its rows off the index; a comparison (`<>` `<` `<=`
+ * `>` `>=`, either way round) on a sorted column, or of `i`, takes them as runs.  A literal right operand
  * is taken as is; any other is evaluated once, as the phrase would (right to left, same scope), and when no lane
  * applies the verb runs on that value — so nothing evaluates twice.  NULL = not this shape, or idx is not an
  * ascending subsequence: the phrase evaluates as before.  A mapped column answers like any other: its lookup reads
@@ -586,15 +661,22 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
     if (!tree || tree->type != RAY_LIST || q_count(tree) != 3 || q_type_is_dict(t)) return NULL;
     ray_t** e = (ray_t**)ray_data(tree);
     if (!e[0] || !e[1] || !e[2]) return NULL;
-    where_attr_op op;
-    if      (e[0] == q_registry_lookup_name("=", 1, Q_DYADIC))      op = WA_EQ;
-    else if (e[0] == q_registry_lookup_name("in", 2, Q_DYADIC))     op = WA_IN;
-    else if (e[0] == q_registry_lookup_name("within", 6, Q_DYADIC)) op = WA_WITHIN;
-    else return NULL;
-    int swapped = op == WA_EQ && e[1]->type != -RAY_SYM && e[1]->type != RAY_LIST && e[2]->type == -RAY_SYM;
+    static const struct { const char* name; where_attr_op op, swap; } verbs[] = {
+        { "=", WA_EQ, WA_EQ }, { "<>", WA_NE, WA_NE }, { "<", WA_LT, WA_GT }, { "<=", WA_LE, WA_GE },
+        { ">", WA_GT, WA_LT }, { ">=", WA_GE, WA_LE }, { "in", WA_IN, WA_IN }, { "within", WA_WITHIN, WA_WITHIN } };
+    size_t w = 0, nw = sizeof verbs / sizeof verbs[0];
+    while (w < nw && e[0] != q_registry_lookup_name(verbs[w].name, strlen(verbs[w].name), Q_DYADIC)) w++;
+    if (w == nw) return NULL;
+    bool swapped = verbs[w].op != WA_IN && verbs[w].op != WA_WITHIN && e[1]->type != -RAY_SYM &&
+                   e[1]->type != RAY_LIST && e[2]->type == -RAY_SYM;
+    where_attr_op op = swapped ? verbs[w].swap : verbs[w].op;
     ray_t* cn = swapped ? e[2] : e[1];
-    ray_t* col = cn->type == -RAY_SYM ? ray_table_get_col(t, cn->i64) : NULL;       /* borrowed */
-    if (!col || !(ray_index_has(col) || ray_attr_is_sorted(col))) return NULL;
+    /* i is the virtual column even beside a column of that name, as the phrase binds it (phrase_eval_cols); over a
+     * partitioned table it numbers each partition's rows (basics/qsql.md:252), which stays with the verb */
+    bool is_i = cn->type == -RAY_SYM && cn->i64 == ray_sym_intern_runtime("i", 1);
+    bool row = is_i && op != WA_IN && op != WA_WITHIN && t != g_part_tbl;
+    ray_t* col = cn->type == -RAY_SYM && !is_i ? ray_table_get_col(t, cn->i64) : NULL;       /* borrowed */
+    if (!row && (!col || !(ray_index_has(col) || ray_attr_is_sorted(col)))) return NULL;
     ray_t* idx = *current;
     bool ident = !idx || idx_is_identity(idx, src_count(t));
     bool distinct = true;
@@ -611,13 +693,17 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
     q_dbg_release(hold);
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_TYPE);
     int64_t limit = (int64_t)((double)(ident ? src_count(t) : q_count(idx)) * WHERE_INDEX_SELECTIVITY);
-    ray_t* rows = attr_rows(col, v, op, limit);
-    if (rows) { ray_release(v); return RAY_IS_ERR(rows) ? rows : idx_restrict(idx, ident, distinct, rows); }
+    ray_t* rows = row ? NULL : attr_rows(col, v, op, limit);
+    if (rows && !RAY_IS_ERR(rows)) rows = idx_restrict(idx, ident, distinct, rows);
+    int64_t lo, hi, n = src_count(t);
+    if (!rows && (row ? i_bounds(v, n, &lo, &hi) : sorted_bounds(col, v, op, &lo, &hi)))
+        rows = rows_compare(op, lo, hi, n, ident ? NULL : idx);
+    if (rows) { ray_release(v); return rows; }
     if (!idx) {
         idx = *current = til_count(t);
         if (RAY_IS_ERR(idx)) { ray_release(v); return idx; }
     }
-    ray_t* cv = ident ? (ray_retain(col), col) : gather(col, idx);
+    ray_t* cv = row ? (ray_retain(idx), idx) : ident ? (ray_retain(col), col) : gather(col, idx);
     ray_t* av[2] = { swapped ? v : cv, swapped ? cv : v };
     ray_t* r = (cv && !RAY_IS_ERR(cv)) ? q_eval_apply_value(e[0], av, 2) : cv;
     if (cv && r != cv) ray_release(cv);
@@ -953,7 +1039,7 @@ static ray_t* by_rows(ray_t* gidxs) {
 
 /* f of one run [lo, hi) of its arguments; no f, the run itself */
 static ray_t* by_run(ray_t* f, ray_t** arg, int64_t n, int64_t lo, int64_t hi) {
-    ray_t* run = rows_span(lo, hi);
+    ray_t* run = rows_runs(NULL, lo, hi, 0, 0);
     if (RAY_IS_ERR(run)) return run;
     ray_t* a[2] = { NULL, NULL };
     ray_t* v = NULL;
