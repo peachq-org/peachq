@@ -132,6 +132,7 @@ ray_t* q_floor_wrap(ray_t* x);
 ray_t* q_signum_wrap(ray_t* x);
 ray_t* q_ceiling_wrap(ray_t* x);
 ray_t* q_xexp_wrap(ray_t* x, ray_t* y);
+ray_t* q_div_wrap(ray_t* x, ray_t* y);
 ray_t* q_xlog_wrap(ray_t* x, ray_t* y);
 ray_t* q_eq_wrap(ray_t* a, ray_t* b);
 ray_t* q_ne_wrap(ray_t* a, ray_t* b);
