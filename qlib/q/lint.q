@@ -1141,8 +1141,7 @@
 
 / TOO_MANY_ARGUMENTS: a name or glyph followed by [ with more arguments than the most .pq.valence gives it, its
 / lambda's (.lint.i.callee) or a built-in's, whose name is reserved so never a local; and a lambda applied where it
-/ is written.  The k primitives sum prd max min are not judged: their two-argument bracket form is unproven
-/ (eval-architecture.md).
+/ is written.  The k primitives sum prd max min are not judged yet (Ddeubg).
 .lint.i.too_many:{[nodes;ctx]
     k:nodes`kind;
     t:nodes`text;
