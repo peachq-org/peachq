@@ -368,12 +368,11 @@ static ray_t* acc_apply(ray_t* fv, const q_op_t* frow, ray_t** args,
         if (n == 1) return acc_converge(fv, frow, args[0], keep);
         if (n != 2) return q_err(QE_RANK);
         /* the left argument separates the two binary forms: an integer counts
-         * the passes, anything else is the unary truth map (:95) */
+         * the passes, a negative one none (KX ml utilities.q:38), anything else
+         * is the unary truth map (:95) */
         if (!q_type_is_int_atom(args[0]))
             return acc_iterate(fv, frow, args[0], 0, args[1], keep);
-        int64_t k = q_type_as_i64(args[0]);
-        if (k < 0) return q_err(QE_DOMAIN);
-        return acc_iterate(fv, frow, NULL, k, args[1], keep);
+        return acc_iterate(fv, frow, NULL, q_type_as_i64(args[0]), args[1], keep);
     }
     if (n == 1) return acc_unary(fv, frow, args[0], keep);
     if (rank >= 2 && n != rank) return q_err(QE_RANK);

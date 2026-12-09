@@ -1840,7 +1840,26 @@ static P parse_infix(Parser *p, P t, P u, QCtx ctx) {
         if (r && !RAY_IS_ERR(r)) r->attrs |= Q_ATTR_POSTFIX;
         return (P){ R_NOUN, r, 1, 0, t.at };
     }
+    /* a builtin left of a glyph or derived verb with no operand composes onto it (ref/compose.md:57 "(f g h… ff)");
+     * an iterator ending the train derives from the whole of it, so `(max ,'/)` is `('[max;,'])/` (KX ml
+     * nlpCode.q:399).  A lambda stays an operand (`({x<3} {x+1}/)` is While), Apply the elided projection `u v w@`
+     * (ref/apply.md:356), a keyword verb's left operand its argument */
+    ray_t *root = u.v;                   /* a derived verb's root operand: a value, never Case's selector */
+    while (root->type == RAY_LIST && q_count(root) == 2 && q_registry_iter_of(((ray_t **)ray_data(root))[0]) >= 0)
+        root = ((ray_t **)ray_data(root))[1];
+    ray_t **d = root != u.v ? (ray_t **)ray_data(u.v) : NULL;
+    int fuse = !e.v && !assign && q_eval_apply_is_fnval(t.v) &&
+               (d ? q_eval_apply_is_fn(root) : sym_glyph_form(u.v) != GF_NONE) &&
+               !sym_name_is(u.v, "@") && !sym_name_is(u.v, ".");
     u.v = embed_sym(u.v, Q_DYADIC);      /* the dyadic row; an `op:` marker selects the monad, kdb's assign-through head */
+    if (fuse && !d) return compose_node(t.v, u.v);
+    if (fuse) {
+        ray_retain(d[0]);
+        ray_retain(d[1]);
+        ray_t *xs[2] = { d[0], compose_node(t.v, d[1]).v };
+        ray_release(u.v);
+        return (P){ R_NOUN, q_list(xs, 2), 1, 0, t.at };
+    }
     /* onto a train tail the infix head is its own postfix elision (`1~` of `1~count@`), composed onto the tail;
      * an assignment (`hdist:sum (<>)::`) binds the train instead */
     int onto = e.train && !assign;

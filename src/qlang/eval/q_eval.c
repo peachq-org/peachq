@@ -1474,6 +1474,15 @@ ray_t* q_eval(ray_t* node) {
             if (asg != Q_HEAD_NONE && q_parse_assign_target(e[1]) != Q_TARGET_NONE) {
                 ret = asg == Q_HEAD_THROUGH ? modassign_eval(opv, row, e[1], e[2])
                                             : assign_eval(e[1], e[2]);
+                /* a global assignment ending a lambda answers `::` (learn/views.md:93 `{v::x+y}[10;20]` shows
+                 * nothing; KX ml automl updatePrinting); an op-assign keeps its value (qunitTest.q waitFor) */
+                q_assign_target_t k = q_parse_assign_target(e[1]);
+                ray_t* root = k == Q_TARGET_INDEX ? ((ray_t**)ray_data(e[1]))[0] : e[1];
+                if (asg != Q_HEAD_THROUGH && k != Q_TARGET_PATTERN && !RAY_IS_ERR(ret) && !write_is_local(root->i64) &&
+                    q_eval_apply_last_statement(node)) {
+                    ray_release(ret);
+                    ret = RAY_NULL_OBJ;
+                }
                 goto out;
             }
         }
