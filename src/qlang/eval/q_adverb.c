@@ -597,17 +597,8 @@ static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
     if (dv) return dict_rekey(x, prior_each(fv, frow, seed, dv));
     ray_retain(x);
     x = q_eval_apply_concrete(x);
-    /* unseeded `%':` on a typed vector IS ratios (ref/ratios.md:87), a verb kernel of its own — the
-     * pairing is detected by name at this site, never a manifest column (owner 2026-10-21); the kernel owns the
-     * vector domain (a char vector is 'type, Dazlln) */
-    if (!seed && frow && strcmp(frow->name, "%") == 0 && ray_is_vec(x)) {
-        const q_op_t* rrow = q_ops_find("ratios", 6);
-        ray_t* r = q_eval_apply(q_registry_row_kernel(rrow), rrow, &x, 1);
-        ray_release(x);
-        return r;
-    }
-    /* unseeded `:':` IS prev, the unit shift `1 xprev x` (W-EXX-091), detected the same way: prev is a q.q
-     * builtin, so it keeps no manifest row */
+    /* unseeded `:':` IS prev, the unit shift `1 xprev x` (W-EXX-091), detected by name at this site, never a
+     * manifest column (owner 2026-10-21): prev is a q.q builtin, so it keeps no manifest row */
     if (!seed && frow && strcmp(frow->name, ":") == 0) {
         const q_op_t* xrow = q_ops_find("xprev", 5);
         ray_t* av[2] = { ray_i64(1), x };
@@ -629,6 +620,9 @@ static ray_t* prior_each(ray_t* fv, const q_op_t* frow, ray_t* seed, ray_t* x) {
         ray_release(none);
         if (prev && !RAY_IS_ERR(prev) && !ray_is_atom(prev)) { ray_release(prev); prev = NULL; }
         if (prev && !RAY_IS_ERR(prev) && ray_is_vec(x)) {
+            /* kdb irregularity: a one-byte x seeds 0 where the fold answers another type than x's, so `(*':)101b`
+             * is 0 0 0i and `(%':)"abac"` leads with 0w (IsItQ corpus/90_enumerated.q:13276, :13294) */
+            if (ray_elem_size(x->type) == 1 && prev->type != -x->type) { ray_release(prev); prev = ray_i64(0); }
             ray_t* c = q_dollar_cast(x->type, prev);
             ray_release(prev);
             prev = c;

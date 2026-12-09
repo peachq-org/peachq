@@ -244,16 +244,16 @@ static ray_t* reduction_f_result(double v, int8_t t) {
     return RAY_IS_TEMPORALF(t) ? ray_datetime(v) : make_typed_float((int8_t)-(t == RAY_F32 ? RAY_F32 : RAY_F64), v);
 }
 
-/* Empty or all null answers the type's infinity, not null (ref/min.md:21, ref/max.md:19); a boolean and a byte have
- * none, so theirs is the identity of `&` and `|`: the type's greatest and least value (ref/logic.md:15; Dnhugk). */
+/* Empty or all null answers the type's infinity, not null (ref/min.md:21, ref/max.md:19); a boolean, a byte and a char
+ * have none, so theirs is the identity of `&` and `|`: the type's greatest and least value (ref/logic.md:15; Dnhugk). */
 static ray_t* reduction_extreme_result(ray_op_t* op, int8_t in_type, bool found, double fval, int64_t ival, ray_t* src) {
     int8_t out_type = op->out_type ? op->out_type : in_type;
     if (float_family(out_type)) {
         if (!found) fval = (op->opcode == OP_MIN) ? INFINITY : -INFINITY;
         return reduction_f_result(fval, out_type);
     }
-    if (!found && out_type == RAY_BOOL) return ray_bool(op->opcode == OP_MIN);
-    if (!found && out_type == RAY_BYTE_ONLY) return ray_u8(op->opcode == OP_MIN ? 0xff : 0);
+    if (!found && (out_type == RAY_BOOL || ray_is_bytelike(out_type)))
+        return reduction_i64_result(op->opcode == OP_MIN ? 0xff : 0, out_type, NULL);
     if (!found && !ray_type_inf(out_type, op->opcode == OP_MIN, &ival))
         return ray_typed_null(-out_type);
     return reduction_i64_result(ival, out_type, out_type == RAY_SYM ? src : NULL);

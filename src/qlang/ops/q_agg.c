@@ -18,7 +18,7 @@
 #include <string.h>        /* memcpy — the width-generic scan store */
 
 /* ===== Wave 5 — running / weighted / covariance aggregates ================
- * kdb ref/{sums,prds,maxs,mins,avgs,ratios,wsum,wavg,cov}.md.  Null discipline
+ * kdb ref/{sums,prds,maxs,mins,avgs,wsum,wavg,cov}.md.  Null discipline
  * per page: sum/sums treat null as 0, prd/prds as 1, avg/avgs EXCLUDE nulls.
  * maxs/mins skip nulls and lead with the type's ∓infinity identity — owned by
  * ray_type_inf, the same law as the src/ops/agg.c aggregates (maxs 0N 5 ->
@@ -237,26 +237,6 @@ ray_t* q_prds_wrap(ray_t* x){ return runscan(x, RS_PRDS); }
 ray_t* q_maxs_wrap(ray_t* x){ return runscan(x, RS_MAXS); }
 ray_t* q_mins_wrap(ray_t* x){ return runscan(x, RS_MINS); }
 ray_t* q_avgs_wrap(ray_t* x){ return runscan(x, RS_AVGS); }
-
-/* the `%':` kernel on a numeric vector (q_adverb.c prior_each): r[0]=x[0], r[i]=x[i]%x[i-1] (float). */
-ray_t* q_ratios_wrap(ray_t* x) {
-    if (!x || !ray_is_vec(x) || !q_type_is_num_tag(x->type)) return q_err(QE_TYPE);
-    int64_t n = q_count(x);
-    ray_t* out = agg_vec_out(RAY_F64, n); if (RAY_IS_ERR(out)) return out;
-    double* o = (double*)ray_data(out);
-    for (int64_t i = 0; i < n; i++) {
-        int nu; double v = q_velem_f(x, i, &nu);
-        if (i == 0) {                       /* r[0] = x[0] (null stays null) */
-            if (nu) { o[i] = 0; ray_vec_set_null(out, i, true); } else o[i] = v;
-            continue;
-        }
-        int pnu; double pv = q_velem_f(x, i-1, &pnu);
-        /* a null operand nulls; a zero divisor is live-infinity `%` (`1b%0b` is 0w, ref/divide.md:27) */
-        if (nu || pnu) { o[i] = 0; ray_vec_set_null(out, i, true); }
-        else { o[i] = v / pv; if (o[i] != o[i]) ray_vec_set_null(out, i, true); }
-    }
-    return out;
-}
 
 /* q `prd x` — product aggregate, the multiply-over fold twin of prds (ref/prd.md):
  * a numeric vector folds to its product with NULLS TREATED AS 1s (`prd 2 3 0N 7`

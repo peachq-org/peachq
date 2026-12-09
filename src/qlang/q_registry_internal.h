@@ -31,7 +31,6 @@ ray_t* q_prds_wrap(ray_t* x);
 ray_t* q_maxs_wrap(ray_t* x);
 ray_t* q_mins_wrap(ray_t* x);
 ray_t* q_avgs_wrap(ray_t* x);
-ray_t* q_ratios_wrap(ray_t* x);
 ray_t* q_first_wrap(ray_t* x);
 ray_t* q_last_wrap(ray_t* x);
 ray_t* q_prd_wrap(ray_t* x);

@@ -11,6 +11,7 @@
 .q.rand:{first 1?x}
 / a variadic keyword that covers an extension IS it, unary and binary-bracket alike (basics/exposed-infrastructure.md:72-113)
 .q.deltas:(-':)
+.q.ratios:(%':)
 / ref/value.md:89-92: value differ is $["b"] and ~~':
 .q.differ:('["b"$;not;~':])
 / the covers with a QR_COVER manifest row: the value is kdb's, the row keeps the name reserved and names the C kernel
@@ -20,7 +21,6 @@
 .q.maxs:(|\)
 .q.mins:(&\)
 .q.raze:(,/)
-.q.ratios:(%':)
 / kdb-written bytes W-EXX-091
 .q.prev:(:':)
 / ref/fill.md:136

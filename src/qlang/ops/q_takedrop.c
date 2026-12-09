@@ -131,8 +131,8 @@ static ray_t* reshape_law(ray_t* y, const int64_t* d, int64_t r) {
     int64_t prod = 1;
     for (int64_t i = 0; i < r; i++) prod *= d[i];
     if (prod > 0 && total <= 0) {
-        if (!q_type_is_empty_list(y)) return q_err(QE_LENGTH);
-        ray_t* proto = q_enlist_wrap(&y, 1);   /* an empty general list fills with its prototype, as n#() does */
+        ray_t* proto = take_run(y, 1);   /* an empty fills with its prototype, as n#y does: `1 2#0#0` is ,0N 0N */
+        if (!RAY_IS_ERR(proto) && len_of(proto) <= 0) { ray_release(proto); return q_err(QE_LENGTH); }
         ray_t* res = RAY_IS_ERR(proto) ? proto : reshape_law(proto, d, r);
         if (!RAY_IS_ERR(proto)) ray_release(proto);
         return res;
