@@ -16,6 +16,7 @@
 #include "qlang/q_count.h"
 #include "qlang/base/q_err.h"
 #include "core/runtime.h"   /* __VM->raise_val — the pending-payload slot */
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -63,6 +64,22 @@ ray_t* q_err_name(const char* p, size_t n) {
     ray_t* t = ray_charv(p, (int64_t)n);
     if (!t || RAY_IS_ERR(t)) return q_err(QE_NAME);
     ray_t* e = q_err_signal(QE_NAME, t);
+    ray_release(t);
+    return e;
+}
+
+/* kdb keeps the tail of a long one: 255 bytes, the first two `..` (releases/ChangesIn4.0.md:97-100) */
+ray_t* q_err_os(const char* path, size_t n) {
+    const char* why = strerror(errno);
+    size_t keep = n < 255 ? n : 255;
+    char buf[512];
+    int  m = snprintf(buf, sizeof buf, "%.*s. OS reports: %s", (int)keep, path + n - keep, why);
+    if (m < 0) return q_err(QE_OS);
+    size_t k = (size_t)m < sizeof buf ? (size_t)m : sizeof buf - 1;
+    char*  s = k > 255 ? memcpy(buf + k - 255, "..", 2) : buf;
+    ray_t* t = ray_charv(s, (int64_t)(k > 255 ? 255 : k));
+    if (!t || RAY_IS_ERR(t)) return q_err(QE_OS);
+    ray_t* e = q_err_signal(QE_OS, t);
     ray_release(t);
     return e;
 }

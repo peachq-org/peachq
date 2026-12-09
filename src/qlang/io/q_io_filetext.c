@@ -418,6 +418,12 @@ static ray_t* ft_fields(ray_t* fields, const char* r, size_t n, char delim) {
     return fields;
 }
 
+/* A C field is its one byte, any other width the blank `empty` gives (KX csv test.q "boolchar", run on KDB-X).
+ * Borrowed in and out. */
+static ray_t* ft_cell(ray_t* field, char type, ray_t* empty) {
+    return (type | 0x20) == 'c' && ray_str_len(field) != 1 ? empty : field;
+}
+
 /* Parse one field per its column recipe.  OWNED atom/string. */
 static ray_t* ft_parse_field(ray_t* field, int8_t tag, int is_str) {
     if (is_str) { ray_retain(field); return field; }
@@ -507,7 +513,7 @@ static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y)
         ray_t* empty = ray_str("", 0);
         for (size_t j = 0; j < nt && !RAY_IS_ERR(out); j++) {
             if (fskip[j]) continue;
-            ray_t* f = (int64_t)j < nf ? fp[j] : empty;     /* borrowed */
+            ray_t* f = ft_cell((int64_t)j < nf ? fp[j] : empty, ts[j], empty);
             ray_t* a = ft_parse_field(f, tags[j], fstr[j]);
             if (!a || RAY_IS_ERR(a)) { ray_release(empty); ray_release(fields); ray_release(out); result = a ? a : q_err(QE_OOM); goto done; }
             out = ray_list_append(out, a);
@@ -555,7 +561,7 @@ static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y)
             int64_t c = 0;
             for (size_t j = 0; j < nt; j++) {
                 if (fskip[j]) continue;
-                ray_t* f = (int64_t)j < nf ? fp[j] : empty; /* borrowed */
+                ray_t* f = ft_cell((int64_t)j < nf ? fp[j] : empty, ts[j], empty);
                 acc[c] = ray_list_append(acc[c], f);
                 c++;
             }

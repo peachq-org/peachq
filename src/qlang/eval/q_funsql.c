@@ -273,7 +273,7 @@ static ray_t* ques_from_n(ray_t* t, int64_t* nkey, int hops, ray_t* names, ray_t
         return q_bang_enkey(0, t);
     }
     if (q_type_is_dict(t)) { ray_retain(t); return t; }
-    if (q_splay_table_deferred(t)) {     /* mapped for this query; a missing dir is 'io, an unknown name itself (`'s`) */
+    if (q_splay_table_deferred(t)) {     /* mapped for this query; a missing dir is a column file the OS refuses, a name itself */
         int named = q_splay_table_named(t);
         ray_t* m = named ? ques_partitioned(t, names, q, qn, lead) : q_splay_deferred_map(t, names);
         if (m && !RAY_IS_ERR(m) && ray_table_ncols(m) < ray_table_ncols(t) + named) ques_unmapped(t, m);
@@ -286,7 +286,7 @@ static ray_t* ques_from_n(ray_t* t, int64_t* nkey, int hops, ray_t* names, ray_t
         if (m) return m;
         ray_t* s = ray_sym(q_splay_table_path(t));
         ray_t* nm = ray_sym_str(s->i64);                  /* borrowed */
-        ray_t* e = q_io_is_fsym(s) ? q_err(QE_IO) : q_err_name(ray_str_ptr(nm), ray_str_len(nm));
+        ray_t* e = q_io_is_fsym(s) ? q_splay_absent(t, names) : q_err_name(ray_str_ptr(nm), ray_str_len(nm));
         ray_release(s);
         return e;
     }

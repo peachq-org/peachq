@@ -663,7 +663,8 @@ static ray_t* wf_read_path(ray_t* path, int follow) {
     /* The trailing slash asks for the folder form; without it the byte reader refuses a folder as it does a miss. */
     if (n && p[n - 1] == '/') {
         struct stat st;
-        return stat(p, &st) == 0 && S_ISDIR(st.st_mode) ? wf_read_folder(p, n) : q_err(QE_IO);
+        if (stat(p, &st) != 0) return q_err_os(p, n);
+        return S_ISDIR(st.st_mode) ? wf_read_folder(p, n) : q_err(QE_IO);
     }
 
     /* A value spans its whole file, so the read is never partial; the byte core
@@ -796,11 +797,12 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out) {
     ray_t* refused = q_io_guard(p, ray_str_len(pathstr));
     if (refused) return refused;
     struct stat st;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) return q_err(QE_CORRUPT);
+    if (stat(p, &st) != 0) return q_err_os(p, ray_str_len(pathstr));
+    if (!S_ISREG(st.st_mode)) return q_err(QE_CORRUPT);
     size_t fsz = (size_t)st.st_size;
     uint8_t buf[WF_D_OFF];
     FILE* fp = q_io_fopen(p, "rb");
-    if (!fp) return q_err(QE_IO);
+    if (!fp) return q_err_os(p, ray_str_len(pathstr));
     size_t got = fread(buf, 1, sizeof buf, fp);
     fclose(fp);
     if (got < 2) return q_err(QE_CORRUPT);
@@ -1385,7 +1387,7 @@ static ray_t* wf_write_flat(ray_t* x, ray_t* y, int lbs, int alg, int lvl) {
  * fsync). */
 static ray_t* wf_append_bytes(ray_t* path, const void* p, size_t n, long coff, const void* cnt, size_t cw) {
     FILE* fp = q_io_fopen(ray_str_ptr(path), "r+b");
-    if (!fp) return q_err(QE_IO);
+    if (!fp) return q_err_os(ray_str_ptr(path), ray_str_len(path));
     int bad = fseek(fp, 0, SEEK_END) != 0 || q_io_fwrite(fp, p, n) != 0;
     if (!bad && cw) bad = fflush(fp) != 0 || fseek(fp, coff, SEEK_SET) != 0 || fwrite(cnt, cw, 1, fp) != 1;
     if (fclose(fp) != 0) bad = 1;
@@ -1678,7 +1680,7 @@ ray_t* q_wirefile_domain_extend(ray_t* dompathstr, ray_t* symv, ray_t** position
         q_io_mkdir_parents(ray_str_ptr(dompathstr), ray_str_len(dompathstr));
         fd = q_io_open_locked(ray_str_ptr(dompathstr));
     }
-    if (fd < 0) return q_err(QE_IO);
+    if (fd < 0) return q_err_os(ray_str_ptr(dompathstr), ray_str_len(dompathstr));
     ray_t *dom = NULL, *fresh = NULL, *pos = NULL;
     int zipped = 0;
     ray_t* bad = wf_domain_read(fd, &dom, &zipped);

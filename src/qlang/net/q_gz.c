@@ -19,10 +19,6 @@
  * chunks of at most this and every count is kept here as a size_t. */
 #define GZ_CHUNK ((size_t)UINT_MAX)
 
-static uint32_t gz_rd32le(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 static void gz_wr32le(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
@@ -132,60 +128,46 @@ uint8_t* q_gz_deflate(const uint8_t* src, size_t src_len, int level,
     return out;
 }
 
+static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
+                                size_t* out_len, const char** err);
+
+/* KX csv (csv/init.q:176-182, its KDB-X CI) reads .Q.gz of a file cut short as what inflated: the first member is
+ * inflated until it or the input ends, and its footer goes unchecked. */
 uint8_t* q_gz_inflate(const uint8_t* src, size_t src_len,
                       size_t* out_len, const char** err) {
-    /* Single-member only (concatenated members out of scope): the exact-input-
-     * consumption check below rejects any trailing/second-member bytes. */
-    if (src_len < 18) { *err = "domain"; return NULL; }                 /* 10 hdr + 2 min + 8 ftr */
+    if (src_len < 11) { *err = "domain"; return NULL; }                 /* 10 hdr + a deflate byte */
     if (src[0] != 0x1f || src[1] != 0x8b || src[2] != 8) { *err = "domain"; return NULL; }
     uint8_t flg = src[3];
     if (flg & GZ_FRESERVED) { *err = "domain"; return NULL; }
-    const size_t foot = src_len - 8;   /* first footer byte offset */
+    const size_t end = src_len;        /* a cut-short file has no footer to set aside */
     size_t pos = 10;
     if (flg & GZ_FEXTRA) {
-        if (pos + 2 > foot) { *err = "domain"; return NULL; }
+        if (pos + 2 > end) { *err = "domain"; return NULL; }
         size_t xlen = (size_t)src[pos] | ((size_t)src[pos + 1] << 8);
         pos += 2;
-        if (xlen > foot - pos) { *err = "domain"; return NULL; }
+        if (xlen > end - pos) { *err = "domain"; return NULL; }
         pos += xlen;
     }
     if (flg & GZ_FNAME) {
-        while (pos < foot && src[pos] != 0) pos++;
-        if (pos >= foot) { *err = "domain"; return NULL; }              /* no NUL */
+        while (pos < end && src[pos] != 0) pos++;
+        if (pos >= end) { *err = "domain"; return NULL; }              /* no NUL */
         pos++;                                                          /* skip NUL */
     }
     if (flg & GZ_FCOMMENT) {
-        while (pos < foot && src[pos] != 0) pos++;
-        if (pos >= foot) { *err = "domain"; return NULL; }
+        while (pos < end && src[pos] != 0) pos++;
+        if (pos >= end) { *err = "domain"; return NULL; }
         pos++;
     }
     if (flg & GZ_FHCRC) {
-        if (pos + 2 > foot) { *err = "domain"; return NULL; }
+        if (pos + 2 > end) { *err = "domain"; return NULL; }
         uint32_t hcrc = (uint32_t)crc32_z(0L, src, pos);
         if ((hcrc & 0xffff) != ((uint32_t)src[pos] | ((uint32_t)src[pos + 1] << 8))) {
             *err = "domain"; return NULL;
         }
         pos += 2;
     }
-    if (pos > foot) { *err = "domain"; return NULL; }                   /* no deflate room */
-    uint32_t crc_expect = gz_rd32le(src + foot);
-    uint32_t isize = gz_rd32le(src + foot + 4);
-    if (isize > Q_GZ_MAX_OUTPUT) { *err = "limit"; return NULL; }       /* bomb guard */
-    uint8_t* out = (uint8_t*)malloc(isize ? isize : 1);                 /* malloc(0) guard */
-    if (!out) { *err = "wsfull"; return NULL; }
-    size_t out_sz = 0, used = 0;
-    /* Require: clean finish, exact declared output, and full input consumption
-     * (no junk / hidden second member). The fixed buffer bounds a lying ISIZE. */
-    if (gz_inflate(src + pos, foot - pos, -15, out, isize, &out_sz, &used, err, NULL) != 0) {
-        free(out); return NULL;
-    }
-    if (out_sz != isize || used != foot - pos) { free(out); *err = "domain"; return NULL; }
-    if ((uint32_t)crc32_z(0L, out, out_sz) != crc_expect) {
-        free(out); *err = "domain"; return NULL;
-    }
-    *out_len = out_sz;
-    *err = NULL;
-    return out;
+    if (pos >= end) { *err = "domain"; return NULL; }                  /* no deflate room */
+    return gz_inflate_grow(q_gz_raw_new(), src + pos, src_len - pos, Q_GZ_MAX_OUTPUT, 0, 1, out_len, err);
 }
 
 int q_gz_inflate_zlib_in(const uint8_t* src, size_t src_len,
@@ -244,10 +226,10 @@ void q_gz_raw_free(q_gz_raw_t* s) {
     free(s);
 }
 
-uint8_t* q_gz_inflate_coding(const uint8_t* src, size_t src_len, int coding, size_t cap,
-                             size_t* out_len, const char** err) {
-    int zlib = src_len >= 2 && (src[0] & 0x0f) == 8 && ((src[0] << 8) | src[1]) % 31 == 0;   /* RFC 1950 header */
-    q_gz_raw_t* z = coding == Q_GZ_GZIP ? q_gz_member_new() : gz_stream_new(zlib ? 15 : -15);
+/* z's stream from src into one malloc'd buffer of at most cap bytes, z freed.  `more`: a stream that ends before the
+ * input is followed by another gzip member; `cut`: the first stream's end, or the input's, ends the read. */
+static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
+                                size_t* out_len, const char** err) {
     size_t room = src_len < cap / 4 ? src_len * 4 + 64 : cap, at = 0, done = 0;
     if (room > cap) room = cap;
     uint8_t* out = z ? (uint8_t*)malloc(room ? room : 1) : NULL;
@@ -264,14 +246,25 @@ uint8_t* q_gz_inflate_coding(const uint8_t* src, size_t src_len, int coding, siz
         int rc = q_gz_raw_step(z, src + at, src_len - at, &used, out + done, room - done, &made);
         at += used; done += made;
         if (rc < 0) break;
-        if (rc == 1) {
-            if (at == src_len) { q_gz_raw_free(z); *out_len = done; *err = NULL; return out; }
-            if (coding != Q_GZ_GZIP || q_gz_raw_reset(z) != 0) break;
-        } else if (!used && !made && done < room) break;            /* the input ended inside a stream */
+        int stuck = rc == 0 && !used && !made && done < room;          /* the input ended inside a stream */
+        if (cut ? rc == 1 || stuck : rc == 1 && at == src_len) {
+            q_gz_raw_free(z);
+            *out_len = done;
+            *err = NULL;
+            return out;
+        }
+        if (stuck || (rc == 1 && (!more || q_gz_raw_reset(z) != 0))) break;
     }
     free(out);
     q_gz_raw_free(z);
     return NULL;
+}
+
+uint8_t* q_gz_inflate_coding(const uint8_t* src, size_t src_len, int coding, size_t cap,
+                             size_t* out_len, const char** err) {
+    int zlib = src_len >= 2 && (src[0] & 0x0f) == 8 && ((src[0] << 8) | src[1]) % 31 == 0;   /* RFC 1950 header */
+    q_gz_raw_t* z = coding == Q_GZ_GZIP ? q_gz_member_new() : gz_stream_new(zlib ? 15 : -15);
+    return gz_inflate_grow(z, src, src_len, cap, coding == Q_GZ_GZIP, 0, out_len, err);
 }
 
 uint32_t q_gz_crc32(uint32_t crc, const uint8_t* p, size_t n) { return (uint32_t)crc32_z(crc, p, n); }

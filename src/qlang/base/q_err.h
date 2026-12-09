@@ -39,6 +39,10 @@ ray_t* q_err(q_err_e e);
  * -> '.a.b): 'name-classed, full name as payload — untruncated on display. */
 ray_t* q_err_name(const char* p, size_t n);
 
+/* A file the OS refused, from errno: 'os-classed, its text '<path>. OS reports: <strerror>'.  `path` is the OS path,
+ * without the file symbol's colon. */
+ray_t* q_err_os(const char* path, size_t n);
+
 /* Classed error whose TEXT is `payload` (retained into the pending slot;
  * caller keeps its ref).  Charv for signal/name; QE_RETURN carries any value. */
 ray_t* q_err_signal(q_err_e e, ray_t* payload);

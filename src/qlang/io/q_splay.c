@@ -228,7 +228,7 @@ static void splay_vm_release(const splay_vm* r) { if (r->base) munmap(r->base, r
  * when the rewrite lands.  The rest maps after them. */
 static ray_t* splay_vm_mapfile(const char* path, size_t need, size_t head, splay_vm* r) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return q_err(QE_IO);
+    if (fd < 0) return q_err_os(path, strlen(path));
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < need) {
         close(fd);
@@ -470,13 +470,13 @@ static int splay_stamp_of(const char* path, splay_stamp* s) {
 }
 
 /* dir + column name as an owned NUL-terminated RAY_STR path. */
-static ray_t* splay_col_path(splay_ent* e, int64_t name) {
+static ray_t* splay_col_path(ray_t* dir, int64_t name) {
     ray_t* nm = ray_sym_str(name);                      /* borrowed */
     if (!nm) return NULL;
-    size_t dn = ray_str_len(e->dir), nn = ray_str_len(nm);
+    size_t dn = ray_str_len(dir), nn = ray_str_len(nm);
     char* buf = (char*)malloc(dn + nn + 1);
     if (!buf) return NULL;
-    memcpy(buf, ray_str_ptr(e->dir), dn);
+    memcpy(buf, ray_str_ptr(dir), dn);
     memcpy(buf + dn, ray_str_ptr(nm), nn);
     buf[dn + nn] = '\0';
     ray_t* s = ray_str(buf, dn + nn);
@@ -550,7 +550,7 @@ static int splay_fresh(splay_ent* e, const char* dotd) {
  * stats and probes the columns it maps and never the table's others (kdb reads only the columns a query names). */
 static ray_t* splay_col_ready(splay_ent* e, int64_t i) {
     splay_col* c = &e->cols[i];
-    ray_t* cp = splay_col_path(e, c->name);
+    ray_t* cp = splay_col_path(e->dir, c->name);
     if (!cp) return q_err(QE_OOM);
     ray_t* out = q_io_guard(ray_str_ptr(cp), ray_str_len(cp));     /* a column file may be a link out of the folder */
     if (out) { ray_release(cp); return out; }
@@ -803,7 +803,7 @@ static ray_t* splay_table(splay_ent* e, ray_t* ids, int64_t lo, int64_t cnt) {
         int64_t i = ids ? splay_col_find(e, ray_vec_get_sym_id(ids, c)) : c;
         if (i < 0) { ray_release(tbl); return NULL; }
         const q_wf_colhdr* h = &e->cols[i].h;
-        ray_t* cp = splay_col_path(e, e->cols[i].name);
+        ray_t* cp = splay_col_path(e->dir, e->cols[i].name);
         ray_t* col = cp ? splay_col_ready(e, i) : q_err(QE_OOM);
         if (!col && cnt >= 0) {
             if (rows < 0) rows = h->count;
@@ -832,8 +832,8 @@ static ray_t* splay_table(splay_ent* e, ray_t* ids, int64_t lo, int64_t cnt) {
 
 /* The deferred table (ref/flip-splayed.md: the flip of `cols!`:dir/`): a `()` per name and the coordinate in aux —
  * no file is open and nothing is mapped until q_splay_deferred_map.  `kind` says whether its directory answered when
- * it was made (DEFERRED: it must answer again, or the use is 'io) or never did (UNRESOLVED: it fails only when
- * queried). */
+ * it was made (DEFERRED: it must answer again, or the use is the OS refusal of a column file) or never did
+ * (UNRESOLVED: it fails only when queried). */
 static ray_t* splay_deferred(ray_t* cols, int64_t dirsym, uint8_t kind) {
     int64_t nc = q_count(cols);
     ray_t* tbl = ray_table_new(nc > 0 ? nc : 1);
@@ -891,7 +891,22 @@ ray_t* q_splay_deferred_map(ray_t* t, ray_t* want) {
     if (!q_splay_table_deferred(t)) return NULL;
     if (!splay_dir_sym_is(q_type_coord_sym(t))) return q_splay_named_map(t, want, NULL);
     ray_t* m = splay_deferred_table(t, want, 0, -1);
-    return m || q_type_coord_kind(t) != Q_COORD_SPLAY_DEFERRED ? m : q_err(QE_IO);
+    return m || q_type_coord_kind(t) != Q_COORD_SPLAY_DEFERRED ? m : q_splay_absent(t, want);
+}
+
+ray_t* q_splay_absent(ray_t* t, ray_t* want) {
+    ray_t* ids = splay_wanted(t, want);
+    if (RAY_IS_ERR(ids)) return ids;
+    ray_t* hs = ray_sym(q_type_coord_sym(t));
+    ray_t* dir = q_io_file_path(hs);
+    ray_t* col = dir && q_count(ids) ? splay_col_path(dir, ray_vec_get_sym_id(ids, 0)) : NULL;
+    struct stat st;
+    ray_t* e = col && stat(ray_str_ptr(col), &st) != 0 ? q_err_os(ray_str_ptr(col), ray_str_len(col)) : q_err(QE_IO);
+    if (col) ray_release(col);
+    if (dir) ray_release(dir);
+    ray_release(hs);
+    ray_release(ids);
+    return e;
 }
 
 /* A row read (`t 0`, `first t`, `` t[i;`c] ``, `n#t`): the owned PLAIN table of rows [lo, lo+n) of t's columns named

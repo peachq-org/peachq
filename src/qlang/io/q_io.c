@@ -46,6 +46,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #ifdef RAY_OS_WINDOWS
+#include <direct.h>         /* _rmdir — hdel of a folder, errno set */
 #include <io.h>             /* _get_osfhandle — the positional block read */
 #include <windows.h>
 #else
@@ -424,7 +425,7 @@ int q_io_open_locked(const char* path) {
         if (errno != EINVAL) break;              /* only a kernel without the first form tries the second */
     }
 #endif
-    if (!ok) { close(fd); return -1; }
+    if (!ok) { int e = errno; close(fd); errno = e; return -1; }
     return fd;
 }
 
@@ -438,7 +439,7 @@ ray_t* q_io_write_all(ray_t* pathstr, const void* bytes, size_t n) {
     if (q_s3_is(p, ray_str_len(pathstr)) || q_io_is_member(pathstr)) return q_err(QE_NYI);
     q_io_mkdir_parents(p, ray_str_len(pathstr));
     FILE* fp = q_io_fopen(p, "wb");
-    if (!fp) return q_err(QE_IO);
+    if (!fp) return q_err_os(p, ray_str_len(pathstr));
     int bad = q_io_fwrite(fp, bytes, n);
     fclose(fp);
     return bad ? q_err(QE_IO) : NULL;
@@ -466,7 +467,7 @@ static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
     if (refused) return refused;
     int fd = open(p, O_RDONLY | O_BINARY | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
-    if (fd < 0) return q_err(QE_IO);
+    if (fd < 0) return q_err_os(p, ray_str_len(pathstr));
     FILE* fp = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
     if (!fp) {
         close(fd);
@@ -491,7 +492,7 @@ static ray_t* io_local_size(ray_t* pathstr) {
     ray_t* refused = io_guard_str(pathstr);
     if (refused) return refused;
     int64_t n = io_stat_size(pathstr);
-    return n < 0 ? q_err(QE_IO) : ray_i64(n);
+    return n < 0 ? q_err_os(ray_str_ptr(pathstr), ray_str_len(pathstr)) : ray_i64(n);
 }
 
 /* Absent is determined POSITIVELY, never inferred from a failed listing: a directory we cannot open (EACCES) or that
@@ -1975,11 +1976,11 @@ ray_t* q_io_set(ray_t* x, ray_t* y) {
 
 #ifdef RAY_OS_WINDOWS
 /* msvcrt remove() only unlinks FILES; the rmdir half POSIX remove(3) dispatches
- * for free is RemoveDirectoryA, which likewise refuses a non-empty folder. */
+ * for free is _rmdir, which likewise refuses a non-empty folder and sets errno. */
 static int io_remove_any(const char* p) {
     DWORD a = GetFileAttributesA(p);
     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
-        return RemoveDirectoryA(p) ? 0 : -1;
+        return _rmdir(p);
     return remove(p);
 }
 #else
@@ -1989,7 +1990,7 @@ static int io_remove_any(const char* p) {
 /* q `hdel x` — ref/hdel.md.  Delete the file or (empty) folder named by the
  * file symbol `:path and return x.  POSIX remove() dispatches unlink/rmdir, so
  * a folder is removed only when empty (the doc's "folders only if empty").  A
- * missing path or non-empty folder surfaces 'io (the read0 ENOENT precedent).
+ * missing path or non-empty folder is the OS's refusal (q_err_os).
  * WRITES the filesystem, so q_io_locked refuses it.
  * A table coordinate (`:pq:duckdb:db:t/) drops that OBJECT through its provider. */
 ray_t* q_hdel_wrap(ray_t* x) {
@@ -2000,11 +2001,10 @@ ray_t* q_hdel_wrap(ray_t* x) {
     if (pr) return pr;
     ray_t* path = q_io_file_path(x);
     if (!path) return q_err(QE_TYPE);
-    int rc = io_remove_any(ray_str_ptr(path));  /* ray_str path is NUL-terminated */
+    ray_t* out = io_remove_any(ray_str_ptr(path)) ? q_err_os(ray_str_ptr(path), ray_str_len(path)) : x;
     ray_release(path);
-    if (rc != 0) return q_err(QE_IO);
-    ray_retain(x);
-    return x;
+    if (out == x) ray_retain(x);
+    return out;
 }
 
 /* ---- the tree delete behind .fs.rmtree ---------------------------------- */
