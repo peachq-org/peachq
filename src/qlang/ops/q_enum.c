@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_enum.c — THE enumeration home (kdb 20h; 2026-08-22 enum plan; decls: q_prim.h).
  * i64 positions are the stored truth (domain-NAME sym id at aux 8-15, the link_target
  * pattern); resolution is LAZY through the env as a GLOBAL read (ref/enumerate.md:

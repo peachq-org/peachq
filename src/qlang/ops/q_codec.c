@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_codec.c — the byte-codec verb bodies: md5 (-15!), .Q base64
  * (btoa/atob), SHA-1, and the .Q.c.gz seam wrapper.  Evicted from
  * q_builtins.c. */

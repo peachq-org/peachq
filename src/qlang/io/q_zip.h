@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_zip — a PKWARE zip archive (APPNOTE.TXT), read-only, over the byte reader, so over any transport.  The byte
  * core detects it (q_io.h) and hands over the archive's path, its stored size (< 0 = ask) and the entry's name,
  * matched exactly against the central directory (the first record of a repeated name wins).  An entry is stored or

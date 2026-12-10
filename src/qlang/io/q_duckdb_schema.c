@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb_schema — declared-type knowledge: the `_q_schema` descriptor sidecar,
  * the catalog data_type spellings, the CREATE TABLE DDL, append's schema check,
  * and the envelope's schema table (ADR 9a) in both directions — built where the

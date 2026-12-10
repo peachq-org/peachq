@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_fmt — the q-style value formatter (q_fmt.h); non-q shapes -> ray_fmt. */
 #include "qlang/q_count.h"
 #include "qlang/q_fmt.h"

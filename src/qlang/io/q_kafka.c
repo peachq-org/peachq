@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_kafka.c — the `.kafka.c.*` natives: the librdkafka clients behind a `:pq:kafka:` alias, a consumer and a
  * producer, each made on its first use.  The library is dlopen'd on first use (q_kafka_api.h is the whole surface):
  * PEACHQ_KAFKA_LIB, else $QHOME, beside `q`, then the system soname.  A client's queue writes one byte to a

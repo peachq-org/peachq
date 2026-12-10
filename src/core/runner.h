@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* runner.h — THE row-range task runner: rows cut into tasks of the runner's own slice size and run over the pool.
  *
  * What a task body keeps to: it is handed its task id and rows [start, end); it writes those rows and slot `task` of

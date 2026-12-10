@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_handles — see q_handles.h.  A compact grow-on-demand array of open-time
  * handle records, fd-keyed by linear scan (a process holds few handles; kdb's
  * own connection tables are small).  Register on hopen-file/fifo/stream/socket,

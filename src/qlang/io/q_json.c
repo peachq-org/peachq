@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_json — peachq's `.j` JSON namespace (ref/dotj.md).
  *
  * .j.j  serialize: hand-rolled recursive type-dispatch over ray_t -> compact

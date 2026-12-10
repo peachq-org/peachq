@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q-side error classes — see q_err.h.
  *
  * The bare-class ruling (no embedded message strings): q code raises errors

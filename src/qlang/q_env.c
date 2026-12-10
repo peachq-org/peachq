@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_env — q's K-tree as NESTED DICTS.  See q_env.h for the model.
  *
  * The two NAME-FACING verbs live here rather than in ops/: `key` and `set`

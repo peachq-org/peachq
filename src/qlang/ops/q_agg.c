@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_agg.c — running/weighted/covariance/moving-window aggregates (wave 5),
  * the list-arm sum wrapper, the first/last index-miss adapters, all/any and med's middle items
  *

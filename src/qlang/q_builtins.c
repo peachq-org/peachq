@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_builtins — register q's own builtins into q's env (q_env).  Rayfall's env
  * is a bootstrap-only kernel catalogue: capture_base and the registry snapshot
  * it here, then q never consults it. */

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 #include "core/pardbg.h"
 #include "core/numparse.h"
 #include <stdio.h>

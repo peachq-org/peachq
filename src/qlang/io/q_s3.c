@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_s3 — see q_s3.h.  Requests follow the S3 API reference (HeadObject, GetObject with Range, ListObjectsV2);
  * endpoint and addressing are as KX's objstor variables say. */
 #ifndef _POSIX_C_SOURCE

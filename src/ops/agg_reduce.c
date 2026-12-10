@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 #include "ops/agg_reduce.h"
 #include "ops/internal.h"
 #include "lang/internal.h"

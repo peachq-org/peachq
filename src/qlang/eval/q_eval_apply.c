@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_eval_apply — the apply module, THE one dispatch home (see q_eval.h).
  * Owns valence/rank, projections, composition, RAY_QFN carriers, the L1-L4
  * family lifts (manifest family column), kernel invocation and result

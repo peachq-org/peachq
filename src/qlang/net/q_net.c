@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_net — see q_net.h.  Behaviour pinned from qdocs ref/dotq.md
  * (clean room): .Q.addr returns the IPv4 as a host-order int, dotted-quad
  * input parses without DNS, unresolvable -> -1i; .Q.host maps an int address

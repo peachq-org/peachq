@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_exedir — see q_exedir.h.  One home, three primitives: /proc/self/exe on
  * Linux, _NSGetExecutablePath on macOS, GetModuleFileNameA on Windows.
  *

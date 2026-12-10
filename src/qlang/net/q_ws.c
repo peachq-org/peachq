@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_ws — see q_ws.h.  Behaviour pinned from qdocs kb/websockets.md +
  * ref/dotz.md (clean room); doc-unpinned choices recorded in the PR Decisions. */
 #ifndef _POSIX_C_SOURCE

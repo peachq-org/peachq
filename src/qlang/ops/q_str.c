@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_str.c — the q string-verb bodies: string / upper / lower / trim
  * family (env-bound in q_builtins_register) + the search trio like / ss /
  * ssr (manifest wraps) + the shared line-splitter q_str_split_lines.

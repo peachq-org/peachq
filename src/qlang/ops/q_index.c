@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_index — the one-code-path index/amend family (contract in q_index.h). */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_index.h"

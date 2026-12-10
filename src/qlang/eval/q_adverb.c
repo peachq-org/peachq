@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_adverb — the native adverb engine (split from the apply module 2026-07-30):
  * the Scan/Over accumulators (ref/accumulators.md) and the maps — Each, Each
  * Left/Right, Each Prior, Case (ref/maps.md) — plus manifest monomorphization

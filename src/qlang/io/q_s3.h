@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_s3 — the s3:// (s3a://, s3n://) transport of the byte core: an object's size, a ranged read of it and the
  * listing under a prefix, over our HTTP client and signed with SigV4 when credentials are configured (anonymous
  * otherwise).  `s3://bucket/key`; each config is a dict keyed by the AWS/KX environment variable names, scoped by path

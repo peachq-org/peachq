@@ -289,6 +289,18 @@
   mk:{[s;n] $[not s;"-";n;"*";" "]}'[t`supported;t`new];
   {[w;c;m;y;o] (w$c)," / ",(11$m,string y),o}[max count each calls]'[calls;mk;t`syscmd;t`what]}
 
+.help.i.license:{[]
+  ("peachq is licensed under the Business Source License 1.1";
+   "  https://mariadb.com/bsl11/";
+   "Licensor:     TimeStored Ltd";
+   "Change Date:  two years from the date this version is published";
+   "Free:     anyone may copy, modify and redistribute peachq and use it for";
+   "          anything other than production; an individual may also use it in";
+   "          production for their own personal purposes.";
+   "License:  production use by or for a company or other organisation needs a";
+   "          commercial license: https://peachq.org/license";
+   "Full terms: the LICENSE file shipped with peachq.")}
+
 / `q -h`: the command-line page from this file alone - the builtin help db is
 / never loaded for it, so it answers at boot speed.
 .help.usage:{[]
@@ -397,7 +409,7 @@
 / webtopic is the NEAREST ONLINE topic, and ` where none is close enough.  A URL
 / is NEVER built from a page name: our names are ours (`types` is the site's
 / `datatypes`, and `?types` used to point at a 404).  No mapping, no pointer.
-.help.i.pages:([page:`started`.z`.Q`.h`.j`adverbs`syscmds`cmdline`types`math`joins`strings`temporal`table`ffi`duckdb`handles`loaders]
+.help.i.pages:([page:`started`.z`.Q`.h`.j`adverbs`syscmds`cmdline`types`math`joins`strings`temporal`table`ffi`duckdb`handles`loaders`license]
  summary:(
   "";
   "session and environment callbacks";
@@ -413,8 +425,9 @@
   "text: search, case, trim, split";
   "dates, times and calendar arithmetic";
   "tables and the qsql verbs: \\?tables is the keyword";
-  "";"";"";"");
- webtopic:``dotz`dotq`doth`dotj`iterators`syscmds`cmdline`datatypes`math`joins``datatypes`qsql````;
+  "";"";"";"";
+  "the terms peachq ships under");
+ webtopic:``dotz`dotq`doth`dotj`iterators`syscmds`cmdline`datatypes`math`joins``datatypes`qsql`````;
  blurb:(
   ();();();();();
   ("an iterator modifies a verb: each item, each pair, each left, each right";"/ folds to one value, \\ keeps every step");
@@ -430,7 +443,7 @@
   ("a string is a char vector, so every list verb works on it";"peachq adds a python-shaped text namespace: \\?.str");
   ("temporal types are numbers: add a long to a date, subtract two timestamps";"\\?types has the literals, the nulls and the infinities");
   ("a table is a flipped dictionary of equal-length named columns";"the functional forms of select and update are ?[t;..] and ![t;..]");
-  ();();();());
+  ();();();();());
  members:(
   `$();`$();`$();`$();`$();
   (`each`peach`over`scan`prior),`$("'";"':";"/:";"\\:";"/";"\\");
@@ -442,7 +455,7 @@
   (`like`lower`upper`trim`ltrim`rtrim`ss`ssr`string`vs`sv`md5),`$("$";"0:");
   (`gtime`ltime`xbar`.Q.addmonths`.z.p`.z.P`.z.d`.z.D`.z.t`.z.T`.z.z`.z.Z),`$("\\W";"\\z");
   `select`exec`update`delete`from`fby`cols`keys`xcol`xcols`xkey`xasc`xdesc`xgroup`ungroup`meta`tables`insert`upsert`csv`fkeys`flip`key`.Q.en`.Q.id;
-  `$();`$();`$();`$()))
+  `$();`$();`$();`$();`$()))
 
 / both spellings answer; one page renders.
 .help.i.alias:`iterators`tutorial!`adverbs`started
@@ -498,6 +511,7 @@
     1_raze {(enlist""),"\n" vs .help.i.rstrip .Q.s x}each
       (select from .help.types where n<20;select n,name,literal from .help.types where n>19);
     p~`cmdline;.help.i.cmdlines[];
+    p~`license;.help.i.license[];
     .help.i.memlines .help.i.pagemem p];
   r:("  ",/:b),($[(count b)and count m;enlist"";()]),.help.i.rstrip each"  ",/:m;
   w:$[p in .help.i.pagenames;.help.i.pages[p;`webtopic];`];

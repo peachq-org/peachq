@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_dbg — backtraces + the q)) debugger (basics/debug.md).  The walker keeps a
  * live per-thread lambda-frame list; the first apply/lambda seam to observe an
  * error SNAPSHOTS it (mode-2 display, .Q.trp/.Q.sbt, .z.ex/.z.ey) and — under

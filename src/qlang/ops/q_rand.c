@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_rand.c — the `?` roll / deal / permute / generate domain, drawing from
  * the ONE rng owner (core/rand.h), so `\S` reproduces every arm alike.
  *

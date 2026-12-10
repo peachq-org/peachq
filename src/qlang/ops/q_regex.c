@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_regex — the RE2 verb surface: the `.regexp.c.*` natives `.regexp` is written over.
  *
  * Regex verbs join the STRING-BOUNDARY exception catalogue beside like/ss/ssr

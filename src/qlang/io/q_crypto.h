@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_crypto — bind the `.crypto.c.*` natives (digests, HMAC, random bytes over the platform's OpenSSL).
  * Called by `.pq.load_natives`. */
 #ifndef QLANG_IO_Q_CRYPTO_H

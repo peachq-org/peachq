@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_openssl — see q_openssl.h.  The soname tables and the first-that-opens walk, once the TLS unit's own;
  * RTLD_GLOBAL as it always was, so q_dl_open's RTLD_NODELETE path is not the one used here. */
 #include "qlang/q_count.h"

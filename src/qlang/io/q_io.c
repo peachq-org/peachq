@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_io.c — THE byte core (q_io.h) and the verbs sitting directly on it:
  * hsym, read0, read1, hdel.  Oracle: ref/read0.md, ref/read1.md, ref/hsym.md,
  * ref/hdel.md, kb/file-compression.md (CLEAN ROOM).  `0:` File Text builds on

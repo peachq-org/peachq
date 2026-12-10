@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_mount — see q_mount.h.  Binds ride q_env_set (the one global-set home, so views and
  * `.z.vs` see them), under an ABSOLUTE sym so a later `\cd` cannot orphan the mapping. */
 #define _GNU_SOURCE            /* strdup */

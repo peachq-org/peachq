@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_calendar.c — the q calendar home: date/time arithmetic shared by the
  * literal scanner (q_parse), q_fmt display and the cast/Tok paths.  Pure
  * value functions; contracts in q_calendar.h (castcal split, 2026-07-22). */

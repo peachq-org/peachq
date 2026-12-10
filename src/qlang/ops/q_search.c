@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_search.c — the SEARCH family: query a value against a REFERENCE and
  * report where it stands, without building a new collection.  `within` (in
  * the bounds?), `in` (a member?), `?` find (at which position?), `bin`/`binr`

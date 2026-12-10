@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* iocp_win.c — peachq-owned Windows IOCP backend for the ray_poll_* interface.
  *
  * Replaces the frozen ~60-line stub `src/core/iocp.c` (whose Windows object is

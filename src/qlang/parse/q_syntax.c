@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_syntax — the tolerant syntax tree behind `.pq.syntax`.  Statements are q_ctx's (the walk `\l` runs), tokens are
  * the strict scanner's, and the tree is only brackets and `;` slots, so it recovers at every closer and every
  * statement.  A statement it finds well-formed is parsed again by q_parse_at, whose refusal is an error row, so the

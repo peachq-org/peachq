@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_insert.c — the two by-reference verbs over the table family's shape
  * law (q_table_rows_normalize / q_table_append, q_table.c): `insert`
  * (column-major, name-only, index-returning) and `upsert`, which is a

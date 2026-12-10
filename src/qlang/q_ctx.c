@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_ctx — see q_ctx.h.  The engine context: the statement seam every door
  * shares, and the process state that outlives whichever door set it.  Split out
  * of q_repl.c (2026-08-02) — ops/ needed `\l`, and reaching into repl/ for it

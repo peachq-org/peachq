@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_sort.c — the q grade family: iasc/idesc over vectors, general lists,
  * dicts, tables and keyed tables, plus xbar bucketing.  Holds THE ordering law
  * (ord_cmp) for the values the radix kernel has no key for.

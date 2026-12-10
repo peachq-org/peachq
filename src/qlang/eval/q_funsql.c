@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_funsql — functional qSQL (basics/funsql.md, basics/qsql.md).  The
  * implementation IS the equivalence laws of the 2026-07-28 wave plan: phrases
  * run through q_eval under one NON-barrier column scope; Where is successive

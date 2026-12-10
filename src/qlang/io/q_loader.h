@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_loader — the TARGET seam .csv.read and .j.read share, and the one decompress step their bytes pass.
  *
  * A target is TWO things, and a caller uses both.  As a SCHEMA ORACLE an existing symbol target

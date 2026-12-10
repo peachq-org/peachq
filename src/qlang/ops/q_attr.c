@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_attr.c — column attributes (`` `s#`u#`g#`p# ``): the q surface over the
  * engine's built accelerator-index family (.attr.*).
  *

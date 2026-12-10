@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_parse_internal.h — INTERNAL shared surface for the q_parse.c split (2026-07-14).
  * These symbols were file-local statics before the file split; they are
  * exported ONLY so the sibling .c files of the split can keep calling them.

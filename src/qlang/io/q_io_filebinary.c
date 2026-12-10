@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_io_filebinary.c — the q `1:` File Binary surface: Read Binary and the
  * plain Save Binary.  Oracle: ref/file-binary.md (CLEAN ROOM).  A second front
  * door on the byte core (io/q_io.h), not a second file layer: every file form

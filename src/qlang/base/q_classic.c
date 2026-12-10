@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 #include "qlang/q_count.h"
 #include "qlang/base/q_classic.h"
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_registry_internal.h — INTERNAL shared surface of the q_registry.c split
  * (2026-07-14).  These symbols were file-local statics in the monolith; they
  * are exported ONLY so the sibling .c files of the split can keep calling

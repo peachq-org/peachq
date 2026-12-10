@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_math.c — atomic unary/dyadic math (libm family, xexp/xlog), comparison
  * wrappers (= <> & not), neg/null, and the float-matrix verbs (mmu/inv/lsq)
  *

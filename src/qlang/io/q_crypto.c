@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_crypto.c — the `.crypto.c.*` natives: digests, HMAC and random bytes from the platform's OpenSSL (libcrypto
  * through q_openssl, never linked), answering what DuckDB's crypto extension answers for the same name and bytes;
  * ALGOS below is its name map, the output law is in .crypto. */

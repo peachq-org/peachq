@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_takedrop.c — `#` and `_`: take, reshape, drop, cut, rotate.  One arm per
  * section of ref/take.md / ref/drop.md / ref/cut.md ("count x gives the number
  * of dimensions"); every arm GENERATES INDICES and lets q_index gather. */

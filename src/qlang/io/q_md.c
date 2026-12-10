@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_md — Markdown as q values.  md4c (third_party/md4c) does all of the parsing and the HTML rendering; this file
  * only adapts its callbacks: .md.c.parse folds the block events into one row per block, .md.c.html collects
  * md4c-html's XHTML.  A markdown table's val is its cells as strings, rows of them header first, which `.md`

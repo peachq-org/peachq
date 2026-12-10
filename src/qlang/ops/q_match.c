@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_match.c — the single C home for the `~` verb (match).  Split from q_math.c
  * (2026-09-22): the glyph's monadic `not` stays there.  Entry points
  * q_match_rec (the C predicate), q_match_exact (its tolerance-free flavour, Find's) and q_match_wrap (the verb) are

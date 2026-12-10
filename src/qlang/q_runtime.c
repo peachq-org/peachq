@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_runtime — the single q environment factory: a rayforce runtime plus q's
  * own builtin bindings.  Every q entry point (binary, doctest, tests) creates
  * its runtime through here so `parse` (and future q verbs) resolve uniformly.

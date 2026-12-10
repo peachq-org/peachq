@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_type — the type-axis home (contract: q_type.h): the q-side lane accessors,
  * the type-number / null axes, and the tag<->name vocabulary. Relocated out of
  * the frozen base header (lane extensions) and out of q_builtins/q_dollar/

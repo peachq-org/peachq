@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_sys — see q_sys.h.  The unified `\`-command dispatcher: one line pre-parse
  * (command token / `:n` repeat suffix / first-arg token / whole argument
  * region) feeding a SWITCH on the command char, each case calling its handler

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_splay — the mapped splayed-table authority (kb/splayed-tables.md:254: loading maps, it does not read).
  * The lifetime law (a deferred table, a map per use, the lanes) and each entry's contract are stated in q_splay.c.
  * The per-runtime registry here backs only what the files must be probed for: validated headers and the domain,

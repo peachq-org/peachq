@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_vecop.c — the typed elementwise loops behind q_vecop.h.
  *
  * Three lanes carry every numeric pair this file admits: BYTE (the 1-byte tags, whose

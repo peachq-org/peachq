@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_conn — see q_conn.h.  Sockets come ONLY from the IPC walk (the liveness
  * authority — a stale q_handles socket record can never resurrect a dead
  * connection); q_handles enriches outbound sockets (user, redacted addr) and
