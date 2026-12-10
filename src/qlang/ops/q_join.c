@@ -927,8 +927,8 @@ static int8_t qj_time_type(ray_t* col) {
 }
 
 /* per-t1-row match index into t2 (or -1), via the engine's asof match: an owned
- * I64 vector of n1 entries, or NULL with *err set. */
-static ray_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, ray_t** err) {
+ * I64 vector of n1 entries, or NULL with *err set.  fwd: binr's row, not bin's. */
+static ray_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, int fwd, ray_t** err) {
     *err = NULL;
     int64_t nk = q_count(keys);
     if (nk > 0) {
@@ -947,11 +947,24 @@ static ray_t* qj_aj_map(ray_t* keys, ray_t* t1, ray_t* t2, ray_t** err) {
     if (*err) return NULL;
     int64_t syms[256];
     for (int64_t i = 0; i < nk; i++) syms[i] = ((ray_t**)ray_data(keys))[i]->i64;
-    ray_t* res = ray_asof_rows(kt[0], kt[1], syms, (uint8_t)(nk - 1), syms[nk - 1]);
+    ray_t* res = ray_asof_rows(kt[0], kt[1], syms, (uint8_t)(nk - 1), syms[nk - 1], fwd);
     ray_release(kt[0]);
     ray_release(kt[1]);
     if (!res || RAY_IS_ERR(res)) { *err = res ? res : q_err(QE_TYPE); return NULL; }
     return res;
+}
+
+ray_t* q_join_asof_rows(ray_t* x, ray_t* const* pc, int fwd) {
+    int64_t k = ray_table_ncols(x);
+    ray_t* names = q_cols_fn(x), *err = NULL;
+    if (RAY_IS_ERR(names)) return names;
+    ray_t* keys = qj_norm_keys(names), *p = ray_table_new(k);
+    ray_release(names);
+    for (int64_t j = 0; j < k && !RAY_IS_ERR(p); j++) p = ray_table_add_col(p, ray_table_col_name(x, j), pc[j]);
+    ray_t* r = RAY_IS_ERR(p) ? p : keys ? qj_aj_map(keys, p, x, fwd, &err) : q_err(QE_WSFULL);
+    if (keys) ray_release(keys);
+    if (r != p) ray_release(p);
+    return r ? r : err;
 }
 
 /* aj family core.  t0mode: result time column (the LAST key) is t2's actual
@@ -968,7 +981,7 @@ static ray_t* qj_aj_core(ray_t* c, ray_t* t1, ray_t* t2, int t0mode, int fill) {
     ray_t** ke = (ray_t**)ray_data(keys);
     int64_t time_sym = ke[q_count(keys) - 1]->i64;
     ray_t* err;
-    ray_t* mv = qj_aj_map(keys, t1, t2, &err);
+    ray_t* mv = qj_aj_map(keys, t1, t2, 0, &err);
     if (!mv) { ray_release(keys); return err; }
     const int64_t* map = (const int64_t*)ray_data(mv);
     int64_t n1 = q_count(t1);
@@ -1100,7 +1113,7 @@ ray_t* q_asof_wrap(ray_t* t, ray_t* d) {
     ray_t* keys = qj_key_syms(d);
     if (!keys || RAY_IS_ERR(keys)) return keys ? keys : q_err(QE_TYPE);
     ray_t* err;
-    ray_t* mv = qj_aj_map(keys, d, t, &err);               /* LEFT = d, RIGHT = t */
+    ray_t* mv = qj_aj_map(keys, d, t, 0, &err);            /* LEFT = d, RIGHT = t */
     if (!mv) { ray_release(keys); return err; }
     const int64_t* map = (const int64_t*)ray_data(mv);
     int64_t nd = q_count(d);

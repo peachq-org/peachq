@@ -546,10 +546,43 @@ static int64_t bin_probe(ray_t* x, const int64_t* sel, int64_t n, ray_t* y,
     return r;
 }
 
+/* A simple vector x searched straight off its storage, y an item or a vector of its own type: 1 when the lane
+ * serves the pair. */
+static int bin_lane(ray_t* x, ray_t* y) {
+    if (!ray_is_vec(x) || (y->type != x->type && y->type != -x->type)) return 0;
+    switch (x->type) {
+    case RAY_BOOL: RAY_BYTE_CASES: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
+    RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: case RAY_SYM: case RAY_GUID:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* A lane of floats: its nulls are NaNs, and `<` orders it within tolerance. */
+static int bin_float_lane(int8_t t) { return q_type_is_float_tag(t) || RAY_IS_TEMPORALF(t); }
+
+/* Table bin and aj share one grouped search (docs/types-architecture.md).  The engine's serves a table whose every
+ * column is a simple vector under a probe vector of its own type, one item a probe row (bin_lane), with no null in
+ * a leading column (the engine matches no null key, bin_rows matches them), and whose last is no guid, which the
+ * engine cannot order, nor a float lane, which it orders exactly where bin_rows' `<` is tolerant.  A column name
+ * held twice cannot be asked for by name; a lone column has no classes to find, and a few probe rows stay with the
+ * row Find's scan: both cost bin_rows a probe where the engine's search costs a pass over x. */
+static int bin_asof_serves(ray_t* x, ray_t* const* pc, int64_t k, int64_t m) {
+    int ok = m > FIND_SCAN_NEEDLES && k > 1 && k <= 256;
+    for (int64_t j = 0; ok && j < k; j++) {
+        ray_t* c = ray_table_get_col_idx(x, j);
+        ok = q_table_col_index(x, ray_table_col_name(x, j)) == j && bin_lane(c, pc[j]) && pc[j]->len == m
+          && (j < k - 1 ? !((c->attrs | pc[j]->attrs) & RAY_ATTR_HAS_NULLS) : c->type != RAY_GUID && !bin_float_lane(c->type));
+    }
+    return ok;
+}
+
 /* `t bin row` — bin.md Tables: the LAST row of x whose leading k-1 values MATCH the probe's and whose last value
  * does not exceed it; `0N` when no row matches the leading columns, or none within them is low enough.  The
  * equivalence classes come from the row Find over the leading columns (one pass for a run of probes); ORDER on the
- * last column stays a binary search over each class's positions, within which bin.md requires that column sorted. */
+ * last column stays a binary search over each class's positions, within which bin.md requires that column sorted.
+ * This is the general search, for the columns the engine's does not serve (bin_asof_serves). */
 static ray_t* bin_rows(ray_t* x, ray_t* y, int right) {
     int64_t k = ray_table_ncols(x), n = q_count(x);
     if (k <= 0 || !y) return q_err(QE_TYPE);
@@ -563,8 +596,9 @@ static ray_t* bin_rows(ray_t* x, ray_t* y, int right) {
     err = row_domain(x, dc, pc, k - 1);
     ray_t* last = ray_table_get_col_idx(x, k - 1);
     /* bin keeps the kernel's cell compare: the owner ruled Find's sameness, not bin's (a question on #1124) */
-    ray_t* cls = err || k == 1 ? NULL : ray_find_rows_class_fn(dc, pc, k - 1, m, atom_eq);   /* no leading columns: one class */
-    ray_t* out = cls && RAY_IS_ERR(cls) ? cls : ray_vec_new(RAY_I64, m > 0 ? m : 1);
+    int asof = !err && bin_asof_serves(x, pc, k, m);
+    ray_t* cls = err || asof || k == 1 ? NULL : ray_find_rows_class_fn(dc, pc, k - 1, m, atom_eq);   /* no leading columns: one class */
+    ray_t* out = asof ? q_join_asof_rows(x, pc, right) : cls && RAY_IS_ERR(cls) ? cls : ray_vec_new(RAY_I64, m > 0 ? m : 1);
     if (RAY_IS_ERR(out)) {                            /* the kernel's own error, propagated unmodified */
         for (int64_t j = 0; j < 2 * k; j++) if (pc[j]) ray_release(pc[j]);
         free(pc);
@@ -572,7 +606,11 @@ static ray_t* bin_rows(ray_t* x, ray_t* y, int right) {
         return out;
     }
     out->len = m;
-    for (int64_t i = 0; i < m && !err; i++) {
+    for (int64_t i = 0; asof && i < m; i++) {            /* the engine's miss is -1 */
+        int64_t* od = (int64_t*)ray_data(out);
+        if (od[i] < 0) { od[i] = NULL_I64; out->attrs |= RAY_ATTR_HAS_NULLS; }
+    }
+    for (int64_t i = 0; i < m && !err && !asof; i++) {
         ray_t* sel = cls ? ((ray_t**)ray_data(cls))[i] : NULL;                       /* borrowed */
         int64_t cn = sel ? q_count(sel) : n;
         const int64_t* sd = sel ? (const int64_t*)ray_data(sel) : NULL;
@@ -590,19 +628,6 @@ static ray_t* bin_rows(ray_t* x, ray_t* y, int right) {
     if (cls) ray_release(cls);
     if (err) { ray_release(out); return q_err(QE_TYPE); }
     return row_answer(out, rec);
-}
-
-/* A simple vector x searched straight off its storage, y an item or a vector of its own type: 1 when the lane
- * serves the pair. */
-static int bin_lane(ray_t* x, ray_t* y) {
-    if (!ray_is_vec(x) || (y->type != x->type && y->type != -x->type)) return 0;
-    switch (x->type) {
-    case RAY_BOOL: RAY_BYTE_CASES: case RAY_I16: case RAY_I32: case RAY_I64: case RAY_F32: case RAY_F64:
-    RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES: RAY_TEMPORALF_CASES: case RAY_SYM: case RAY_GUID:
-        return 1;
-    default:
-        return 0;
-    }
 }
 
 static int bin_isnan(ray_t* v, int64_t i) {
@@ -623,7 +648,7 @@ static int64_t bin_lane_probe(ray_t* x, int64_t n, int64_t nn, ray_t* y, int64_t
 static ray_t* bin_lane_search(ray_t* x, ray_t* y, int right) {
     int64_t n = x->len, nn = -1, lo = 0, hi = n;
     int err = 0;
-    if (x->type == RAY_F32 || x->type == RAY_F64 || RAY_IS_TEMPORALF(x->type)) {
+    if (bin_float_lane(x->type)) {
         while (lo < hi) { int64_t mid = lo + (hi - lo) / 2; if (bin_isnan(x, mid)) lo = mid + 1; else hi = mid; }
         nn = lo;
     }

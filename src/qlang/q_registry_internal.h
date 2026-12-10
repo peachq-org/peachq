@@ -117,6 +117,10 @@ ray_t* q_in_wrap(ray_t* x, ray_t* y);
  * `except` share; x a typed vector or atom other than STR, y any value (a general list is admitted item by item). */
 int q_search_admits(ray_t* x, ray_t* y);
 ray_t* q_bin_wrap(ray_t* x, ray_t* y);
+/* Table bin on aj's grouped search: per row of the probe columns pc (one vector per column of table x, in x's
+ * order, each of its column's type) the row of x bin answers, binr's under fwd, -1 for none.  Owned I64 vector or
+ * owned error. */
+ray_t* q_join_asof_rows(ray_t* x, ray_t* const* pc, int fwd);
 ray_t* q_binr_wrap(ray_t* x, ray_t* y);
 
 /* ---- defined in ops/q_time.c ---- */
