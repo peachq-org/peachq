@@ -1110,18 +1110,60 @@ static bool use_sorted_lookup(ray_t* col) {
     return ray_attr_is_sorted(col) && (col->type != RAY_SYM || col->len >= 512);
 }
 
-/* A sorted batch is worth probing while the number of searches is small
- * relative to a full pass. Keep the scalar span's exact eligibility rules. */
+static int sorted_bounds_run(ray_t* vec, ray_t* keys, int64_t j0, int64_t m, int64_t first, int upper, int64_t* out);
+
+/* The integer lanes by the batch lower bound, a block of keys at a time so the item a key lands on is still in
+ * cache when it is compared: a hit where that item holds the key's own bytes.  The first key asks ray_sorted_span
+ * whether the lane applies.  False, with nothing written, where it does not or the batch has no lane (sym, guid). */
+static bool sorted_probe_batch(ray_t* col, ray_t* keys, ray_t* result) {
+    enum { BLOCK = 4096 };
+    int64_t lo[BLOCK], a, b, n = col->len, m = keys->len;
+    int alloc = 0;
+    ray_t* k0 = collection_elem(keys, 0, &alloc);
+    bool ok = !RAY_IS_ERR(k0) && ray_sorted_span(col, k0, NULL, &a, &b);
+    if (alloc && RAY_IS_ERR(k0)) ray_error_free(k0);
+    else if (alloc) ray_release(k0);
+    int64_t* out = result->type == RAY_I64 ? (int64_t*)ray_data(result) : NULL;
+    bool* members = out ? NULL : (bool*)ray_data(result);
+    const char* p = (const char*)ray_data(col), *q = (const char*)ray_data(keys);
+    size_t w = col_esz(col);
+    bool missing = false;
+    for (int64_t j = 0; ok && j < m; j += BLOCK) {
+        int64_t mb = m - j < BLOCK ? m - j : BLOCK;
+        ok = sorted_bounds_run(col, keys, j, mb, 0, 0, lo) != 0;
+        for (int64_t i = 0; ok && i < mb; i++) {
+            bool hit = lo[i] < n && memcmp(p + lo[i] * w, q + (j + i) * w, w) == 0;
+            if (out) out[j + i] = hit ? lo[i] : NULL_I64;
+            else members[j + i] = hit;
+            missing |= !hit;
+        }
+    }
+    if (ok && out && missing) result->attrs |= RAY_ATTR_HAS_NULLS;
+    return ok;
+}
+
+/* The cost rule of a search in a sorted list.  The batch (sorted_probe_batch) costs a binary search a key, or a
+ * short gallop where the keys are sorted too: it is taken while the keys are at most SORTED_BATCH_SHARE of the
+ * list, and at any count when the keys carry s#.  Past that the hash's one pass over the list is cheaper, and the
+ * caller takes it.  The per-key span serves what the batch does not while the keys are few.  Keep the scalar span's
+ * exact eligibility rules. */
+#define SORTED_BATCH_SHARE 16
 static bool sorted_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
-    if (!use_sorted_lookup(col) || col->type != keys->type ||
-        keys->len > col->len / 32 || (keys->attrs & RAY_ATTR_HAS_NULLS))
+    if (!use_sorted_lookup(col) || col->type != keys->type || (keys->attrs & RAY_ATTR_HAS_NULLS))
         return false;
 
     /* Float append can retain the marker across a tolerant inversion. Keep
      * large exact Find batches on their existing hash path for these types. */
-    if (result->type == RAY_I64 && keys->len > FIND_SCAN_NEEDLES &&
-        (col->type == RAY_F32 || col->type == RAY_F64 || col->type == RAY_DATETIME))
-        return false;
+    bool floats = col->type == RAY_F32 || col->type == RAY_F64 || col->type == RAY_DATETIME;
+    if (result->type == RAY_I64 && keys->len > FIND_SCAN_NEEDLES && floats) return false;
+
+    /* Find's 256-entry table answers a one-byte lane in one pass: nothing beats it */
+    bool table = result->type == RAY_I64 && (col->type == RAY_BOOL || ray_is_bytelike(col->type));
+    if (!floats && !table && col->len >= 64 && keys->len >= 1024 &&
+        (keys->len <= col->len / SORTED_BATCH_SHARE || ray_attr_is_sorted(keys)) &&
+        sorted_probe_batch(col, keys, result))
+        return true;
+    if (keys->len > col->len / 32) return false;
 
     int64_t* out = result->type == RAY_I64 ? (int64_t*)ray_data(result) : NULL;
     bool* members = out ? NULL : (bool*)ray_data(result);
