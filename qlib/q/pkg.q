@@ -111,7 +111,7 @@ startMs:60000;
 / marks the port file whole, as plain q has no rename.  The script's .z.po/.z.pc are wrapped once it has loaded:
 / the first connection is the parent's, and only its close ends the child, so a server's clients come and go.
 i.boot:("{[dir;script;cwd] f:{hsym `$x,\"/\",y}[dir];";
-    " system \"1 \",1_string f\"out.txt\"; system \"2 \",1_string f\"err.txt\";";
+    " h:system \"cd\"; system \"cd \",dir; system \"1 out.txt\"; system \"2 err.txt\"; system \"cd \",h;";
     " if[0=system \"p\"; system \"p 0W\"];";
     " f[\"port.txt\"] 0: (string system \"p\"; string .z.i; \"ready\");";
     " if[count cwd; system \"cd \",cwd];";
@@ -166,12 +166,13 @@ i.withEnv:{[env;f;x] k:key env; old:getenv each k;
 /   exited, or did not answer within startMs, with its last 3 stderr and stdout lines and its temp dir, kept
 start:{[script;args] o:(`args`env`cwd!(();()!();"")),$[99h=type args; args; enlist[`args]!enlist args];
     dir:hsym `$.fs.mkdtemp[];
-    / `\1` and `\2` take one token, and sh and cmd read the rest even inside quotes
-    if[any (1_string dir) in " \"$`\\%"; .pkg.i.rm dir; '"start: the temp dir cannot be named on a command line: ",1_string dir];
+    / `\1` and `\2` take one token, so the boot names its files from inside its dir; cmd expands % even inside quotes
+    boot:@[.fs.quote; 1_string .pkg.i.file[dir;"boot.q"];
+        {[d;e] .pkg.i.rm d; '"start: the temp dir cannot be named on a command line: ",1_string d}[dir]];
     .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
         .pkg.i.lit[$[(::)~script; ""; .pkg.i.abs .pkg.i.text script]],";",
         .pkg.i.lit[$[count o`cwd; .pkg.i.abs .pkg.i.text o`cwd; ""]],"];";
-    @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; 1_string .pkg.i.file[dir;"boot.q"]),o`args;
+    @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; boot),o`args;
         {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
