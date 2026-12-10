@@ -1033,13 +1033,15 @@ static ray_t* attach_hash(ray_t** vp, bool keyset, bool verify_unique, ray_cell_
     ray_t* v = vp ? *vp : NULL;
     ray_t* invalid = check_attach_type(v, "hash", eq ? RAY_LIST : RAY_GUID);
     if (invalid) return invalid;
-    if (eq && (v->type != RAY_LIST || ray_items_have_enum(v, 0)))
-        return ray_error("type", "items: a general list free of enumerations");
+    if (eq && v->type != RAY_LIST) return ray_error("type", "items: a general list");
+    bool enums = eq && ray_items_have_enum(v, 0);
+    if (enums && !keyset) return ray_error("type", "items: a unique list free of enumerations");
 
     int64_t n = v->len;
     ray_t* idx = ray_index_alloc(eq ? RAY_IDX_ITEMS : RAY_IDX_HASH, v->type, n);
     if (!idx || RAY_IS_ERR(idx)) return idx ? idx : ray_error("oom", NULL);
     ray_index_payload(idx)->u.hash.eq = eq;
+    ray_index_payload(idx)->u.hash.enums = enums;
     ray_t* e = hash_build(v, n, n, ray_index_payload(idx), keyset, verify_unique);
     if (e) { ray_release(idx); return e; }
     /* Verify and allocate before replacing the parent's current index. */
@@ -1057,9 +1059,13 @@ ray_t* ray_index_attach_items(ray_t** vp, bool keyset, bool verify, ray_cell_eq_
 #define HASH_LOAD_MAX_PCT 70
 
 /* Rows [from, len) of v go into the hash, each probed first: a miss joins the first list, a hit under the UNIQUE
- * marker is the duplicate.  1 extended, 0 a duplicate, -1 OOM or a new item the ITEMS kind cannot key. */
+ * marker is the duplicate.  1 extended, 0 a duplicate, -1 OOM. */
 static int hash_extend(ray_index_t* ix, ray_t* v, int64_t from) {
-    if (!own_child(&ix->u.hash.table) || (v->type == RAY_LIST && ray_items_have_enum(v, from))) return -1;
+    if (!own_child(&ix->u.hash.table)) return -1;
+    if (v->type == RAY_LIST && ray_items_have_enum(v, from)) {
+        if (ix->markers & RAY_MARK_UNIQUE) return -1;     /* unique under Find's sameness, which this hash misses */
+        ix->u.hash.enums = true;
+    }
     const uint8_t* base = (const uint8_t*)ray_data(v);
     for (int64_t i = from; i < v->len; i++) {
         if ((uint64_t)(ix->u.hash.n_keys + 1) * 100 > (ray_index_hash_mask(ix) + 1) * HASH_LOAD_MAX_PCT) {
@@ -1207,6 +1213,11 @@ static bool idx_fresh(ray_t* col, ray_idx_kind_t kind) {
     if (!ray_index_has(col)) return false;
     ray_index_t* ix = ray_index_payload(col->index);
     return ix->kind == (uint8_t)kind && ix->built_for_len == col->len;
+}
+
+/* An ITEMS index a consult may trust: fresh, over items free of enumerations. */
+static bool items_fresh(ray_t* col) {
+    return idx_fresh(col, RAY_IDX_ITEMS) && !ray_index_payload(col->index)->u.hash.enums;
 }
 
 /* v1 routing gate for the NEW consult paths: like idx_fresh but also
@@ -2446,27 +2457,37 @@ static ray_t* codes_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit) {
     return block;
 }
 
+/* The children a CODES write touches, copied first where a clone still shares them. */
+static bool codes_own(ray_index_t* ix) {
+    return own_child(&ix->u.codes.dir) && own_child(&ix->u.codes.slots) &&
+           (!ix->u.codes.next || own_child(&ix->u.codes.next));
+}
+
+/* The writable slots of row i's id in v, its page allocated as the build would have; NULL for an id outside v's
+ * domain, or OOM. */
+static int64_t* codes_slots_at(ray_index_t* ix, ray_t* v, int64_t i) {
+    int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs);
+    if (id < 0 || id >= ray_sym_domain_count(ray_sym_vec_domain(v))) return NULL;
+    int64_t p = id >> RAY_CODES_PAGE_LOG2;
+    while (ix->u.codes.dir->len <= p)
+        if (!i64_push(&ix->u.codes.dir, 0)) return NULL;
+    int64_t* d = (int64_t*)ray_data(ix->u.codes.dir);
+    if (!d[p]) {
+        d[p] = 1 + ix->u.codes.slots->len;
+        for (int64_t k = 0; k < RAY_CODES_PAGE * ix->u.codes.layout; k++)
+            if (!i64_push(&ix->u.codes.slots, 0)) return NULL;
+    }
+    return (int64_t*)ray_data(ix->u.codes.slots) + (d[p] - 1) + (id & (RAY_CODES_PAGE - 1)) * ix->u.codes.layout;
+}
+
 /* Rows [from, len) of v into the CODES index: UNIQUE sets the first-row slot (taken -> 0, a duplicate), GROUPED
- * links onto the tail; a first-seen page is allocated as the build would have.  PARTED is not extendable (-1). */
+ * links onto the tail.  PARTED is not extendable (-1). */
 static int codes_extend(ray_index_t* ix, ray_t* v, int64_t from) {
     int per_id = ix->u.codes.layout;
-    if (per_id == RAY_CODES_PARTED) return -1;
-    if (!own_child(&ix->u.codes.dir) || !own_child(&ix->u.codes.slots) || (ix->u.codes.next && !own_child(&ix->u.codes.next)))
-        return -1;
-    int64_t dc = ray_sym_domain_count(ray_sym_vec_domain(v));
+    if (per_id == RAY_CODES_PARTED || !codes_own(ix)) return -1;
     for (int64_t i = from; i < v->len; i++) {
-        int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs);
-        if (id < 0 || id >= dc) return -1;
-        int64_t p = id >> RAY_CODES_PAGE_LOG2;
-        while (ix->u.codes.dir->len <= p)
-            if (!i64_push(&ix->u.codes.dir, 0)) return -1;
-        int64_t* d = (int64_t*)ray_data(ix->u.codes.dir);
-        if (!d[p]) {
-            d[p] = 1 + ix->u.codes.slots->len;
-            for (int64_t k = 0; k < RAY_CODES_PAGE * per_id; k++)
-                if (!i64_push(&ix->u.codes.slots, 0)) return -1;
-        }
-        int64_t* s = (int64_t*)ray_data(ix->u.codes.slots) + (d[p] - 1) + (id & (RAY_CODES_PAGE - 1)) * per_id;
+        int64_t* s = codes_slots_at(ix, v, i);
+        if (!s) return -1;
         if (per_id == RAY_CODES_UNIQUE) {
             if (s[0]) return 0;
             s[0] = i + 1;
@@ -2480,21 +2501,166 @@ static int codes_extend(ray_index_t* ix, ray_t* v, int64_t from) {
     return 1;
 }
 
-int ray_index_extend(ray_t* idx, ray_t* vec, int64_t old_len) {
+/* idx, a block already detached from vec, when it was built for old_len rows of vec's type and is a kind a write
+ * can follow (HASH, ITEMS, CODES over vec's domain); else NULL. */
+static ray_index_t* detached_for(ray_t* idx, ray_t* vec, int64_t old_len) {
     if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX || !vec || RAY_IS_ERR(vec) ||
         (!ray_is_vec(vec) && vec->type != RAY_LIST))
-        return -1;
+        return NULL;
     ray_index_t* ix = ray_index_payload(idx);
-    if (ix->parent_type != vec->type || ix->built_for_len != old_len || old_len > vec->len)
-        return -1;
-    int r = -1;
-    if (ix->kind == RAY_IDX_HASH || ix->kind == RAY_IDX_ITEMS) r = hash_extend(ix, vec, old_len);
-    else if (ix->kind == RAY_IDX_CODES && saved_sym_domain(ix) == ray_sym_vec_domain(vec)) r = codes_extend(ix, vec, old_len);
-    if (r != 1) return r;
-    ix->built_for_len = vec->len;
-    ray_index_release_saved(ix);          /* the snapshot was the parent it came off; the attach takes a fresh one */
+    if (ix->parent_type != vec->type || ix->built_for_len != old_len || old_len > vec->len) return NULL;
+    if (ix->kind == RAY_IDX_HASH || ix->kind == RAY_IDX_ITEMS) return ix;
+    return ix->kind == RAY_IDX_CODES && saved_sym_domain(ix) == ray_sym_vec_domain(vec) ? ix : NULL;
+}
+
+/* The snapshot was the parent the block came off; the attach takes a fresh one. */
+static void detached_ready(ray_index_t* ix) {
+    ray_index_release_saved(ix);
     memset(ix->saved_aux, 0, 16);
     ix->saved_attrs = 0;
+}
+
+int ray_index_extend(ray_t* idx, ray_t* vec, int64_t old_len) {
+    ray_index_t* ix = detached_for(idx, vec, old_len);
+    if (!ix) return -1;
+    int r = ix->kind == RAY_IDX_CODES ? codes_extend(ix, vec, old_len) : hash_extend(ix, vec, old_len);
+    if (r != 1) return r;
+    ix->built_for_len = vec->len;
+    detached_ready(ix);
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Rewrite: one row's key changed in place.  Each step keeps the orders every consult reads: a bucket chain
+ * descends, a CODES chain ascends under its head, tail and count, and the first list ascends, holding each key's
+ * lowest row.  What a build would not leave stays harmless: an emptied CODES page, an `enums` mark outliving its
+ * enumeration.
+ * -------------------------------------------------------------------------- */
+
+/* Where row r sits in the ascending first list f, or where it would go. */
+static int64_t first_pos(ray_t* f, int64_t r) {
+    const int64_t* d = (const int64_t*)ray_data(f);
+    int64_t lo = 0, hi = f->len;
+    while (lo < hi) {
+        int64_t m = lo + (hi - lo) / 2;
+        if (d[m] < r) lo = m + 1; else hi = m;
+    }
+    return lo;
+}
+
+/* A key's first row moves from `out` to `in`; -1 is a key that leaves, or arrives. */
+static bool first_move(ray_t** pf, int64_t out, int64_t in) {
+    if (!*pf || out == in) return true;
+    if (!own_child(pf)) return false;
+    if (out >= 0) {
+        int64_t* d = (int64_t*)ray_data(*pf);
+        int64_t k = first_pos(*pf, out);
+        memmove(d + k, d + k + 1, (size_t)((*pf)->len - k - 1) * sizeof(int64_t));
+        (*pf)->len--;
+    }
+    if (in < 0) return true;
+    int64_t k = first_pos(*pf, in);
+    if (!i64_push(pf, in)) return false;
+    int64_t* d = (int64_t*)ray_data(*pf);
+    memmove(d + k + 1, d + k, (size_t)((*pf)->len - k - 1) * sizeof(int64_t));
+    d[k] = in;
+    return true;
+}
+
+/* Does a row of the chain from r down hold row i's key? */
+static bool chain_holds(const ray_index_t* ix, ray_t* v, int64_t r, int64_t i, uint64_t kw) {
+    const int64_t* chn = (const int64_t*)ray_data(ix->u.hash.chain);
+    const uint8_t* base = (const uint8_t*)ray_data(v);
+    for (; r >= 0; r = chn[r] - 1)
+        if (rows_match(ix, v, base, r, i, kw)) return true;
+    return false;
+}
+
+/* Row i out of its bucket under the key it holds now; when no lower row holds that key, its lowest row above i
+ * (`above`) takes over as the key's first. */
+static bool hash_unlink(ray_index_t* ix, ray_t* v, int64_t i) {
+    if (row_keyless(v, i)) return true;
+    if (!own_child(&ix->u.hash.table) || !own_child(&ix->u.hash.chain)) return false;
+    const uint8_t* base = (const uint8_t*)ray_data(v);
+    int64_t* chn = (int64_t*)ray_data(ix->u.hash.chain);
+    uint64_t kw = row_key_word(v, base, i);
+    int64_t* at = (int64_t*)ray_data(ix->u.hash.table) + (mix64(kw) & ray_index_hash_mask(ix));
+    int64_t above = -1;
+    for (; *at && *at - 1 != i; at = &chn[*at - 1])
+        if (rows_match(ix, v, base, *at - 1, i, kw)) above = *at - 1;
+    if (!*at) return false;
+    *at = chn[i];
+    chn[i] = 0;
+    ix->u.hash.n_keys--;
+    return chain_holds(ix, v, *at - 1, i, kw) || first_move(&ix->u.hash.first, i, above);
+}
+
+/* Row i into its bucket under the key it holds now, below every higher row; it is the key's first row unless a
+ * lower one holds the key. */
+static bool hash_link(ray_index_t* ix, ray_t* v, int64_t i) {
+    if (row_keyless(v, i)) return true;
+    if ((uint64_t)(ix->u.hash.n_keys + 1) * 100 > (ray_index_hash_mask(ix) + 1) * HASH_LOAD_MAX_PCT) return false;
+    if (!own_child(&ix->u.hash.table) || !own_child(&ix->u.hash.chain)) return false;
+    const uint8_t* base = (const uint8_t*)ray_data(v);
+    int64_t* chn = (int64_t*)ray_data(ix->u.hash.chain);
+    uint64_t kw = row_key_word(v, base, i);
+    if (v->type == RAY_LIST && ray_item_has_enum(((ray_t* const*)base)[i])) ix->u.hash.enums = true;
+    int64_t* at = (int64_t*)ray_data(ix->u.hash.table) + (mix64(kw) & ray_index_hash_mask(ix));
+    int64_t above = -1;
+    for (; *at && *at - 1 > i; at = &chn[*at - 1])
+        if (rows_match(ix, v, base, *at - 1, i, kw)) above = *at - 1;
+    chn[i] = *at;
+    *at = i + 1;
+    ix->u.hash.n_keys++;
+    return chain_holds(ix, v, chn[i] - 1, i, kw) || first_move(&ix->u.hash.first, above, i);
+}
+
+/* Row i out of its id's chain, mending head, tail and count. */
+static bool codes_unlink(ray_index_t* ix, ray_t* v, int64_t i) {
+    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i) : NULL;
+    if (!s) return false;
+    int64_t* nx = (int64_t*)ray_data(ix->u.codes.next);
+    int64_t prev = -1, r = s[0] - 1;
+    for (; r >= 0 && r != i; r = nx[r] - 1) prev = r;
+    if (r < 0) return false;
+    if (prev < 0) s[0] = nx[i]; else nx[prev] = nx[i];
+    if (s[1] == i + 1) s[1] = prev + 1;
+    s[2]--;
+    nx[i] = 0;
+    return true;
+}
+
+/* Row i into its id's chain, after every lower row. */
+static bool codes_link(ray_index_t* ix, ray_t* v, int64_t i) {
+    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i) : NULL;
+    if (!s) return false;
+    int64_t* nx = (int64_t*)ray_data(ix->u.codes.next);
+    int64_t prev = -1, r = s[0] - 1;
+    for (; r >= 0 && r < i; r = nx[r] - 1) prev = r;
+    nx[i] = r + 1;
+    if (prev < 0) s[0] = i + 1; else nx[prev] = i + 1;
+    if (r < 0) s[1] = i + 1;
+    s[2]++;
+    return true;
+}
+
+/* The block a rewrite can follow: a grouped one, built for vec, with row inside it. */
+static ray_index_t* rewrite_block(ray_t* idx, ray_t* vec, int64_t row) {
+    ray_index_t* ix = vec && row >= 0 && row < vec->len ? detached_for(idx, vec, vec->len) : NULL;
+    if (!ix || (ix->markers & RAY_MARK_UNIQUE)) return NULL;
+    return ix->kind != RAY_IDX_CODES || ix->u.codes.layout == RAY_CODES_GROUPED ? ix : NULL;
+}
+
+int ray_index_unlink(ray_t* idx, ray_t* vec, int64_t row) {
+    ray_index_t* ix = rewrite_block(idx, vec, row);
+    if (!ix) return -1;
+    return (ix->kind == RAY_IDX_CODES ? codes_unlink(ix, vec, row) : hash_unlink(ix, vec, row)) ? 1 : -1;
+}
+
+int ray_index_link(ray_t* idx, ray_t* vec, int64_t row) {
+    ray_index_t* ix = rewrite_block(idx, vec, row);
+    if (!ix || !(ix->kind == RAY_IDX_CODES ? codes_link(ix, vec, row) : hash_link(ix, vec, row))) return -1;
+    detached_ready(ix);
     return 1;
 }
 
@@ -2975,7 +3141,7 @@ int64_t ray_index_find_row(ray_t* col, int64_t key) {
 }
 
 int64_t ray_index_item_row(ray_t* col, ray_t* item) {
-    if (!item || !idx_fresh(col, RAY_IDX_ITEMS) || ray_item_has_enum(item)) return -2;
+    if (!item || !items_fresh(col) || ray_item_has_enum(item)) return -2;
     const ray_index_t* ix = ray_index_payload(col->index);
     ray_t* const* e = (ray_t* const*)ray_data(col);
     const int64_t* tbl = (const int64_t*)ray_data(ix->u.hash.table);
@@ -3131,8 +3297,8 @@ static ray_index_t* keyset_block(ray_t* col) {
     if (!col || RAY_IS_ERR(col) || col->len == 0) return NULL;
     ray_index_t* px = part_block(col);
     if (px) return px;
-    if (!idx_fresh_nonull(col, RAY_IDX_HASH) && !idx_fresh_nonull(col, RAY_IDX_CODES) &&
-        !idx_fresh(col, RAY_IDX_ITEMS)) return NULL;
+    if (!idx_fresh_nonull(col, RAY_IDX_HASH) && !idx_fresh_nonull(col, RAY_IDX_CODES) && !items_fresh(col))
+        return NULL;
     return ray_index_payload(col->index);
 }
 

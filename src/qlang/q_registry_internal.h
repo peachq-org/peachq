@@ -219,6 +219,9 @@ bool   q_sort_non_descending(ray_t* x, int64_t from, int64_t n); /* used by: att
 ray_t* q_attr_append_keep(char lx, int64_t nx, ray_t* idx, ray_t* r); /* used by: join, table, index; x's letter + length +
                                                                  OWNED detached block (or NULL); CONSUMES idx and r */
 ray_t* q_attr_index_clone(ray_t* x);                          /* used by: join, table — the copy path's owned block for the law */
+char   q_attr_write_hold(ray_t* x, int64_t row, ray_t** held);   /* used by: index — exclusive x, before a write */
+ray_t* q_attr_write_keep(char l, ray_t* held, ray_t* x, int64_t row); /* used by: index — after it; CONSUMES both */
+ray_t* q_attr_regroup(ray_t* x);                              /* used by: index — g rebuilt after a bulk write */
 /* q_attr_letter / q_attr_set_letter: declared in q_registry.h — used by: fmt, tests */
 
 /* ---- defined in ops/q_takedrop.c ---- */

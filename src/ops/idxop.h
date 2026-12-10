@@ -147,6 +147,7 @@ typedef struct {
             ray_t*   first;     /* RAY_I64 vec, one entry per distinct key; NULL on a UNIQUE build (til n) */
             int64_t  n_keys;    /* number of non-null rows indexed */
             ray_cell_eq_t eq;   /* ITEMS: the builder's sameness for two items; NULL on HASH */
+            bool     enums;     /* ITEMS: an item held an enumeration, whose symbols the rows hash cannot see */
         } hash;
         struct {                /* RAY_IDX_SORT */
             ray_t* perm;        /* RAY_I64 vec, perm[i] = row id at sorted pos i */
@@ -243,11 +244,11 @@ ray_t* ray_index_attach_hash (ray_t** vp);
  * keys during construction. The q caller owns the null policy. */
 ray_t* ray_index_attach_hash_unique(ray_t** vp, bool verify);
 /* An ITEMS index over a general list.  keyset keeps the first-row list (group, distinct); verify refuses a
- * repeated item with a "domain" error.  A slice, or an enumeration among the items (the rows hash cannot see its
- * symbols), is a "type" error.  *vp untouched on any error. */
+ * repeated item with a "domain" error.  A slice is a "type" error.  An enumeration among the items (Find meets it
+ * by its symbols, which the rows hash cannot see, and its domain may be rebound) is a "type" error without keyset;
+ * with it, every consult declines, so the letter stands and the scan answers.  *vp untouched on any error. */
 ray_t* ray_index_attach_items(ray_t** vp, bool keyset, bool verify, ray_cell_eq_t eq);
-/* The first row of col that holds item: -1 none, -2 no fresh ITEMS index or an item it cannot key (the caller
- * scans). */
+/* The first row of col that holds item: -1 none, -2 no ITEMS index it can trust (the caller scans). */
 int64_t ray_index_item_row(ray_t* col, ray_t* item);
 /* Try a verified PART directory for sparse integer runs. NULL declines, an
  * error fails, and a live result is the owned indexed column in *vp. */
@@ -292,6 +293,12 @@ int ray_index_torn(void);
 ray_t* ray_index_clone(ray_t* blk);
 /* Rows [old_len, len) of vec into a DETACHED block built for old_len: 1 extended (attach-ready), 0 a UNIQUE repeat, -1 declined/OOM. */
 int ray_index_extend(ray_t* idx, ray_t* vec, int64_t old_len);
+/* Row `row` of vec rewritten in place, on a DETACHED grouped block (HASH, ITEMS or GROUPED CODES) built for vec:
+ * unlink, before the write, takes the row out under its old key; link, after it, puts the row in under its new
+ * one, leaving the block attach-ready.  1 done, -1 declined (another kind, OOM, a full table): the block is then
+ * unusable and the caller's to release. */
+int ray_index_unlink(ray_t* idx, ray_t* vec, int64_t row);
+int ray_index_link(ray_t* idx, ray_t* vec, int64_t row);
 
 /* Build a RAY_IDX_CODES index of the given layout on a RAY_SYM vector and attach
  * it.  The build IS the verify: a repeated id under UNIQUE, or an id whose run

@@ -12,7 +12,7 @@
 #include "qlang/base/q_type.h"       /* the type/shape axes: keyed, nested, iter */
 #include "lang/internal.h"   /* as_i64 — the int-atom payload accessor */
 #include "vec/vec.h"
-#include "vec/list.h"        /* ray_list_written — a slot handed out for an in-place write */
+#include "vec/list.h"        /* ray_list_written / ray_list_set — a slot written in place */
 #include "table/dict.h"
 #include "mem/heap.h"        /* ray_cow + the vec attr bits — scatter_store, the grow bits */
 #include "ops/idxop.h"       /* ray_index_has / ray_index_drop — the block held across the grow */
@@ -370,28 +370,29 @@ static ray_t* pair_cast(ray_t* s, ray_t* v) {
 }
 
 /* store v as item ix of a list/typed vector.  x consumed on success, the
- * caller's on error; v borrowed.  rc decides at store time (ray_list_set /
- * ray_cow mutate iff sole owner).  A mismatched leaf is 'type — ref/assign.md
+ * caller's on error; v borrowed.  rc decides at store time (ray_cow mutates
+ * iff sole owner); x's letter follows the indexed-assignment law
+ * (q_attr_write_hold).  A mismatched leaf is 'type — ref/assign.md
  * pins `s:1 2 3; s[1]:5f` -> 'type, and a dict's values are a simple list, so
  * they inherit it (a differing item is refused, never re-generalized: only
  * Join itself boxes, ref/join.md:33). */
 static ray_t* vec_store(ray_t* x, int64_t ix, ray_t* v) {
-    if (x->type == RAY_LIST) {
-        ray_t* nl = ray_list_set(x, ix, v);          /* cows; consumes on ok */
-        return (nl && !RAY_IS_ERR(nl)) ? nl : q_err(QE_OOM);
-    }
     if (!elem_fits(x, v)) return q_err(QE_TYPE);
     ray_t* nx = ray_cow(x);                          /* rc==1 in place, else copy */
     if (!nx || RAY_IS_ERR(nx)) return nx ? nx : q_err(QE_OOM);
+    ray_t* held;
+    char l = q_attr_write_hold(nx, ix, &held);
+    if (nx->type == RAY_LIST) return q_attr_write_keep(l, held, ray_list_set(nx, ix, v), ix);
     if (q_eval_apply_store_elem(nx, ix, v) != 0) {
         ray_t* r = splice(nx, ix, v);                /* a sym id past the vector's width */
-        if (r && !RAY_IS_ERR(r)) { ray_release(nx); return r; }
+        if (r && !RAY_IS_ERR(r)) { ray_release(nx); return q_attr_write_keep(l, held, r, ix); }
+        nx = q_attr_write_keep(l, held, nx, ix);     /* the row unwritten: its block back as it was */
         if (nx != x) { ray_release(nx); ray_retain(x); }
         return r ? r : q_err(QE_TYPE);
     }
     if (!RAY_ATOM_IS_NULL(v)) ray_vec_set_null(nx, ix, false);
     nx->attrs &= (uint8_t)~RAY_ATTR_SORTED;          /* an indexed assignment drops `s, sorted or not (Dsgruf) */
-    return nx;
+    return q_attr_write_keep(l, held, nx, ix);
 }
 
 /* ===== the table level (the axis law: q_index.h) ==========================
@@ -850,10 +851,31 @@ static ray_t* grow_misses(ray_t** nk, ray_t** nv, ray_t* ky, ray_t* vy, const in
     return err;
 }
 
+/* A write of more rows than this rebuilds a `g` index once after it, where each row's upkeep (q_attr_write_hold)
+ * walks its key's chain and the ordered first rows: past it the rows cost more than the rebuild. */
+#define G_ROW_UPKEEP 64
+
+/* For a write of n rows past G_ROW_UPKEEP to a `g` list: a copy of x without the letter, which the write runs on
+ * and q_attr_regroup groups after.  NULL where x follows its rows one by one. */
+static ray_t* bulk_ungrouped_copy(ray_t* x, int64_t n) {
+    return n > G_ROW_UPKEEP && q_attr_letter(x) == 'g' ? q_attr_set_letter(0, x) : NULL;
+}
+
 /* Every value at its settled position — a hit, or a miss's slot once grown (its first occurrence rewrites itself,
  * a repeat overwrites it: last wins): a table slot's items are rows, so the amend's table level stores them; else one
  * typed scatter when the shapes allow, else the item store; in place at rc 1 either way.  NULL on success. */
 static ray_t* store_run(ray_t** nv, ray_t* pos, ray_t* vy) {
+    ray_t* bare = bulk_ungrouped_copy(*nv, q_count(pos));
+    if (bare) {
+        ray_t* err = RAY_IS_ERR(bare) ? bare : store_run(&bare, pos, vy);
+        if (err) {
+            if (err != bare) ray_release(bare);
+            return err;
+        }
+        ray_release(*nv);
+        *nv = q_attr_regroup(bare);
+        return NULL;
+    }
     int amend = (*nv)->type == RAY_TABLE || (*nv)->type == RAY_ENUM;   /* the amend home writes rows and domains */
     ray_t* r = amend ? q_index_amend(*nv, &pos, 1, NULL, vy) : scatter_store(*nv, pos, vy);
     if (r && RAY_IS_ERR(r)) return r;
@@ -1309,7 +1331,7 @@ static ray_t** keyed_slot_of(ray_t* x, ray_t* key, ray_t* c, ray_t** pa) {
  * lifts the child OUT of its slot (the slot's ref becomes the walk's, so rc 1 reaches the store and it writes where
  * it stands) and puts the amended child back; a table names its column at either depth (the axis law), a keyed
  * table's cell is a column's. */
-static ray_t* amend_one(ray_t* x, ray_t* i0, ray_t* const* rest, int64_t k, ray_t* f, ray_t* y) {
+static ray_t* amend_item(ray_t* x, ray_t* i0, ray_t* const* rest, int64_t k, ray_t* f, ray_t* y) {
     if (k == 0) {
         ray_t** slot = y && f && q_registry_row_of(f, Q_DYADIC) == q_ops_find(",", 1) ? own_slot(x, i0) : NULL;
         if (!slot && q_type_is_plain_dict(x)) {      /* one Find serves the read and the store */
@@ -1351,6 +1373,21 @@ static ray_t* amend_one(ray_t* x, ray_t* i0, ray_t* const* rest, int64_t k, ray_
     return r;
 }
 
+/* amend_item on an exclusive `g` general list writes its row in place, through the item's own slot too, so the row
+ * is held out of its index across the write as vec_store holds it (the indexed-assignment law). */
+static ray_t* amend_one(ray_t* x, ray_t* i0, ray_t* const* rest, int64_t k, ray_t* f, ray_t* y) {
+    int64_t p = -1;
+    ray_t* held = NULL;
+    char l = x->type == RAY_LIST && q_attr_letter(x) == 'g' && x->rc == 1 &&
+             !(x->attrs & (RAY_ATTR_ARENA | RAY_ATTR_SLICE)) && idx_i64(i0, &p) && p >= 0 && p < q_count(x)
+           ? q_attr_write_hold(x, p, &held) : 0;
+    ray_t* r = amend_item(x, i0, rest, k, f, y);
+    if (!l) return r;
+    if (!RAY_IS_ERR(r)) return q_attr_write_keep(l, held, r, p);
+    (void)q_attr_write_keep(l, held, x, p);         /* the error left x as it was: its row goes back in place */
+    return r;
+}
+
 /* sequential left-to-right accumulation over a selection (sel NULL = all
  * indices: dict keys / 0..n-1), so repeat-accumulation falls out.  x consumed
  * on success.  The retained guard keeps x alive across a mid-loop error and
@@ -1371,6 +1408,16 @@ static ray_t* amend_seq(ray_t* x, ray_t* sel, ray_t* const* rest, int64_t k,
     if (y && q_type_is_iter(y) && q_count(y) != n) {
         if (keys) ray_release(keys);
         return q_err(QE_LENGTH);
+    }
+    ray_t* bare = keys ? NULL : bulk_ungrouped_copy(x, n);
+    if (bare) {
+        ray_t* r = RAY_IS_ERR(bare) ? bare : amend_seq(bare, sel, rest, k, f, y, whole, dst);
+        if (RAY_IS_ERR(r)) {
+            if (r != bare) ray_release(bare);
+            return r;
+        }
+        ray_release(x);
+        return q_attr_regroup(r);
     }
     if (sel && k == 0 && y &&
         (!f || q_registry_row_of(f, Q_DYADIC) == q_ops_find(":", 1))) {
@@ -1427,6 +1474,7 @@ static ray_t* amend_enum(ray_t* x, ray_t* i0, ray_t* const* rest, int64_t k, ray
     ray_release(ny);
     if (!r || RAY_IS_ERR(r)) { ray_release(p); return r ? r : q_err(QE_TYPE); }
     r = q_enum_stamp(r, q_enum_domain(x));
+    if (r && !RAY_IS_ERR(r) && q_attr_letter(x) == 'g') r = q_attr_rebuild(r, 'g');   /* the positions were copied */
     if (r && !RAY_IS_ERR(r)) ray_release(x);
     return r;
 }
