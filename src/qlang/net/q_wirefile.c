@@ -13,7 +13,8 @@
 #include "qlang/ops/q_index.h"  /* q_index_elem_at — nested row reads */
 #include "qlang/ops/q_table.h"  /* the row law a splay append types its new rows by */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_concrete, q_eval_apply_value */
-#include "qlang/q_registry.h"   /* the `,` value the append fallback composes on; `distinct` for an anymap's `##` */
+#include "qlang/q_registry.h"   /* the `,` value the append fallback composes on; `distinct` for an anymap's `##`; a verb's row */
+#include "qlang/q_ops.h"        /* q_ops_find — the `:` row a column amend writes whole by */
 #include "store/fileio.h"     /* ray_file_rename — THE platform-armed replace-by-rename */
 #include <stdio.h>   /* fopen/fread — the header probe reads raw prefix bytes */
 #include <stdlib.h>
@@ -29,6 +30,7 @@ static void wf_set_i64(uint8_t* p, int64_t v) { memcpy(p, &v, 8); }
 
 static ray_t* wf_read_path(ray_t* path, int follow);
 static ray_t* wf_write_a(ray_t* x);
+static ray_t* wf_write_col(ray_t* cp, ray_t* col, ray_t* domsym, ray_t** dompath, int lbs, int alg, int lvl);
 
 /* ---- the on-disk shapes ------------------------------------------------- */
 
@@ -228,8 +230,8 @@ static ray_t* wf_read_nested(int8_t elem, ray_t* path, const uint8_t* off, int64
 /* ---- anymap (type 77) ---------------------------------------------------
  * `<col>` holds one i64 slot per row, `(tag << 56) | offset` into the arena `<col>#` (a shape D page, then objects);
  * `<col>##` is the symbol table the arena's i32 symbol indices name.  Grammar (tools/kdbfix/kx.py is the same
- * reading): a long header `fb 00 type attr 01000000 count(8)`, a short header `0x80|(type-1)` + 1-byte count, or an
- * atom `0x7f - type` + its bytes.  A list (type 0 or 77), a table (98: names, then the list of columns) and a dict
+ * reading): a long header `fb 00 type attr r(4) count(8)`, `r` the k0 refcount slot and never read (kdb wrote 2 in
+ * peachq#141), a short header `0x80|(type-1)` + 1-byte count, or an atom `0x7f - type` + its bytes.  A list (type 0 or 77), a table (98: names, then the list of columns) and a dict
  * (99: keys, then values) hold slots of their own.  Slot tag 0 or 1 is an offset; tag 3 is not decoded and answers
  * 'nyi, as does any header this grammar does not name.  kdb's writer shares objects (ref/get.md: consecutive address-matching objects
  * and empty vectors are written once), so an offset decodes ONCE and every slot naming it holds the same value.  The
@@ -359,9 +361,8 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
     int t;
     int64_t n;
     if (lead == WF_ANY_LONG) {
-        static const uint8_t one[4] = { 1, 0, 0, 0 };
         if (room < 16) return q_err(QE_CORRUPT);
-        if (a[1] || memcmp(a + 4, one, 4) != 0) return q_err(QE_NYI);
+        if (a[1]) return q_err(QE_NYI);
         t = (int8_t)a[2]; attr = a[3]; n = wf_i64(a + 8); hdr = 16;
     } else if (lead & 0x80) {
         if (room < 2) return q_err(QE_CORRUPT);
@@ -1080,10 +1081,14 @@ static ray_t* wf_write_image(ray_t* x) {
 }
 
 /* `.z.zd` (ref/dotz.md): the (lbs;alg;lvl) default `set` applies when no
- * explicit triple names one.  1 when set and 3 int cells, else 0. */
-static int wf_zd(int* lbs, int* alg, int* lvl) {
+ * explicit triple names one.  1 when set and 3 int cells, 0 when unset or a dictionary (borrowed into *dic, which a
+ * splay reads per column, kdbx ref/dotz.md .z.zd), -1 when malformed: uqf, attested on KDB-X, sees `.z.zd:17 2`
+ * refused, never ignored (test_compression_primitives.q:176). */
+static int wf_zd(int* lbs, int* alg, int* lvl, ray_t** dic) {
     ray_t* zd = q_env_get(ray_sym_intern_runtime(".z.zd", 5));   /* borrowed */
-    if (!zd || !q_type_is_int_vec(zd) || q_count(zd) != 3) return 0;
+    if (zd && q_type_is_dict(zd) && dic) *dic = zd;
+    if (!zd || Q_IS_GENERIC_NULL(zd) || q_type_is_dict(zd) || !q_count(zd)) return 0;
+    if (!q_type_is_int_vec(zd) || q_count(zd) != 3) return -1;
     *lbs = q_io_zip_param(q_type_ivec_get(zd, 0));
     *alg = q_io_zip_param(q_type_ivec_get(zd, 1));
     *lvl = q_io_zip_param(q_type_ivec_get(zd, 2));
@@ -1352,7 +1357,9 @@ static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray
 static ray_t* wf_write_flat_path(ray_t* path, ray_t* y, int lbs, int alg, int lvl) {
     ray_retain(y);
     y = q_eval_apply_concrete(y);              /* storage boundary: no lazy on disk */
-    if (alg < 0 && !wf_zd(&lbs, &alg, &lvl)) alg = 0;
+    int zd = alg < 0 ? wf_zd(&lbs, &alg, &lvl, NULL) : 1;
+    if (zd < 0) { ray_release(y); return q_err(QE_TYPE); }
+    if (!zd) alg = 0;
     ray_t* bad = NULL;
     ray_t* img = wf_write_anymap(path, y, lbs, alg, lvl, &bad) ? NULL : wf_write_image(y);
     ray_release(y);
@@ -1458,8 +1465,9 @@ static ray_t* wf_append_syms(ray_t* path, ray_t* y) {
 /* read -> join -> rewrite (`,` on a vector, `upsert` on a serialized table: the row law, ref/upsert.md:32); a
  * container is rewritten with its own parameters
  * (alg 0 goes through (2;0), whose never-paying deflate re-emits the alg-0
- * wrapper), a plain file stays plain — `.z.zd` never applies to a rewrite. */
-static ray_t* wf_append_rewrite(ray_t* path, ray_t* y, int zipped) {
+ * wrapper), a plain file stays plain — `.z.zd` never applies to a rewrite.  A nested column stays a nested column,
+ * its `#` arena rewritten beside it. */
+static ray_t* wf_append_rewrite(ray_t* path, ray_t* y, const q_wf_colhdr* h) {
     ray_t* old = wf_read_path(path, 1);
     if (!old || RAY_IS_ERR(old)) return old ? old : q_err(QE_IO);
     if (old->type == RAY_DICT && !q_type_is_keyed(old)) { ray_release(old); return q_err(QE_TYPE); }
@@ -1478,7 +1486,7 @@ static ray_t* wf_append_rewrite(ray_t* path, ray_t* y, int zipped) {
         joined = stripped;
     }
     int lbs = 0, alg = 0, lvl = 0;
-    if (zipped) {
+    if (h->zipped) {
         q_io_zipmap_t zm;
         ray_t* e = q_io_zip_open(path, &zm);
         if (e) { ray_release(joined); return e; }
@@ -1488,20 +1496,24 @@ static ray_t* wf_append_rewrite(ray_t* path, ray_t* y, int zipped) {
         while ((1LL << lbs) < zm.block_size) lbs++;
         q_io_zipmap_free(&zm);
     }
-    ray_t* bad = wf_write_flat_path(path, joined, lbs, alg, lvl);
+    ray_t* dompath = NULL;
+    ray_t* bad = h->nested && !h->anymap ? wf_write_col(path, joined, NULL, &dompath, lbs, alg, lvl)
+                                         : wf_write_flat_path(path, joined, lbs, alg, lvl);
     ray_release(joined);
     return bad;
 }
 
 /* An enum column file takes positions at EOF and nothing else (ref/upsert.md:135-148) — its domain was extended
- * first, by `?` on the sym file.  An attributed one is read and rewritten whole (kb/file-compression.md:130).  Only
- * an enum over the file's own domain is taken: a plain symbol or another domain has no evidence either way, and
- * 'type beats writing intern ids.  A compressed one is blocked (kb/file-compression.md:134); a 32-bit one is Dvvddq. */
+ * first, by `?` on the sym file.  An attributed one is read and rewritten whole (kb/file-compression.md:130), and so
+ * is a compressed one, with its codec (kdbx file-compression.md:193: the file stays compressed; the user-reported
+ * kdb 4.1 differential suite appends to one, where the 3.0 block of kb/file-compression.md:134 is gone).  Only an
+ * enum over the file's own domain is taken: a plain symbol or another domain has no evidence either way, and 'type
+ * beats writing intern ids.  A 32-bit one is Dvvddq. */
 static ray_t* wf_append_enum(ray_t* path, ray_t* y, const q_wf_colhdr* h) {
-    if (h->zipped || h->layout != 'D') return q_err(QE_NYI);
+    if (h->layout != 'D') return q_err(QE_NYI);
     if (!q_enum_is(y) || q_enum_domain(y) != ray_sym_intern_runtime(h->domain, strlen(h->domain)))
         return q_err(QE_TYPE);
-    if (h->disk_attr) return wf_append_rewrite(path, y, 0);
+    if (h->disk_attr || h->zipped) return wf_append_rewrite(path, y, h);
     ray_t* pos = q_enum_positions(y);
     if (!pos || RAY_IS_ERR(pos)) return pos ? pos : q_err(QE_OOM);
     ray_t* bad = pos->type < 0 ? wf_append_bytes(path, &pos->i64, 8, 0, NULL, 0)
@@ -1534,7 +1546,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
     ray_t* e = q_wirefile_probe(path, &h);
     if (e) { ray_release(y); return e; }
     if (h.anymap || h.is_enum) {                     /* an anymap has no in-place form: its trio is rewritten */
-        bad = h.anymap ? wf_append_rewrite(path, y, h.zipped) : wf_append_enum(path, y, &h);
+        bad = h.anymap ? wf_append_rewrite(path, y, &h) : wf_append_enum(path, y, &h);
         ray_release(y);
         return bad;
     }
@@ -1553,7 +1565,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
         FILE* fp = q_io_fopen(ray_str_ptr(path), "rb");
         int plain = fp && fread(hd, 1, 4, fp) == 4 && hd[3] == 0;
         if (fp) fclose(fp);
-        bad = plain ? wf_append_syms(path, y) : wf_append_rewrite(path, y, 0);
+        bad = plain ? wf_append_syms(path, y) : wf_append_rewrite(path, y, &h);
     } else if (!h.zipped && h.tag == 0 && h.count >= 0) {
         bad = wf_append_a_list(path, y, (int32_t)h.count);
     } else if (!h.zipped && h.mappable && h.layout == 'B' && !h.is_enum && h.disk_attr == 0 &&
@@ -1565,13 +1577,20 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
                                                     (size_t)q_count(v) * ray_type_sizes[(uint8_t)v->type], 0, NULL, 0);
         if (v && !RAY_IS_ERR(v) && v != bad) ray_release(v);
     } else {
-        bad = wf_append_rewrite(path, y, h.zipped);
+        bad = wf_append_rewrite(path, y, &h);
     }
     ray_release(y);
     return bad;
 }
 
 ray_t* q_wirefile_append(ray_t* x, ray_t* y) {
+    if (q_io_names_dir(x)) {   /* a splay appends per column file (ref/upsert.md:135-150; kdbx intraday-writedown:43) */
+        int64_t before, added;
+        ray_t* bad = q_wirefile_splay_append(x, y, Q_ROWS_JOIN, 1, &before, &added);
+        if (bad) return bad;
+        ray_retain(x);
+        return x;
+    }
     ray_t* path = q_io_file_path(x);
     if (!path) return q_err(QE_TYPE);
     ray_t* bad = q_io_guard_write(ray_str_ptr(path), ray_str_len(path));
@@ -1933,7 +1952,9 @@ static ray_t* wf_write_splay_dir(ray_t* dirstr, ray_t* domsym, ray_t* y, ray_t* 
         ray_t* col = ray_table_get_col_idx(y, c);
         if (col && col->type == RAY_SYM) return q_err(QE_TYPE);
     }
-    if (alg < 0 && !wf_zd(&lbs, &alg, &lvl)) alg = 0;
+    int zd = alg < 0 ? wf_zd(&lbs, &alg, &lvl, dic ? NULL : &dic) : 1;
+    if (zd < 0) return q_err(QE_TYPE);
+    if (!zd) alg = 0;
     for (int64_t c = 0; dic && c < nc; c++) {        /* every entry is judged before any column file is replaced */
         int cl, ca = 0, cv;
         if (wf_dic_triple(dic, ray_table_col_name(y, c), &cl, &ca, &cv) < 0) return q_err(QE_TYPE);
@@ -2010,6 +2031,7 @@ ray_t* q_wirefile_write_splay_dic(ray_t* dirsym, ray_t* dic, ray_t* y) {
 typedef struct {
     ray_t*      path;
     ray_t*      arena;    /* `<col>#`, where a nested column (or a rewrite to one) keeps its elements */
+    ray_t*      arena_saved;   /* a compressed nested column's arena as stored, for the undo of its rewrite */
     q_wf_colhdr h;
     char        kind;     /* 'B' fixed width, 'E' enum, 'N' nested, 'A' general list; rewritten: 'R' an empty
                            * general list, 'Z' a container */
@@ -2028,18 +2050,18 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     c->size = c->end = wf_size(ray_str_ptr(c->path));
     c->attr_at = -1;
     c->hlen = h->payload;
-    if (h->anymap || (h->zipped && (h->nested || h->is_enum))) return q_err(QE_NYI);   /* Dvvddq, Dgkzqw */
+    if (h->anymap || (h->is_enum && h->layout != 'D')) return q_err(QE_NYI);   /* Dlwoab, Dvvddq */
     if (h->zipped) c->kind = 'Z';
     else if (h->nested) c->kind = 'N';
     else if (h->is_enum && h->mappable) c->kind = 'E';
     else if (h->mappable && h->layout) c->kind = 'B';
     else if (!h->payload && !h->tag && h->count >= 0) c->kind = h->count ? 'A' : 'R';
-    else return q_err(QE_NYI);                       /* a 32-bit enum (Dvvddq), a legacy or typed shape-A file */
+    else return q_err(QE_NYI);                       /* a legacy or typed shape-A file */
     if (c->kind == 'A') c->hlen = 8;
     if (c->kind == 'R' || c->kind == 'Z') c->hlen = (size_t)c->size;
     if (c->kind == 'B' || c->kind == 'E') c->end -= (int64_t)h->tail;
     if (h->layout && c->kind != 'Z') c->attr_at = (h->layout == 'D' ? WF_D_DESC : 0) + 3;
-    if (c->kind == 'N' || c->kind == 'R') {
+    if (c->kind == 'N' || c->kind == 'R' || h->nested) {
         c->arena = wf_join(ray_str_ptr(c->path), ray_str_len(c->path), "#", 1);
         if (!c->arena) return q_err(QE_OOM);
         c->asize = wf_size(ray_str_ptr(c->arena));
@@ -2048,7 +2070,7 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     ray_t* head = c->kind == 'N' && c->asize > 0 ? q_io_read_slice(c->arena, 0, 1, &zipped) : NULL;
     if (head && RAY_IS_ERR(head)) return head;
     if (head) ray_release(head);
-    return zipped ? q_err(QE_NYI) : NULL;                        /* a compressed `<col>#`: Dgkzqw */
+    return zipped ? q_err(QE_NYI) : NULL;            /* a compressed `<col>#` beside plain offsets */
 }
 
 /* The column's last cell (none when it is empty), read alone whatever its letter: the template the row law types
@@ -2088,11 +2110,11 @@ static int wf_sa_sorted(ray_t* last, ray_t* cells) {
 static ray_t* wf_sa_check(wf_sa_col* c, ray_t* last, ray_t* cells) {
     const q_wf_colhdr* h = &c->h;
     int ok = 1;
-    if (c->kind == 'B' || c->kind == 'Z') ok = cells->type == h->tag;
-    if (c->kind == 'E') ok = q_enum_is(cells) && q_enum_domain(cells) == ray_sym_intern_runtime(h->domain, strlen(h->domain));
+    if (h->is_enum) ok = q_enum_is(cells) && q_enum_domain(cells) == ray_sym_intern_runtime(h->domain, strlen(h->domain));
+    else if (c->kind == 'B' || (c->kind == 'Z' && !h->nested)) ok = cells->type == h->tag;
     if (c->kind == 'R') ok = cells->type == RAY_ENUM || wf_col_nested_tag(cells) ||
                              (cells->type > 0 && wf_simple_tag((uint8_t)cells->type));
-    for (int64_t i = 0, n = c->kind == 'N' ? q_count(cells) : 0; ok && i < n; i++) {
+    for (int64_t i = 0, n = h->nested ? q_count(cells) : 0; ok && i < n; i++) {
         ray_t* e = q_index_elem_at(cells, i);
         const char* p; int64_t len;
         ok = wf_row_bytes(e, h->tag, &p, &len);
@@ -2111,7 +2133,11 @@ static ray_t* wf_sa_save(wf_sa_col* c) {
     int bad = !fp || fread(c->saved, 1, c->hlen, fp) != c->hlen ||
               (tail && (fseek(fp, (long)c->end, SEEK_SET) != 0 || fread(c->saved + c->hlen, 1, tail, fp) != tail));
     if (fp) fclose(fp);
-    return bad ? q_err(QE_IO) : NULL;
+    if (bad) return q_err(QE_IO);
+    if (c->kind != 'Z' || !c->arena || c->asize < 0) return NULL;
+    c->arena_saved = q_io_stored_read(c->arena, 0, -1);
+    if (!c->arena_saved || RAY_IS_ERR(c->arena_saved)) return c->arena_saved ? c->arena_saved : q_err(QE_IO);
+    return q_count(c->arena_saved) == c->asize ? NULL : q_err(QE_IO);
 }
 
 /* A nested column: the elements onto `<col>#`, then their END offsets onto `<col>` and its count, which a nested
@@ -2146,7 +2172,7 @@ static ray_t* wf_sa_write(wf_sa_col* c, ray_t* cells) {
         return wf_write_col(c->path, cells, NULL, &dompath, 0, 0, 0);
     }
     if (c->kind == 'A') return wf_append_a_list(c->path, cells, (int32_t)c->h.count);
-    if (c->kind == 'Z') return wf_append_rewrite(c->path, cells, 1);   /* a container is rewritten with its codec */
+    if (c->kind == 'Z') return wf_append_rewrite(c->path, cells, &c->h);   /* a container is rewritten with its codec */
     ray_t* bad = c->end < c->size ? q_io_truncate(ray_str_ptr(c->path), c->end) : NULL;
     if (!bad && c->kind == 'N') bad = wf_sa_nested(c, cells);
     if (!bad && c->kind == 'E') {
@@ -2163,7 +2189,8 @@ static ray_t* wf_sa_write(wf_sa_col* c, ray_t* cells) {
     return bad;
 }
 
-/* Best effort, as every writer here: the saved header and trailer back in place, the file cut to its old length. */
+/* Best effort, as every writer here: the saved header and trailer back in place, the file cut to its old length; a
+ * rewritten file and its arena back whole. */
 static void wf_sa_undo(wf_sa_col* c) {
     const char* p = ray_str_ptr(c->path);
     if (c->kind == 'R' || c->kind == 'Z') {
@@ -2180,7 +2207,10 @@ static void wf_sa_undo(wf_sa_col* c) {
         if (e) { ray_error_free(e); q_err_drop(); }
     }
     if (c->arena && c->asize < 0) remove(ray_str_ptr(c->arena));
-    else if (c->arena) {
+    else if (c->arena_saved) {
+        ray_t* e = q_io_write_all(c->arena, ray_data(c->arena_saved), (size_t)q_count(c->arena_saved));
+        if (e) { ray_error_free(e); q_err_drop(); }
+    } else if (c->arena) {
         ray_t* e = q_io_truncate(ray_str_ptr(c->arena), c->asize);
         if (e) { ray_error_free(e); q_err_drop(); }
     }
@@ -2267,6 +2297,7 @@ static ray_t* wf_splay_append_dir(ray_t* dir, ray_t* y, int law, int create, int
     for (int64_t i = 0; i < nc && cols; i++) {
         if (cols[i].path) ray_release(cols[i].path);
         if (cols[i].arena) ray_release(cols[i].arena);
+        if (cols[i].arena_saved && !RAY_IS_ERR(cols[i].arena_saved)) ray_release(cols[i].arena_saved);
         free(cols[i].saved);
     }
     free(cols);
@@ -2296,21 +2327,27 @@ ray_t* q_wirefile_amend(ray_t** args, int64_t n, int dot) {
     ray_t* i = args[1];
     ray_t* y = n == 4 ? args[3] : NULL;
     ray_t* path;
+    int put = 0;
     if (!dot && i && i->type == -RAY_SYM && q_io_names_dir(x)) {   /* one column of the splay (ref/amend.md:258-263) */
         ray_t* nm = ray_sym_str(i->i64);                            /* borrowed */
         if (!nm || !wf_leaf_name(ray_str_ptr(nm), ray_str_len(nm))) return q_err(QE_TYPE);
         path = q_io_dir_path(x, ray_str_ptr(nm), ray_str_len(nm));
         i = NULL;
+        /* `:` writes the column file whole, so a new column needs no old file (kdbx splayed-tables.md:563-566) */
+        put = y && q_registry_row_of(args[2], Q_DYADIC) == q_ops_find(":", 1);
     } else {
         path = q_io_file_path(x);
         if (dot && i && i->type == RAY_LIST && !q_count(i)) i = NULL;
     }
     if (!path) return q_err(QE_TYPE);
     ray_t* bad = q_io_guard_write(ray_str_ptr(path), ray_str_len(path));
-    ray_t* v = bad ? NULL : wf_read_path(path, 1);
+    ray_t* v = bad || put ? NULL : wf_read_path(path, 1);
     if (v && RAY_IS_ERR(v)) { bad = v; v = NULL; }
     ray_t* r = NULL;
-    if (v && i) {
+    if (put && !bad) {
+        ray_retain(y);
+        r = q_eval_apply_concrete(y);
+    } else if (v && i) {
         r = dot ? q_index_amend_dot(v, i, args[2], y) : q_index_amend_at(v, i, args[2], y);
         if (!r || RAY_IS_ERR(r)) ray_release(v);
     } else if (v) {

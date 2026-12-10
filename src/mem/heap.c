@@ -752,7 +752,7 @@ static void ray_release_owned_refs(ray_t* v) {
     if (v->attrs & RAY_ATTR_HAS_INDEX) {
         if (v->index && !RAY_IS_ERR(v->index))
             ray_release(v->index);
-        return;
+        if (v->type != RAY_LIST) return;   /* an indexed general list still owns its items */
     }
 
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool))
@@ -861,7 +861,7 @@ bool ray_retain_owned_refs(ray_t* v) {
     if (v->attrs & RAY_ATTR_HAS_INDEX) {
         if (v->index && !RAY_IS_ERR(v->index))
             ray_retain(v->index);
-        return true;
+        if (v->type != RAY_LIST) return true;
     }
 
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool))
@@ -950,7 +950,7 @@ static void ray_detach_owned_refs(ray_t* v) {
     if (v->type == RAY_INDEX) {
         ray_index_t* ix = ray_index_payload(v);
         switch ((ray_idx_kind_t)ix->kind) {
-        case RAY_IDX_HASH:  ix->u.hash.table = ix->u.hash.chain = NULL; break;
+        case RAY_IDX_HASH: case RAY_IDX_ITEMS: ix->u.hash.table = ix->u.hash.chain = NULL; break;
         case RAY_IDX_SORT:  ix->u.sort.perm = NULL; break;
         case RAY_IDX_BLOOM: ix->u.bloom.bits = NULL; break;
         default: break;
@@ -964,7 +964,7 @@ static void ray_detach_owned_refs(ray_t* v) {
         v->index    = NULL;
         v->_idx_pad = NULL;
         v->attrs   &= (uint8_t)~RAY_ATTR_HAS_INDEX;
-        return;
+        if (v->type != RAY_LIST) return;
     }
 
     if (v->type == RAY_STR) {

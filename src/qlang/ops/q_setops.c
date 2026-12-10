@@ -183,6 +183,8 @@ ray_t* q_distinct_wrap(ray_t* x) {
     }
     if (x->type != RAY_LIST)
         return q_err(QE_TYPE);
+    ray_t* ik = q_attr_index_keys(x, NULL);
+    if (ik) return ik;
     int64_t n = q_count(x);
     int64_t* gid = malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));
     if (!gid) return q_err(QE_WSFULL);

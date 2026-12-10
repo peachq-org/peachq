@@ -1429,7 +1429,7 @@ static ray_t* join_core(ray_t* x, ray_t* y, int exclusive, int append) {
          * The collapse home already leaves mixed lists (`1 2,"a"`) alone. */
         ray_t* c = q_list_collapse(r);
         ray_release(r);
-        if (!x || !ray_is_vec(x)) return c;
+        if (!x || (!ray_is_vec(x) && x->type != RAY_LIST)) return c;
         return q_attr_append_keep(q_attr_letter(x), q_count(x),
                                   q_attr_index_clone(x), c);   /* the retention law; consumes c */
     }
@@ -1514,7 +1514,8 @@ static ray_t* join_vec_grow(ray_t** px, ray_t* y) {
  * block already holds, exactly as a typed vector does through ray_vec_append — a general list IS a pointer vector
  * and pays the same amortised cost.  No collapse: an append is additive, so a list that could not collapse before
  * cannot after (owner ruling 2026-09-14).  `()` is Join's identity (`x:(); x,:1` is 7h) and a dict, table or STR
- * payload keeps join_core's law: NULL for both; on error *px is x at its old length. */
+ * payload keeps join_core's law: NULL for both; on error *px is x at its old length.  ray_list_append drops the
+ * letter it finds, so the retention law re-derives it over the grown list, as q_index_grow does for a vector. */
 static ray_t* join_list_grow(ray_t** px, ray_t* y) {
     ray_t* x = *px;
     if (!x || !y || x->type != RAY_LIST || q_count(x) == 0 || x->rc != 1 || (x->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA)))
@@ -1522,19 +1523,21 @@ static ray_t* join_list_grow(ray_t** px, ray_t* y) {
     int one = ray_is_atom(y) && !q_type_is_str_atom(y);
     if (!one && y->type != RAY_LIST && (!ray_is_vec(y) || y->type == RAY_STR)) return NULL;
     int64_t nx = q_count(x), n = one ? 1 : q_count(y);
+    char lx = q_attr_letter(x);
+    ray_t* held = q_attr_index_clone(x);
     for (int64_t i = 0; i < n; i++) {
         ray_t* e = one ? (ray_retain(y), y) : q_index_elem_at(y, i);
         ray_t* nl = e && !RAY_IS_ERR(e) ? ray_list_append(x, e) : e;
         if (e) ray_release(e);
         if (!nl || RAY_IS_ERR(nl)) {
+            if (held) ray_release(held);
             q_index_ungrow(x, nx, x->attrs);
             *px = x;
             return nl ? nl : q_err(QE_OOM);
         }
         x = nl;
     }
-    *px = x;
-    return x;
+    return *px = q_attr_append_keep(lx, nx, held, x);
 }
 
 /* Plain `,` on a value the caller owns outright — `x[i],:y` is `x[i]: x[i],y` (ref/assign.md:113), the base form,

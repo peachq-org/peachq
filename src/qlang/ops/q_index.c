@@ -12,6 +12,7 @@
 #include "qlang/base/q_type.h"       /* the type/shape axes: keyed, nested, iter */
 #include "lang/internal.h"   /* as_i64 — the int-atom payload accessor */
 #include "vec/vec.h"
+#include "vec/list.h"        /* ray_list_written — a slot handed out for an in-place write */
 #include "table/dict.h"
 #include "mem/heap.h"        /* ray_cow + the vec attr bits — scatter_store, the grow bits */
 #include "ops/idxop.h"       /* ray_index_has / ray_index_drop — the block held across the grow */
@@ -257,9 +258,7 @@ static ray_t* run_positions(ray_t* x, ray_t* sel, ray_t* pos) {
 }
 
 int q_index_is_step(ray_t* d) {
-    ray_t* keys = ray_dict_slots(d)[0];
-    if (!(keys->attrs & RAY_ATTR_SORTED)) return 0;
-    return ray_is_vec(keys) || (q_type_is_table(keys) && (d->attrs & RAY_ATTR_SORTED));
+    return (d->attrs & RAY_ATTR_SORTED) != 0;
 }
 
 /* "the items of i that are outside the domain" step, so a nested probe steps at its atoms (ref/apply.md:308) */
@@ -391,7 +390,7 @@ static ray_t* vec_store(ray_t* x, int64_t ix, ray_t* v) {
         return r ? r : q_err(QE_TYPE);
     }
     if (!RAY_ATOM_IS_NULL(v)) ray_vec_set_null(nx, ix, false);
-    q_attr_store_keep(nx, &ix, 1);
+    nx->attrs &= (uint8_t)~RAY_ATTR_SORTED;          /* an indexed assignment drops `s, sorted or not (Dsgruf) */
     return nx;
 }
 
@@ -738,9 +737,9 @@ static ray_t* scatter_store(ray_t* x, ray_t* sel, ray_t* y) {
     ray_t* nx = ray_cow(x);
     if (!nx || RAY_IS_ERR(nx)) return nx ? nx : q_err(QE_OOM);
     ray_list_unmark(nx);
+    nx->attrs &= (uint8_t)~RAY_ATTR_SORTED;
     if (bc) {
         for (int64_t j = 0; j < n; j++) q_eval_apply_store_elem(nx, ix[j], y);
-        q_attr_store_keep(nx, ix, n);
         return nx;
     }
     uint8_t* dst = (uint8_t*)ray_data(nx);
@@ -755,7 +754,6 @@ static ray_t* scatter_store(ray_t* x, ray_t* sel, ray_t* y) {
     int any = 0;
     for (int64_t j = 0; j < n && !any; j++) any = ray_vec_is_null(nx, ix[j]);
     if (!any && !had) nx->attrs &= (uint8_t)~RAY_ATTR_HAS_NULLS;
-    q_attr_store_keep(nx, ix, n);
     return nx;
 }
 
@@ -889,7 +887,7 @@ static ray_t* dict_put(ray_t* x, ray_t* ky, ray_t* vy, ray_t* pos, int strict) {
         ray_release(pos);
         return q_err(QE_TYPE);
     }
-    if (added && g_in_place && ray_is_vec(slots[0]) && (slots[0]->attrs & RAY_ATTR_SORTED)) {   /* a step domain */
+    if (added && g_in_place && !q_type_is_table(slots[0]) && q_index_is_step(x)) {
         ray_release(pos);
         return q_err(QE_STEP);
     }
@@ -1227,7 +1225,7 @@ static ray_t* leaf1(ray_t* x, ray_t* i0, int64_t p, ray_t* f, ray_t* y) {
     ray_t* nv;
     if (f) {
         ray_t* keys = p >= 0 ? ray_dict_slots(x)[0] : NULL;
-        const q_op_t* row = keys && p >= q_count(keys) && !(keys->attrs & RAY_ATTR_SORTED) && y
+        const q_op_t* row = keys && p >= q_count(keys) && !q_index_is_step(x) && y
                           ? q_registry_row_of(f, Q_DYADIC) : NULL;
         ray_t* s = row ? q_ops_identity(row->name, QI_VALUE) : NULL;
         if (!s && row && q_ops_identity_is_null(row->name)) nv = leaf_apply(NULL, NULL, y);
@@ -1276,7 +1274,7 @@ static ray_t** slot_of(ray_t* x, ray_t* i0) {
     if (p < 0 || p >= q_count(l)) return NULL;
     ray_t** slot = (ray_t**)ray_data(l) + p;
     if (!*slot || RAY_IS_ERR(*slot)) return NULL;
-    ray_list_unmark(l);
+    ray_list_written(l);
     return slot;
 }
 

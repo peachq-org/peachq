@@ -2023,6 +2023,15 @@ static void krepr_into(ray_t* val, char* buf, size_t bufsz, int* tr) {
         if (r) { krepr_into(r, buf + off, bufsz - off, tr); ray_release(r); }
         return;
     }
+    /* A container or general list shows its own attribute before its content's, as a vector does: `s#`s#`a`b!1 2,
+     * `s#+(,`k)!,`s#1 2 (kdbx learn/q4m/8_Tables.md:1580), `s#(+;`a;1) (kdbx ref/value.md:111). */
+    char al = val->type == RAY_TABLE || val->type == RAY_DICT || val->type == RAY_LIST ? q_attr_letter(val) : 0;
+    if (al) {
+        if (bufsz <= 3) { *tr = 1; return; }
+        buf[0] = '`'; buf[1] = al; buf[2] = '#';
+        buf += 3; bufsz -= 3;
+        buf[0] = '\0';
+    }
     /* whatever FLIPS to a dict prints as that flip: table, mapped splay, provider pointer alike — ref/dotq.md:308 */
     if (val->type == RAY_TABLE || q_provider_carrier_is(val)) {
         ray_t* d = q_flip_wrap(val);               /* owned: the column dict, or the pointer's plain pair */
@@ -2035,15 +2044,10 @@ static void krepr_into(ray_t* val, char* buf, size_t bufsz, int* tr) {
     }
     if (val->type == RAY_DICT) {
         /* dict inline `keys!vals` (`(,`a)!,1`); a KEYED TABLE falls out as `(+K)!+V` off the table arm
-         * (kb/pivoting-tables.md:86).  A sorted dict shows its own `s# before its key's: `s#`s#`a`b!1 2. */
+         * (kb/pivoting-tables.md:86). */
         ray_t* kk = ray_dict_keys(val);
         ray_t* vv = ray_dict_vals(val);
         if (kk && vv) {
-            if (q_attr_letter(val)) {
-                if (bufsz <= 3) { *tr = 1; return; }
-                memcpy(buf, "`s#", 3);
-                buf += 3; bufsz -= 3;
-            }
             /* boxed homogeneous runs collapse to typed vectors (`1 2`) */
             ray_t* ck = q_list_collapse(kk);   /* owned */
             ray_t* cv = q_list_collapse(vv);   /* owned */
@@ -2052,9 +2056,9 @@ static void krepr_into(ray_t* val, char* buf, size_t bufsz, int* tr) {
              * leaves a one-item GENERAL list bare, `,1 2!,3` (kdb-q-ext-vscode corpus).  The key lands ONE byte in,
              * so its own rendered text answers that without a staging buffer; unparenthesised, it shifts down. */
             size_t kp = krepr_at(buf, bufsz, 1, ck, tr), kl = kp - 1, pos;
-            int boxed = ck && ck->type == RAY_LIST;
+            int boxed = ck && ck->type == RAY_LIST, flip = ck && ck->type == RAY_TABLE;
             ray_release(ck);
-            if (kl && ((buf[1] == ',' && !boxed) || buf[1] == '+' || memchr(buf + 1, '$', kl))) {
+            if (kl && ((buf[1] == ',' && !boxed) || buf[1] == '+' || flip || memchr(buf + 1, '$', kl))) {
                 buf[0] = '(';
                 pos = kp;
                 if (pos + 1 < bufsz) buf[pos++] = ')'; else *tr = 1;

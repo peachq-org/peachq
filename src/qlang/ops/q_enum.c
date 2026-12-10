@@ -391,6 +391,7 @@ static ray_t* enum_extend(ray_t* x, ray_t* y) {
         if (!nd || RAY_IS_ERR(nd)) return nd ? nd : q_err(QE_OOM);
         grew++;
     }
+    if (grew && d && q_attr_letter(d) == 'u') nd = q_attr_rebuild(nd, 'u');   /* appends keep it unique (wp/symfiles.md:99) */
     if (grew || !d) {
         ray_err_t e = q_env_handle_set(x->i64, nd);   /* retains */
         if (e != RAY_OK) { ray_release(nd); return q_env_err(e); }

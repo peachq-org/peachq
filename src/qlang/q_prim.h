@@ -236,7 +236,7 @@ void   q_attr_parted_adopt(ray_t* v, const uint8_t* vals, int w, int64_t n, cons
  * column (or a remapped q error).  Exposed for the attribute-acceleration
  * C-unit (test/q_attr_accel.c) to exercise the real q set-attribute path. */
 ray_t* q_attr_set_letter(char letter, ray_t* vec);
-ray_t* q_attr_sort_keyed_key(ray_t* y);   /* the in-place half of `s#kt`: borrows y; NULL or the owned error */
+ray_t* q_attr_sort_key(ray_t* y);   /* the in-place half of `s#` on a dict or keyed table: borrows y; NULL or the owned error */
 
 /* q `ssr[s;p;r]` — string search-and-replace (feat/q-string-fns).  Exposed so
  * q_builtins_register can env-bind it (a triadic prefix keyword: the parser

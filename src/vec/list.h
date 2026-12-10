@@ -33,4 +33,8 @@
 
 #include <rayforce.h>
 
+/* An in-place write to a general list the caller holds at rc 1: its index, its sorted marker and its map mark
+ * describe the list as it was.  Every writer of a slot calls it before the write. */
+void ray_list_written(ray_t* list);
+
 #endif /* RAY_LIST_H */

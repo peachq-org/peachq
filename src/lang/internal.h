@@ -617,6 +617,11 @@ double ray_median_dbl_inplace(double* a, int64_t n);
 /* Collection helpers (formerly static in eval.c, now in collection.c) */
 int    atom_eq(ray_t* a, ray_t* b);
 uint64_t ray_item_hash(ray_t* e);
+/* A boxed cell as the rows hash keys it (ray_find_rows_fn), and whether it — or an item of general list c from row
+ * `from` on — holds an enumeration, whose symbols that hash cannot see. */
+uint64_t ray_row_item_hash(ray_t* e);
+int      ray_item_has_enum(ray_t* e);
+int      ray_items_have_enum(ray_t* c, int64_t from);
 ray_t* list_to_typed_vec(ray_t* list, int8_t orig_vec_type);
 
 /* Collection builtins (formerly static in eval.c, now in collection.c) */

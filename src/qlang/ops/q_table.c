@@ -22,10 +22,10 @@
 #include "qlang/ops/q_bang.h"   /* q_bang_enkey — xkey's keying primitive; q_bang — the dicts flip's K!T arm builds */
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — the row-append home's int<->long leniency */
 #include "qlang/ops/q_index.h"  /* q_index_at / q_index_elem_at — group's key gathers */
-#include "qlang/eval/q_eval.h"  /* q_eval_apply_value — plain `,` joins a column with q's own `,` */
-#include "qlang/io/q_splay.h"   /* q_splay_table_path / q_splay_flip — the flip law's two directions */
+#include "qlang/eval/q_eval.h"  /* q_eval_apply_value — plain `,` joins a column with q's own `,`; q_eval_value_wrap */
+#include "qlang/io/q_splay.h"   /* q_splay_table_path / q_splay_flip — the flip law; q_splay_dir_cols */
 #include "qlang/io/q_provider.h" /* the flip pair; carrier cols from the snapshot, meta via hooks */
-#include "qlang/io/q_io.h"      /* q_io_is_fsym / q_io_resource_table — cols and meta of a decoded resource */
+#include "qlang/io/q_io.h"      /* q_io_is_fsym / q_io_resource_table / q_io_names_dir — cols and meta of a handle */
 #include "lang/internal.h"      /* ray_group_fn */
 #include "vec/vec.h"
 #include "ops/idxop.h"          /* ray_index_group_rows — group's per-key rows off the attribute index */
@@ -728,7 +728,7 @@ static ray_t* table_col_join(ray_t* oc, ray_t* pc, int strict) {
         ray_t* j = q_enum_col_concat(oc, pc);
         return j && !RAY_IS_ERR(j) ? q_enum_stamp(j, q_enum_domain(oc)) : j;
     }
-    if (ray_is_vec(oc))
+    if (ray_is_vec(oc) || (oc->type == RAY_LIST && !q_type_is_table(pc)))
         return q_attr_append_keep(q_attr_letter(oc), q_count(oc), q_attr_index_clone(oc), ray_concat_fn(oc, pc));
     if (oc->type != RAY_LIST || !q_type_is_table(pc)) return ray_concat_fn(oc, pc);
     ray_t* recs = q_list_uncollapse(pc);
@@ -868,7 +868,8 @@ static ray_t* flip_dict_of_table(ray_t* k, ray_t* t) {
 ray_t* q_flip_wrap(ray_t* x) {
     if (!x) return q_err(QE_TYPE);
     if (x->type == RAY_TABLE) {
-        int64_t dir = q_splay_table_path(x);
+        /* an immediate map holds its columns, a deferred one its path (kdbx kdb-files.md:374-411) */
+        int64_t dir = q_type_coord_kind(x) == Q_COORD_SPLAY ? 0 : q_splay_table_path(x);
         if (!dir) return q_table_to_dict(x);
         ray_t* k = table_colnames(x);
         if (!k || RAY_IS_ERR(k)) return k ? k : q_err(QE_OOM);
@@ -1077,7 +1078,7 @@ static ray_t* group_idx(ray_t* x) {
 
 ray_t* q_group_wrap(ray_t* x) {
     if (!x) return q_err(QE_TYPE);
-    if (ray_is_vec(x) && ray_index_has(x)) {
+    if ((ray_is_vec(x) || x->type == RAY_LIST) && ray_index_has(x)) {
         ray_t* g = group_idx(x);
         if (g) return g;
     }
@@ -1254,6 +1255,7 @@ ray_t* q_cols_fn(ray_t* x) {
     ray_t* shape = q_io_is_fsym(x) ? q_io_parquet_shape(x, 0) : NULL;
     if (shape) return shape;
     ray_t* dec = q_io_is_fsym(x) ? q_io_resource_table(x) : NULL;
+    if (!dec && q_io_names_dir(x)) return q_splay_dir_cols(x);
     if (dec) {                                /* a resource that decodes to a table
                                                * answers with the decoded columns */
         if (RAY_IS_ERR(dec)) return dec;
@@ -1292,6 +1294,7 @@ ray_t* q_meta_fn(ray_t* x) {
     ray_t* shape = x && q_io_is_fsym(x) ? q_io_parquet_shape(x, 1) : NULL;
     if (shape) return shape;
     ray_t* dec = x && q_io_is_fsym(x) ? q_io_resource_table(x) : NULL;
+    if (!dec && x && q_io_names_dir(x)) dec = q_eval_value_wrap(x);   /* a splay as get maps it (ref/meta.md:99-112) */
     if (dec) {                                /* a resource that decodes to a table, as in q_cols_fn */
         if (RAY_IS_ERR(dec)) return dec;
         ray_t* m = q_meta_fn(dec);

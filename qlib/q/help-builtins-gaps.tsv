@@ -14,8 +14,6 @@
 .Q.ps	unimplemented	not-built
 .Q.st	unimplemented	not-built
 .Q.U	unimplemented	not-built
-.Q.view	unimplemented	not-built
-.Q.vt	unimplemented	not-built
 .Q.Xf	unimplemented	out-of-scope
 .h.ht	unimplemented	not-built
 >>	internal	q 5's second spelling of <> (q-lint issue #2855, unverified)

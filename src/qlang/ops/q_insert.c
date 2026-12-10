@@ -127,15 +127,7 @@ ray_t* q_insert_wrap(ray_t* x, ray_t* y) {
 ray_t* q_upsert_wrap(ray_t* x, ray_t* y) {
     ray_t* pr = q_provider_write(x, y, 1);
     if (pr) return pr;
-    if (q_io_names_dir(x)) {   /* a splay appends per column file (ref/upsert.md:135-150) */
-        int64_t before, added;
-        ray_t* bad = q_wirefile_splay_append(x, y, Q_ROWS_JOIN, 1, &before, &added);
-        if (bad) return bad;
-        ray_retain(x);
-        return x;
-    }
-    if (q_io_is_fsym(x)) return q_wirefile_append(x, y);  /* file target: the one
-                                                           * flat-append kernel */
+    if (q_io_is_fsym(x)) return q_wirefile_append(x, y);  /* a file or a splay: the append door */
     if (x && x->type == -RAY_SYM && q_env_writable(x->i64) != RAY_OK) return q_env_err(RAY_ERR_NOUPDATE);
     ray_t* car = x && x->type == -RAY_SYM ? q_env_handle_peek(x->i64) : x;   /* a carrier, named or as the value */
     if (q_provider_carrier_is(car)) {

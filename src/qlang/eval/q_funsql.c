@@ -13,7 +13,7 @@
 #include "qlang/eval/q_dbg.h"           /* q_dbg_hold — a phrase tree's errors caret the query */
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"         /* q_type_widens, q_type_common — the numeric pair laws */
-#include "qlang/q_prim.h"              /* q_cols_fn, q_attr_sort_keyed_key */
+#include "qlang/q_prim.h"              /* q_cols_fn, q_attr_sort_key */
 #include "qlang/q_registry_internal.h" /* q_take_wrap, q_where_wrap, q_flip_wrap, ... */
 #include "qlang/ops/q_bang.h"
 #include "qlang/ops/q_dollar.h"        /* q_dollar_cast — the Where-form update keeps the column type */
@@ -1389,11 +1389,13 @@ static ray_t* by_select(ray_t* names, ray_t* trees, ray_t* a, ray_t* t,
 }
 
 /* ref/select.md:206 — no sort order, so the key IS ascending, and it is marked as an unassigned `s#r`
- * marks it (kdb writes 62 01 under an unmarked 63).  A key the `s#` verifier cannot vouch for (a nested
- * column: `<=` is item-wise) stays unmarked rather than failing the select. */
+ * marks it (kdb writes 62 01 under an unmarked 63): a select-by's key table (basics/qsql.md:137) and the key list
+ * of an exec by a bare column (KDB-X 5 transcript, Dxmvhf).  An exec of a list by a named By keeps its key table
+ * unmarked, as kb/pivoting-tables.md:79,84 prints it.  A key the `s#` verifier refuses stays unmarked rather than
+ * failing the query. */
 static ray_t* by_mark_sorted(ray_t* r) {
-    if (r && !RAY_IS_ERR(r) && q_type_is_keyed(r)) {
-        ray_t* e = q_attr_sort_keyed_key(r);
+    if (r && !RAY_IS_ERR(r) && q_type_is_dict(r)) {
+        ray_t* e = q_attr_sort_key(r);
         if (e) ray_release(e);
     }
     return r;
@@ -1685,7 +1687,7 @@ static ray_t* ques_select_over(ray_t** args, int64_t n, ray_t* t, int64_t nk) {
         else {
             r = (b->type == -RAY_SYM) ? by_exec_atom(names, trees, a, t, idx)
                                       : by_select(names, trees, a, t, idx);
-            if (b->type != -RAY_SYM && n != 6) r = by_mark_sorted(r);
+            if (n != 6 && (b->type == -RAY_SYM || q_type_is_dict(a) || is_empty_gen(a))) r = by_mark_sorted(r);
             ray_release(names);
             ray_release(trees);
         }
@@ -2370,13 +2372,9 @@ static ray_t* bang_qsql(ray_t** args) {
         if (RAY_IS_ERR(mapped)) return mapped;
         src = mapped;
     }
-    /* A mapped splay refuses schema changes and every write-back — BOTH delete
-     * forms and the name form (kb/splayed-tables.md:350-354: `delete volume
-     * from `trade` and `trade: delete volume from trade` are each 'splay).  A
-     * value-form UPDATE is a plain query over the mapped columns. */
-    if (q_splay_table_path(src)) {
-        if (name >= 0 || !q_type_is_dict(a)) { ray_release(src); return q_err(QE_SPLAY); }
-    }
+    /* A by-name delete or update of a mapped splay rebinds the name to the result, the disk untouched (kdbx
+     * splayed-tables.md:516-536, superseding kb/splayed-tables.md:350); a value-form delete stays 'splay (kb:352-354). */
+    if (q_splay_table_path(src) && name < 0 && !q_type_is_dict(a)) { ray_release(src); return q_err(QE_SPLAY); }
     /* a provider carrier: by-NAME mutation is phase-2 ('nyi); by VALUE the
      * carrier materializes through the provider and updates locally */
     if (q_provider_carrier_is(src)) {
