@@ -476,16 +476,15 @@ static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
         return q_err(QE_IO);
     }
     int64_t take = q_io_clamp((int64_t)st.st_size, &off, want);
-    uint8_t* buf = take > 0 ? (uint8_t*)malloc((size_t)take) : NULL;
-    size_t got = 0;
-    ray_t* out;
-    if (take > 0 && (!buf || fseek(fp, (long)off, SEEK_SET) != 0)) {
-        out = q_err(buf ? QE_IO : QE_OOM);
-    } else {
-        if (buf) got = fread(buf, 1, (size_t)take, fp);
-        out = ray_vec_from_raw(RAY_BYTE_ONLY, buf, (int64_t)got);
+    ray_t* out = ray_vec_new(RAY_BYTE_ONLY, take);
+    if (!RAY_IS_ERR(out)) {
+        if (take > 0 && fseek(fp, (long)off, SEEK_SET) != 0) {
+            ray_release(out);
+            out = q_err(QE_IO);
+        } else {
+            out->len = (int64_t)fread(ray_data(out), 1, (size_t)take, fp);
+        }
     }
-    free(buf);
     fclose(fp);
     return out;
 }
