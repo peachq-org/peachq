@@ -3,7 +3,7 @@
  *
  * Consumers: the `attr` verb, q_fmt's display prefix, `#`'s set-attribute arm
  * (ops/q_takedrop.c), q.q's asc/xasc via `.Q.c.sorted`/`.Q.c.parted`, the three
- * append verbs via q_table.c, and the wire decoder via q_attr_stamp_byte.
+ * append verbs via q_table.c, indexed assignment via q_index.c, and the wire decoder via q_attr_stamp_byte.
  * The lifecycle rule (ARCHITECTURE.md 2026-09-16): a u/g/p letter exists only
  * with its index on the same block — attr_build mints one, and a kx p# column file's
  * waits for its own (q_attr_parted_pending); `s` needs no index, so a caller may vouch for it.
@@ -281,6 +281,48 @@ static ray_t* attr_rebuild(ray_t* v, char letter, bool trusted) {
 }
 
 ray_t* q_attr_rebuild(ray_t* v, char letter) { return attr_rebuild(v, letter, false); }
+
+/* THE indexed-assignment law (docs/attributes-architecture.md § Rules; kdbx learn/q4m/8_Tables.md:1658): `g` follows
+ * the write row by row, `u` and `p` drop (`s` is the store's own, Dsgruf).  x is the exclusive vector about to take
+ * a write at row, its index still on: answers x's letter, with *held the detached `g` block, row unlinked (NULL
+ * when it could not follow). */
+char q_attr_write_hold(ray_t* x, int64_t row, ray_t** held) {
+    *held = NULL;
+    if (!ray_index_has(x)) return 0;
+    char l = q_attr_letter(x);
+    ray_t* b = x->index;
+    ray_retain(b);
+    ray_index_drop(&x);
+    if (l == 'g' && b->rc > 1) {                     /* a copy's block is still its source's */
+        ray_t* c = ray_index_clone(b);
+        ray_release(b);
+        b = c && !RAY_IS_ERR(c) ? c : NULL;
+        if (c && RAY_IS_ERR(c)) ray_error_free(c);
+    }
+    if (b && (l != 'g' || ray_index_unlink(b, x, row) != 1)) { ray_release(b); b = NULL; }
+    *held = b;
+    return l;
+}
+
+/* x's `g` built whole after a write its index did not follow; a build that cannot be made (out of memory) drops
+ * the letter.  x owned in and out, never released. */
+ray_t* q_attr_regroup(ray_t* x) {
+    ray_t* e = x && !RAY_IS_ERR(x) ? attr_build(&x, 'g', false) : NULL;
+    if (e) ray_error_free(e);
+    return x;
+}
+
+/* The written row back into the held block, attached again; a `g` whose block was lost is regrouped.  x owned in
+ * and out, never released. */
+ray_t* q_attr_write_keep(char l, ray_t* held, ray_t* x, int64_t row) {
+    if (l == 'g' && held && x && !RAY_IS_ERR(x) && ray_index_link(held, x, row) == 1) {
+        ray_t* e = ray_index_attach_built(&x, held);
+        if (e && !RAY_IS_ERR(e)) return e;
+        if (e) ray_error_free(e);
+    }
+    if (held) ray_release(held);
+    return l == 'g' ? q_attr_regroup(x) : x;
+}
 
 /* A kx `p#` column file's letter before its index: the PARTED marker on an empty block, in place (a mapped column
  * stays on its map), so `attr` answers from the header byte and nothing is read.  A type no index holds, or whose
