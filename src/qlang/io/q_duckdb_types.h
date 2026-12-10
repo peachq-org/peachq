@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb_types — hub logical-type vocabulary (spec:
  * git show ed7a27283:docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).
  * CONTRACT surface, APPEND-ONLY: never rename/re-mean/re-carrier a row; add a

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_zip — the zip archive (see q_zip.h).  Record layouts are APPNOTE.TXT 6.3.10 § 4.3: the end-of-central-
  * directory record (and its zip64 twin) locates the central directory, each central record names an entry and
  * its local header, and the entry's bytes follow that header. */

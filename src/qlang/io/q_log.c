@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_log — `-11!` streaming execute (see q_log.h).  A log is a shape-A general list — ff 01 00 attr count:int32, then
  * one -8! body per chunk — plain or in a kxzip container, whose plaintext the byte core reads through our fd.  The
  * cursor holds ONE window of the plaintext plus at most the chunk straddling its end: pread from a file, forward reads

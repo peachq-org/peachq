@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_http_client — see q_http_client.h.  Blocking `.Q.hg`/`.Q.hp` client.
  * Behaviour pinned from qdocs ref/dotq.md (clean room); the timeout, size-cap,
  * https-error and redirect policies are doc-unpinned peachq choices (see PR):

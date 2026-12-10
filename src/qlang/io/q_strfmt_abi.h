@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_strfmt_abi — the flat extern "C" seam between peachq's C and the vendored
  * DuckDB fmt.  The re2 boundary's twin (q_re2_abi.h): fmt is C++ and links
  * straight into the executable, so this is a COMPILE-TIME seam, not a module.

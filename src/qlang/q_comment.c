@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_comment — see q_comment.h. */
 #define _POSIX_C_SOURCE 200809L
 

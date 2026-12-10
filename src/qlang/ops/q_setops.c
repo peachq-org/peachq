@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_setops.c — q `distinct` `union` `inter` `except` `cross`.  `except`/`inter` are `x where [not] x in y`
  * (ref/except.md:30, ref/inter.md:18) and `union` is `distinct x,y`, so the set ops own no membership law: the type,
  * rank, null and index laws all arrive from Find.  Table arms compose the family's row primitives; dict/keyed

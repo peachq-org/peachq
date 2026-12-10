@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_gz — the one DEFLATE seam: RFC 1952 gzip, the kxzip zlib stream and a zip entry's raw stream, over
  * vendored zlib (third_party/zlib/README.peachq.md). */
 #ifndef Q_GZ_H

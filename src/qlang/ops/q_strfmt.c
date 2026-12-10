@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_strfmt — the q side of `.str.printf` / `.str.format`.  ALL q knowledge is
  * here; the C++ shim beyond q_strfmt_abi.h sees four lanes and a byte string.
  *

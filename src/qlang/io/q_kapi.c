@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_kapi — the kdb C-API seam and `2:` Dynamic Load.  See q_kapi.h for the overlay identity. */
 
 /* A tag-for-tag marshaller between kdb's type numbers and rayfall's names the byte enumerator RAW:

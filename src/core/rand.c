@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* SplitMix64, counter-based (see rand.h).  The epoch is what lets a seed REACH a
  * counter the seeding thread does not own: a thread with a stale epoch rederives
  * its counter from the current seed on its next draw.  Reproducibility is the

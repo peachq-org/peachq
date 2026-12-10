@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb_params — the `$name` scanner: the parameter markers of a SQL statement as DuckDB's lexer finds them
  * (docs/duckdb-api.md § Parameters), tested row by row against DuckDB's own answer (.duckdb.c.prepnames).  Text
  * only — no libduckdb — so the parser can call it on a box without the library.  Skipped as the lexer skips them:

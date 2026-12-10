@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_key.c — the `key` / `keys` verb bodies (contract: q_key.h). */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_key.h"

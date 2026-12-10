@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_null.c — the `null` verb body.  Split from base/q_type.c (2026-08-02)
  * so base/ holds only the type-axis PREDICATES other code asks: a verb wrapper
  * needs q_list_collapse, and base/ must not reach the registry. */

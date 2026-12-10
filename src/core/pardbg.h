@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 #ifndef RAY_PARDBG_H
 #define RAY_PARDBG_H
 
-/* TEMPORARY test scaffolding for the morsel programme: tools/q-release-beta.sh refuses to cut a release while this
- * file exists.  `grep -rn pardbg` over the repo lists every file and line to delete with it. */
+/* Parallel-test scaffolding: the runtime knobs PEACHQ_PAR_MIN, PEACHQ_PAR_TASK_MORSELS and PEACHQ_PAR_TASK_ROWS,
+ * and the dispatch counters the parallel tests read. */
 
 #include "ops/ops.h"
 #include <stdatomic.h>

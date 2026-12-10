@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_conn — THE connection collector (one home): unions live IPC sockets,
  * q_handles file/fifo/provider records and q_provider detail into one row
  * set; every q-visible connection verb below is a VIEW over that one walk. */

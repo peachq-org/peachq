@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_wirefile — kdb+ on-disk reader (see q_wirefile.h). */
 #define _POSIX_C_SOURCE 200809L   /* lstat */
 #include "qlang/q_count.h"

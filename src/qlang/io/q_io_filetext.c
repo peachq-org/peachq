@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_io_filetext.c — the q `0:` File Text surface: Save Text, Prepare Text,
  * Load CSV, Load Fixed, Key-Value Pairs, plus the `-14!` CSV-quote alias.
  * Oracle: ref/file-text.md (CLEAN ROOM).  Split out of io/q_io.c (2026-07-31),

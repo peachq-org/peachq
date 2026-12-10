@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_splay — the mapped-file authority, with kdb's lifetime (ref/get.md:29: columns are mapped "in and out of memory
  * when querying"; kb/file-compression.md:150: "Columns are mapped for the duration of the select").
  * `get `:dir/` answers the DEFERRED table (ref/flip-splayed.md: the flip of `cols!`:dir/`): names and the directory

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb — peachq's `.duckdb` namespace: the DuckDB bridge.  Contract, type
  * mapping and every decision: docs/duckdb-api.md (sidecar design:
  * git show ed7a27283:docs/superpowers/specs/2026-07-14-duckdb-fidelity-design.md).

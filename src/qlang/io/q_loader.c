@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* io/q_loader.c — the target seam both readers reach, and their byte source (contract in q_loader.h). */
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h" /* q_insert_wrap / q_upsert_wrap — the by-name row-append */

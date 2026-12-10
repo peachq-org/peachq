@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_http — see q_http.h.  Behaviour pinned from qdocs kb/http.md + ref/dotz.md
  * (clean room); doc-unpinned details are peachq-authored and recorded in the PR. */
 #ifndef RAY_OS_WINDOWS

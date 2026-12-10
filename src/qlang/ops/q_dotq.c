@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_dotq.c — the .Q introspection surface: .Q.ty / .Q.qt / .Q.S / .Q.s2
  * (via the .Q.c.* C seam) and .Q.ops (the whole verb surface as a read-only
  * table: the C manifest unioned with the q-source stdlib).

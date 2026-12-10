@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_re2 — the one place a q pattern becomes a compiled RE2, and the cache over
  * it.  RE2 is linked in on every platform (ARCHITECTURE.md, 2026-08-10), so the
  * shim behind q_re2_abi.h is CALLED, never loaded: no availability state, and a

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_termbox — see q_termbox.h.  ONE session at a time; xterm-only by decision
  * (git show b3cb3bcae:actionable-plans/2026-09-15-tui-option-c-spike.md): every terminal we
  * target speaks xterm, so there is no terminfo and one key table serves

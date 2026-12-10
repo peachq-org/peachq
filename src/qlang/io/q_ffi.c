@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_ffi — the .ffi.c.* natives: the KX-ffikdb-compatible FFI core over the
  * vendored libffi (third_party/libffi; surface spec: the published ffikdb
  * reference, adopted Apache-2.0 per the ksql precedent — see `.ffi`).

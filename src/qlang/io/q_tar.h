@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_tar — a tar archive (POSIX ustar, with GNU long names and pax `path` records), read-only over the byte reader;
  * `gz` reads a `.tar.gz`/`.tgz` through the gzip stream.  A tar has no index, so a member is found by walking the
  * 512-byte headers from the start.  A header whose checksum fails, or data cut short, is 'corrupt; a missing

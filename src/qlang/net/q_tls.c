@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_tls — see q_tls.h.  Observables: kb/ssl.md, internal.md:350, dotz.md:215. */
 #include "qlang/q_count.h"
 #include "qlang/net/q_tls.h"

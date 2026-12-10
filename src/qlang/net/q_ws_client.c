@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_ws_client — WebSocket CLIENT open (kb/websockets.md lines 111-185).
  * Surface: (`$":ws://[user:pass@]host:port")"<raw HTTP request>" — a raw HTTP
  * request string applied to a `ws://` file-symbol hsym.  Rides the #223 blocking

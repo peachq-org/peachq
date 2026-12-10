@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* agg_reduce.h — THE whole-vector reduction: a scan of a row range into accumulators, the merge of two scans and the
  * atom an aggregate answers from them.  ray_reduce_vec is what sum, avg, min, max and prd of a vector call. */
 #ifndef RAY_AGG_REDUCE_H

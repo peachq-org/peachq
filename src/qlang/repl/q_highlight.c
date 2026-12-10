@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_highlight — see q_highlight.h.  Token shapes follow q_parse.c's scanner; literals go through q_tok itself. */
 #include "qlang/q_count.h"
 #include "qlang/repl/q_highlight.h"

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_vs_sv.c — the q `vs` / `sv` split-join / base-encode family (ref/vs.md, ref/sv.md), a graduated family home
  * like q_bang.c / q_dollar.c.  Partition and join are lane-uniform over chars and bytes with the result lane taken
  * from x ("type inferred from left hand side"); base-x encode/decode take integer-kinded y — byte and boolean

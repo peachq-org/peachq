@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* Invocation-scoped q statement profiling. The evaluator only calls the hooks while active. */
 #ifndef Q_PROFILE_H
 #define Q_PROFILE_H

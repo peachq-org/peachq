@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_gz — the DEFLATE seam over vendored zlib (see q_gz.h). */
 #include "qlang/q_count.h"
 #include "qlang/net/q_gz.h"

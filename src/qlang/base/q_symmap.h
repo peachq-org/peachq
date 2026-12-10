@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_symmap — THE symbol id (>= 0) -> ordinal map: open addressing over a power-of-two table at most half full, so a
  * probe always ends.  The caller owns what an ordinal means and how long the map lives; an ordinal's address lasts
  * until the next put. */

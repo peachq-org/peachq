@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_provider — the `:pq:<kind>:<alias>` aliases (q_handles_pq names the kinds).  hopen answers the ALIAS SYMBOL and
  * hopen/hclose are the only lifecycle doors over ONE registry alias <-> (kind; token; hopen arg; reserved fd).  The
  * three q kinds are one thing, an int IPC socket from connect, fork or spawn: every message is the peer's own and

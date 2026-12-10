@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_bang — the single C home for the `!` verb.  Principles:
  *  - Value semantics: values -> values, unit-testable in isolation.  The ONE env touch is the
  *    documented `N!`name` amend, which rides q_table_operand + q_table_operand_set exactly as xkey does.

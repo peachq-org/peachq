@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q-side error classes — see q_err.c. */
 #ifndef QLANG_Q_ERR_H
 #define QLANG_Q_ERR_H

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_pq — the standard library's C floor, none of it run at q_runtime_create:
  * the `.pq` AUTOLOAD (the first reference to a `.pq` name, read or write, loads
  * `.pq` once — q_env's hook fires it), the library AUTOLOAD (a missing

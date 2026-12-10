@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_worker — see q_worker.h.  What a forked child keeps and drops is the state table in
  * git show b3cb3bcae:actionable-plans/2026-09-26-forkq-procq-handles.md; each owner forgets its own part without closing or calling a
  * hook (q_sys_forked, q_console_forked, q_handles_forget, q_provider_forget). */

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_eval_internal — the eval family's own seam (the q_table.h pattern, #361):
  * machinery q_eval_apply.c and q_adverb.c share.  Dispatch itself stays in the
  * apply module; files outside eval/ keep to the public q_eval.h. */

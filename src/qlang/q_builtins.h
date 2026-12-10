@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 #ifndef Q_BUILTINS_H
 #define Q_BUILTINS_H
 #include <rayforce.h>

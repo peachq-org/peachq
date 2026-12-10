@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb_codec — the type contract in BOTH directions: the column map over
  * QD_TYPES[], the null law and its boolean companions, and the read/write cell
  * codecs.  Read and write share the map and the null law, so they share a home.

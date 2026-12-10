@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q — the launcher: arg parse, runtime/poll/listener bring-up, `-eval-before` texts, the startup script, `-eval`
  * texts, then REPL / server / exit.  q_dotz.c's option table
  * (q_dotz_opt) is what q consumes from argv; conn_main parses -conn mode's own flags.  The interactive loop lives in
@@ -529,6 +531,8 @@ int main(int argc, char** argv) {
         const char* peach = color ? "\033[38;5;215m" : "";
         const char* grey  = color ? "\033[90m" : "";
         const char* off   = color ? "\033[0m" : "";
+        printf("%sFree for personal and non-production use; commercial production needs a license: type %s\\?license%s\n",
+               grey, peach, off);
         printf("%stype %s\\?%s%s for help, %s\\l pq%s%s loads the standard library%s\n",
                grey, peach, off, grey, peach, off, grey, off);
         fflush(stdout);

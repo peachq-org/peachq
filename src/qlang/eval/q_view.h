@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q views (learn/views.md, ref/view.md) — the `name::expr` dependency
  * mechanism and its introspection surface.  q_view.c carries the design. */
 #ifndef PEACHQ_Q_VIEW_H

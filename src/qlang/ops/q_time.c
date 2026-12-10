@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_time.c — ltime/gtime (ref/gtime.md): a timestamp or datetime moved between UTC and local time at its own instant */
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h"

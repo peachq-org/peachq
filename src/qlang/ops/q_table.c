@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_table.c — the table primitives (flatten / row-at / map-cols / the
  * q_table.h family seam) and the shape verbs built on them:
  * flip, keys, xkey, group, ungroup, cols, meta, fkeys.

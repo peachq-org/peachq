@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_duckdb_internal — the shared surface of the q_duckdb.c three-file split: what
  * q_duckdb.c (lifecycle + verb bodies), q_duckdb_codec.c (the type contract both
  * directions) and q_duckdb_schema.c (declared types) call across the seam.  These

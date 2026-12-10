@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* rand — THE owner of pseudo-random words: every random draw in the process
  * comes from here, so one seed reaches all of them.  A stream is one 64-bit
  * counter c; its draw k is ray_rand_at(c, k), a pure function of the pair, so

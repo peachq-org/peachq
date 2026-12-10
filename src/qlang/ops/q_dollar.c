@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_dollar — the single C home for the `$` verb (contract: q_dollar.h).
  * Value semantics: values -> values; the one runtime read is the live `\W` day for `week$.  q_dollar is
  * the generic registry row; q_dollar_pad / q_dollar_cast / q_dollar_tok /

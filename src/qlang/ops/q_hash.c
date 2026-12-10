@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_hash.c — the `.hash.c.hash[algo;seed;x]` native: the vendored xxHash, rapidhash and MurmurHash3 over the
  * bytes of a string, byte vector or symbol, answering what DuckDB's hashfuncs extension answers for the same
  * bytes and seed (the result law is in .hash).  One native; an algorithm is a table row. */

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_outline — see q_outline.h.  Each statement `\l` would run is parsed by the strict parser and never evaluated.  Its
  * assignments are walked in the order evaluation makes them, so the first global write, the one the load's doc law
  * hands the statement's header to (q_comment.c), is known without a run. */

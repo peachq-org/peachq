@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_join.c — the q join family (feat/q-joins-rebuild): lj/ljf ij/ijf ej uj/ujf
  * pj aj-family asof wj/wj1 + keyed-table lookup
  *

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_console — the console sink.  See
  * q_console.h for the contract; the value->string core stays in q_fmt.c. */
 #include "qlang/q_count.h"

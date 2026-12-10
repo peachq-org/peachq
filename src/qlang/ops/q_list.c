@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* ops/q_list.c — the general list verbs: collapse (the homogeneous-atom-run ->
  * typed-vector home), enlist, til/where, xprev/fills/fill.
  *

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_dbg — see q_dbg.h.  The suspended state IS the C stack: the nested
  * read-eval loop runs where the error was produced, so the failing lambda's
  * q_env locals are live and `:r` feeds the walker in place.  A caret sits under

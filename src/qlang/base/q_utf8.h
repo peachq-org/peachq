@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_utf8 — a Unicode code point as its UTF-8 bytes. */
 #ifndef QLANG_Q_UTF8_H
 #define QLANG_Q_UTF8_H

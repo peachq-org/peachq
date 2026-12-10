@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_repl — see q_repl.h.  Shared by the `q` binary and the qcmd test runner.
  *
  * Two console modes share one line-processing helper (q_ctx_run_line):

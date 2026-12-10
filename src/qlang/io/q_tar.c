@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_tar — the tar archive (see q_tar.h).  Header layout: POSIX.1-2001 ustar (pax) — name 0..100, size 124..136,
  * checksum 148..156, typeflag 156, magic 257, prefix 345..500 — with GNU tar's 'L' long-name record and its
  * base-256 size. */

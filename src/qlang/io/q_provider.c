@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_provider — see q_provider.h.  The handle is the alias SYM; its legacy int twin is a RESERVED real fd (dup of
  * /dev/null), collision-free in the one q_handles space.  Hooks are resolved at CALL time from the live q env; a
  * hook's error propagates unmodified. */

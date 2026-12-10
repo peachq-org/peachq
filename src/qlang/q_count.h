@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_count — kdb `count` as a C int64, the ONE count accessor of the q layer
  * (q_count_fn is the same law boxed as a q value).
  *

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_eval walker — see q_eval.h.  jq-EvalOp shape: visit -> resolve heads
  * (a keyword head is already its value, bound at parse; a symbol is a global:
  * env, then `.z`) -> eval-time forms (`;` seq,

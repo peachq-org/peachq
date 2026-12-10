@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_view — see q_view.h.  aux[1] bit 1 = pending (the stale cache is kept:
  * it IS the self-reference "previous value"), bit 2 = in-recalc ('loop at
  * recalc, not creation).  The env entry is the authority; the name roster

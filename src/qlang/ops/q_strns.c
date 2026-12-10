@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
+// SPDX-License-Identifier: BUSL-1.1
 /* q_strns — the `.str.c.*` strip natives behind `.str`'s Python-shaped
  * `.str` namespace.  In C because character scanning in q is slow and these
  * three are the hot ones; everything else in `.str` stays q.
