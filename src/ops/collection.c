@@ -2276,42 +2276,36 @@ int64_t ray_sorted_bound(ray_t* vec, int64_t lo, int64_t hi, ray_t* key, int64_t
 #undef SORTED_BOUND
 }
 
-/* Same-type flat vectors, with 0 <= first <= vec->len and upper in {0,1}.
- * The caller provides keys->len output slots and ascending domain order.
- * Returns 1 on success, 0 to use scalar search, and -1 on interruption. */
-int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int64_t* out) {
-    int64_t n = vec->len - first, m = keys->len;
-    if (n < 64 || m < 1024) return 0;
-    if (ray_interrupted()) return -1;
+/* The bounds of keys [j0, j0 + m) into out[0..m), every key searched on its own: a run of keys starts afresh,
+ * whatever the keys before it were, so a list cut anywhere answers as the list whole.  Fewer than 1024 keys, and
+ * doubles that do not ascend, take the per-key search.  0 on a lane with no batch (sym, guid). */
+static int sorted_bounds_run(ray_t* vec, ray_t* keys, int64_t j0, int64_t m, int64_t first, int upper, int64_t* out) {
+    int64_t n = vec->len - first;
     int64_t offset = first - upper;
 #define BEFORE(v, k) (upper ? (v) <= (k) : (v) < (k))
 #define ADVANCE(r, k) do {                                                              \
         uint64_t at = (uint64_t)((r) + 1) + (uint64_t)step - 1;                         \
         if (at < (uint64_t)n && BEFORE(p[at], (k))) (r) = (int64_t)at;                  \
     } while (0)
-/* A four-key block can begin at any offset after the gap search. */
-#define POLL(j) do {                                                                    \
-        if (((j) & 0xFFFFF) < 4 && ray_interrupted()) return -1;                        \
-    } while (0)
 #define SORTED_BATCH(T, FLOAT) do {                                                     \
         const T* p = (const T*)ray_data(vec) + first;                                   \
-        const T* q = (const T*)ray_data(keys);                                          \
-        bool ordered = !(FLOAT && isnan((double)q[0]));                                 \
+        const T* q = (const T*)ray_data(keys) + j0;                                     \
+        bool each = m < 1024;                                                           \
+        bool ordered = !each && !(FLOAT && isnan((double)q[0]));                        \
         for (int64_t j = 1; ordered && j < 32; j++)                                     \
             ordered = q[j] >= q[j - 1];                                                 \
         /* Sample the rank span of sparse probes before reusing bounds. */              \
         bool nearby = ordered;                                                          \
-        if (nearby && n / m > 256) {                                                    \
-            int64_t lo = ray_sorted_bound(vec, first, vec->len, keys, 0, upper);        \
-            int64_t hi = ray_sorted_bound(vec, first, vec->len, keys, 31, upper);       \
+        if (nearby && n / keys->len > 256) {                                            \
+            int64_t lo = ray_sorted_bound(vec, first, vec->len, keys, j0, upper);       \
+            int64_t hi = ray_sorted_bound(vec, first, vec->len, keys, j0 + 31, upper);  \
             nearby = hi - lo <= 1024;                                                   \
         }                                                                               \
         int64_t j = 0;                                                                  \
         if (nearby) {                                                                   \
-            int64_t lo = ray_sorted_bound(vec, first, vec->len, keys, 0, upper) - first;\
+            int64_t lo = ray_sorted_bound(vec, first, vec->len, keys, j0, upper) - first;\
             out[0] = lo + offset;                                                       \
             for (j = 1; j < m; j++) {                                                   \
-                POLL(j);                                                                \
                 T k = q[j];                                                             \
                 if (!(k >= q[j - 1])) break;                                            \
                 if (lo == n || !BEFORE(p[lo], k)) {                                     \
@@ -2335,11 +2329,10 @@ int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int
             }                                                                           \
             if (j == m) return 1;                                                       \
         }                                                                               \
-        if (FLOAT && sizeof(T) == sizeof(double) && !ordered) return 0;                 \
+        each = each || (FLOAT && sizeof(T) == sizeof(double) && !ordered);              \
         int64_t stride = 1;                                                             \
         while (stride <= n / 2) stride *= 2;                                            \
-        for (; j <= m - 4; j += 4) {                                                    \
-            POLL(j);                                                                    \
+        for (; !each && j <= m - 4; j += 4) {                                           \
             int64_t a = -1, b = -1, c = -1, d = -1;                                     \
             T ka = q[j], kb = q[j + 1], kc = q[j + 2], kd = q[j + 3];                   \
             for (int64_t step = stride; step > 0; step /= 2) {                          \
@@ -2351,9 +2344,8 @@ int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int
             out[j + 3] = FLOAT && !upper && isnan((double)kd) ? 0 : d + 1 + offset;     \
         }                                                                               \
         for (; j < m; j++) {                                                            \
-            POLL(j);                                                                    \
             out[j] = FLOAT && isnan((double)q[j]) ? (upper ? first - 1 : 0)             \
-                   : ray_sorted_bound(vec, first, vec->len, keys, j, upper) - upper;    \
+                   : ray_sorted_bound(vec, first, vec->len, keys, j0 + j, upper) - upper;\
         }                                                                               \
         return 1;                                                                       \
     } while (0)
@@ -2368,9 +2360,37 @@ int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int
     default: return 0;
     }
 #undef SORTED_BATCH
-#undef POLL
 #undef ADVANCE
 #undef BEFORE
+}
+
+typedef struct {
+    ray_t* vec, *keys;
+    int64_t first, at, *out;
+    int upper;
+} sorted_bounds_t;
+
+/* A task writes its own keys' slots whole, so one run twice writes the same answers. */
+static void sorted_bounds_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    (void)task;
+    const sorted_bounds_t* b = ctx;
+    sorted_bounds_run(b->vec, b->keys, b->at + start, end - start, b->first, b->upper, b->out + b->at + start);
+}
+
+/* kdbx/ref/mt-primitives.md:29: a lookup's probe phase is what runs in parallel.  The keys go to the runner a
+ * slab at a time, the interrupt polled between slabs (a task never polls it), over a domain no task writes.  A
+ * run of no keys answers whether the lane has a batch, before anything is dispatched. */
+int ray_sorted_bounds_vec(ray_t* vec, ray_t* keys, int64_t first, int upper, int64_t* out) {
+    const int64_t slab = INT64_C(1) << 20;
+    int64_t m = keys->len;
+    if (vec->len - first < 64 || m < 1024 || !sorted_bounds_run(vec, keys, 0, 0, first, upper, out)) return 0;
+    sorted_bounds_t b = { .vec = vec, .keys = keys, .first = first, .out = out, .upper = upper };
+    for (; b.at < m; b.at += slab) {
+        if (ray_interrupted()) return -1;
+        ray_run_plan_t plan = ray_run_plan(m - b.at < slab ? m - b.at : slab, ray_pardbg_min(RAY_PARALLEL_THRESHOLD));
+        ray_run(&plan, sorted_bounds_task, &b);
+    }
+    return 1;
 }
 
 bool ray_sorted_span(ray_t* vec, ray_t* a, ray_t* b, int64_t* lo, int64_t* hi) {
