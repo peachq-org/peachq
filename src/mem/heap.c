@@ -304,6 +304,9 @@ static void heap_id_release(int id) {
  * -------------------------------------------------------------------------- */
 _Atomic(uint32_t) ray_parallel_flag = 0;
 
+static _Atomic(bool) heap_gc_immediate = false;
+void ray_heap_gc_immediate(bool on) { atomic_store_explicit(&heap_gc_immediate, on, memory_order_relaxed); }
+
 /* --------------------------------------------------------------------------
  * Helpers
  * -------------------------------------------------------------------------- */
@@ -333,6 +336,7 @@ uint8_t ray_order_for_size(size_t data_size) {
  * -------------------------------------------------------------------------- */
 
 static bool heap_add_pool(ray_heap_t* h, uint8_t order);
+static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p);
 
 /* --------------------------------------------------------------------------
  * Freelist operations (circular sentinel via fl_prev/fl_next)
@@ -423,6 +427,14 @@ static void heap_coalesce(ray_heap_t* h, ray_t* blk,
 /* --------------------------------------------------------------------------
  * heap_add_pool implementation
  * -------------------------------------------------------------------------- */
+
+/* The heap's size, noted against its high-water mark: called wherever pools arrive, and by the stats read. */
+static size_t heap_pool_bytes(ray_heap_t* h) {
+    size_t total = 0;
+    for (uint32_t p = 0; p < h->pool_count; p++) total += BSIZEOF(h->pools[p].pool_order);
+    if (total > h->stats.pool_peak) h->stats.pool_peak = total;
+    return total;
+}
 
 static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     if (h->pool_count >= RAY_MAX_POOLS) return false;
@@ -552,8 +564,11 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
 
     /* --- Cascading split: split from pool_order down to RAY_ORDER_MIN.
      *     Right half of each split → freelist.
-     *     Leftmost min-block = pool header (already set, rc=1). --- */
-    for (uint8_t o = pool_order; o > RAY_ORDER_MIN; o--) {
+     *     Leftmost min-block = pool header (already set, rc=1).
+     *     An oversized pool is one large allocation's own: only its top half is handed out, so nothing small
+     *     settles beside the block and keeps the pool from going back to the OS. --- */
+    uint8_t low = pool_order > RAY_HEAP_POOL_ORDER ? (uint8_t)(pool_order - 1) : RAY_ORDER_MIN;
+    for (uint8_t o = pool_order; o > low; o--) {
         ray_t* right = (ray_t*)((char*)mem + BSIZEOF(o - 1));
         right->mmod  = 0;
         right->order = (uint8_t)(o - 1);
@@ -568,6 +583,7 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     h->pools[h->pool_count].swap_fd    = swap_fd;
     h->pools[h->pool_count].swap_path  = swap_path;  /* NULL when not backed */
     h->pool_count++;
+    heap_pool_bytes(h);
 
     return true;
 }
@@ -1186,6 +1202,13 @@ void ray_free(ray_t* v) {
         heap_coalesce(h, v, pool_base, pool_order);
         RAY_STAT(h->stats.free_count++);
         RAY_STAT(h->stats.bytes_allocated -= block_size);
+        /* Immediate mode: the block's pool goes back whole when nothing else lives in it and the workers are
+         * idle (the reclaim reads every heap), else its pages do. */
+        if (RAY_UNLIKELY(order >= RAY_HEAP_OS_ORDER) &&
+            atomic_load_explicit(&heap_gc_immediate, memory_order_relaxed) &&
+            (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0 ||
+             !heap_reclaim_pool(h, (uint32_t)pidx)))
+            ray_vm_release_block(v, BSIZEOF(order), h->pools[pidx].hugepage != 0);
         return;
     }
 
@@ -1382,9 +1405,11 @@ ray_t* ray_scratch_realloc(ray_t* v, size_t new_data_size) {
  * -------------------------------------------------------------------------- */
 
 void ray_mem_stats(ray_mem_stats_t* out) {
-    if (ray_tl_heap)
+    if (ray_tl_heap) {
+        size_t held = heap_pool_bytes(ray_tl_heap);
         *out = ray_tl_heap->stats;
-    else
+        out->pool_bytes = held;
+    } else
         memset(out, 0, sizeof(*out));
     int64_t sc = 0, sp = 0;
     ray_sys_get_stat(&sc, &sp);
@@ -1648,6 +1673,134 @@ static void dfd_validate_freelists(void) {
 }
 #endif
 
+/* One oversized pool (a large allocation's own) goes back to the OS once every byte of it is free: gc's pass 4 for
+ * each pool, and a free of a block of RAY_HEAP_OS_ORDER or more in immediate mode for its own.  True when pool p of
+ * gh was unmapped (the last pool then sits in slot p).  The caller holds the workers idle. */
+static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p) {
+    ray_pool_hdr_t* phdr = (ray_pool_hdr_t*)gh->pools[p].base;
+
+    if (phdr->pool_order <= RAY_HEAP_POOL_ORDER || gh->pool_count <= 1) return false;
+
+    uint8_t po = phdr->pool_order;
+    uintptr_t pb = (uintptr_t)phdr;
+    uintptr_t pe = pb + BSIZEOF(po);
+    size_t pool_capacity = BSIZEOF(po - 1);          /* the half an oversized pool hands out */
+
+    /* (a) Sum free bytes from owning heap's freelist + slabs */
+    size_t free_bytes = 0;
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        ray_fl_head_t* fh = &gh->freelist[ord];
+        ray_t* blk = fh->fl_next;
+        while (blk != (ray_t*)fh) {
+            if ((uintptr_t)blk >= pb && (uintptr_t)blk < pe)
+                free_bytes += BSIZEOF(ord);
+            blk = blk->fl_next;
+        }
+    }
+    for (int si = 0; si < RAY_SLAB_ORDERS; si++) {
+        for (uint32_t j = 0; j < gh->slabs[si].count; j++) {
+            ray_t* sb = gh->slabs[si].stack[j];
+            if ((uintptr_t)sb >= pb && (uintptr_t)sb < pe)
+                free_bytes += BSIZEOF(RAY_SLAB_MIN + si);
+        }
+    }
+
+    /* (b) Check if ANY blocks from this pool are still in other
+     *     heaps' foreign lists.  If so, we cannot munmap —
+     *     those blocks are threaded into the foreign list and
+     *     dereferencing them after munmap would crash.
+     *     They'll be flushed to the owner on the next GC. */
+    /* Lock the foreign-list scan + purge: keeps the registry-wide
+     * foreign-splice invariant uniform with ray_heap_destroy.
+     * Workers are idle here (ray_parallel_flag == 0), so this is
+     * defensive — never contended in the live GC path. */
+    ray_registry_lock();
+    bool has_foreign = false;
+    for (int fh_id = 0; fh_id < RAY_HEAP_REGISTRY_SIZE && !has_foreign; fh_id++) {
+        ray_heap_t* fh_heap = ray_heap_registry[fh_id];
+        if (!fh_heap || fh_heap == gh) continue;
+        ray_t* fb = fh_heap->foreign;
+        while (fb) {
+            if ((uintptr_t)fb >= pb && (uintptr_t)fb < pe) {
+                has_foreign = true;
+                break;
+            }
+            fb = fb->fl_next;
+        }
+    }
+
+    if (free_bytes < pool_capacity || has_foreign) {
+        ray_registry_unlock();
+        return false;  /* pool has live allocations or dangling foreign refs */
+    }
+
+    /* Pool is empty and no foreign-list refs — safe to munmap.
+     * Remove blocks from owning heap's freelists and slab caches. */
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        ray_fl_head_t* fh = &gh->freelist[ord];
+        ray_t* blk = fh->fl_next;
+        while (blk != (ray_t*)fh) {
+            ray_t* next = blk->fl_next;
+            if ((uintptr_t)blk >= pb && (uintptr_t)blk < pe) {
+                fl_remove(blk);
+                dfd_remove(blk);
+                if (fl_empty(fh))
+                    gh->avail &= ~(1ULL << ord);
+            }
+            blk = next;
+        }
+    }
+    for (int si = 0; si < RAY_SLAB_ORDERS; si++) {
+        uint32_t dst = 0;
+        for (uint32_t j = 0; j < gh->slabs[si].count; j++) {
+            ray_t* sb = gh->slabs[si].stack[j];
+            if ((uintptr_t)sb >= pb && (uintptr_t)sb < pe) {
+                dfd_remove(sb);
+                continue;
+            }
+            gh->slabs[si].stack[dst++] = sb;
+        }
+        gh->slabs[si].count = dst;
+    }
+
+    /* Purge any [pb, pe) blocks from every other heap's foreign
+     * list BEFORE munmap.  The has_foreign check above is racy
+     * vs concurrent ray_free, and any block left here becomes
+     * a dangling pointer that crashes subsequent Pass 4 walks
+     * at fb->fl_next.  Reading fl_next is safe here because
+     * the pool is still mapped. */
+    for (int fh_id = 0; fh_id < RAY_HEAP_REGISTRY_SIZE; fh_id++) {
+        ray_heap_t* fh_heap = ray_heap_registry[fh_id];
+        if (!fh_heap || fh_heap == gh) continue;
+        ray_t** pp = &fh_heap->foreign;
+        ray_t* curr = *pp;
+        while (curr) {
+            ray_t* next = curr->fl_next;
+            if ((uintptr_t)curr >= pb && (uintptr_t)curr < pe) {
+                *pp = next;
+            } else {
+                pp = &curr->fl_next;
+            }
+            curr = next;
+        }
+    }
+    ray_registry_unlock();
+
+    dfd_purge_range(pb, pe);
+    ray_vm_free(phdr->vm_base, BSIZEOF(po));
+    /* File-backed pools also need their fd closed and tempfile
+     * unlinked, mirroring the heap_destroy path. */
+    if (gh->pools[p].backed) {
+        if (gh->pools[p].swap_fd >= 0) close(gh->pools[p].swap_fd);
+        if (gh->pools[p].swap_path) {
+            unlink(gh->pools[p].swap_path);
+            ray_sys_free(gh->pools[p].swap_path);
+        }
+    }
+    gh->pools[p] = gh->pools[--gh->pool_count];
+    return true;
+}
+
 void ray_heap_gc(void) {
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
@@ -1706,136 +1859,8 @@ void ray_heap_gc(void) {
             ray_heap_t* gh = ray_heap_registry[hid];
             if (!gh) continue;
 
-            for (uint32_t p = 0; p < gh->pool_count; ) {
-                ray_pool_hdr_t* phdr = (ray_pool_hdr_t*)gh->pools[p].base;
-
-                /* Skip standard pools and last-remaining pool */
-                if (phdr->pool_order <= RAY_HEAP_POOL_ORDER
-                    || gh->pool_count <= 1) {
-                    p++;
-                    continue;
-                }
-
-                uint8_t po = phdr->pool_order;
-                uintptr_t pb = (uintptr_t)phdr;
-                uintptr_t pe = pb + BSIZEOF(po);
-                size_t pool_capacity = BSIZEOF(po) - BSIZEOF(RAY_ORDER_MIN);
-
-                /* (a) Sum free bytes from owning heap's freelist + slabs */
-                size_t free_bytes = 0;
-                for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
-                    ray_fl_head_t* fh = &gh->freelist[ord];
-                    ray_t* blk = fh->fl_next;
-                    while (blk != (ray_t*)fh) {
-                        if ((uintptr_t)blk >= pb && (uintptr_t)blk < pe)
-                            free_bytes += BSIZEOF(ord);
-                        blk = blk->fl_next;
-                    }
-                }
-                for (int si = 0; si < RAY_SLAB_ORDERS; si++) {
-                    for (uint32_t j = 0; j < gh->slabs[si].count; j++) {
-                        ray_t* sb = gh->slabs[si].stack[j];
-                        if ((uintptr_t)sb >= pb && (uintptr_t)sb < pe)
-                            free_bytes += BSIZEOF(RAY_SLAB_MIN + si);
-                    }
-                }
-
-                /* (b) Check if ANY blocks from this pool are still in other
-                 *     heaps' foreign lists.  If so, we cannot munmap —
-                 *     those blocks are threaded into the foreign list and
-                 *     dereferencing them after munmap would crash.
-                 *     They'll be flushed to the owner on the next GC. */
-                /* Lock the foreign-list scan + purge: keeps the registry-wide
-                 * foreign-splice invariant uniform with ray_heap_destroy.
-                 * Workers are idle here (ray_parallel_flag == 0), so this is
-                 * defensive — never contended in the live GC path. */
-                ray_registry_lock();
-                bool has_foreign = false;
-                for (int fh_id = 0; fh_id < RAY_HEAP_REGISTRY_SIZE && !has_foreign; fh_id++) {
-                    ray_heap_t* fh_heap = ray_heap_registry[fh_id];
-                    if (!fh_heap || fh_heap == gh) continue;
-                    ray_t* fb = fh_heap->foreign;
-                    while (fb) {
-                        if ((uintptr_t)fb >= pb && (uintptr_t)fb < pe) {
-                            has_foreign = true;
-                            break;
-                        }
-                        fb = fb->fl_next;
-                    }
-                }
-
-                if (free_bytes < pool_capacity || has_foreign) {
-                    ray_registry_unlock();
-                    p++;
-                    continue;  /* pool has live allocations or dangling foreign refs */
-                }
-
-                /* Pool is empty and no foreign-list refs — safe to munmap.
-                 * Remove blocks from owning heap's freelists and slab caches. */
-                for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
-                    ray_fl_head_t* fh = &gh->freelist[ord];
-                    ray_t* blk = fh->fl_next;
-                    while (blk != (ray_t*)fh) {
-                        ray_t* next = blk->fl_next;
-                        if ((uintptr_t)blk >= pb && (uintptr_t)blk < pe) {
-                            fl_remove(blk);
-                            dfd_remove(blk);
-                            if (fl_empty(fh))
-                                gh->avail &= ~(1ULL << ord);
-                        }
-                        blk = next;
-                    }
-                }
-                for (int si = 0; si < RAY_SLAB_ORDERS; si++) {
-                    uint32_t dst = 0;
-                    for (uint32_t j = 0; j < gh->slabs[si].count; j++) {
-                        ray_t* sb = gh->slabs[si].stack[j];
-                        if ((uintptr_t)sb >= pb && (uintptr_t)sb < pe) {
-                            dfd_remove(sb);
-                            continue;
-                        }
-                        gh->slabs[si].stack[dst++] = sb;
-                    }
-                    gh->slabs[si].count = dst;
-                }
-
-                /* Purge any [pb, pe) blocks from every other heap's foreign
-                 * list BEFORE munmap.  The has_foreign check above is racy
-                 * vs concurrent ray_free, and any block left here becomes
-                 * a dangling pointer that crashes subsequent Pass 4 walks
-                 * at fb->fl_next.  Reading fl_next is safe here because
-                 * the pool is still mapped. */
-                for (int fh_id = 0; fh_id < RAY_HEAP_REGISTRY_SIZE; fh_id++) {
-                    ray_heap_t* fh_heap = ray_heap_registry[fh_id];
-                    if (!fh_heap || fh_heap == gh) continue;
-                    ray_t** pp = &fh_heap->foreign;
-                    ray_t* curr = *pp;
-                    while (curr) {
-                        ray_t* next = curr->fl_next;
-                        if ((uintptr_t)curr >= pb && (uintptr_t)curr < pe) {
-                            *pp = next;
-                        } else {
-                            pp = &curr->fl_next;
-                        }
-                        curr = next;
-                    }
-                }
-                ray_registry_unlock();
-
-                dfd_purge_range(pb, pe);
-                ray_vm_free(phdr->vm_base, BSIZEOF(po));
-                /* File-backed pools also need their fd closed and tempfile
-                 * unlinked, mirroring the heap_destroy path. */
-                if (gh->pools[p].backed) {
-                    if (gh->pools[p].swap_fd >= 0) close(gh->pools[p].swap_fd);
-                    if (gh->pools[p].swap_path) {
-                        unlink(gh->pools[p].swap_path);
-                        ray_sys_free(gh->pools[p].swap_path);
-                    }
-                }
-                gh->pools[p] = gh->pools[--gh->pool_count];
-                /* Don't increment p — check swapped entry */
-            }
+            for (uint32_t p = 0; p < gh->pool_count; )
+                if (!heap_reclaim_pool(gh, p)) p++;
         }
 
         /* Pass 5: Release physical pages from free blocks in every
@@ -1991,6 +2016,7 @@ void ray_heap_merge(ray_heap_t* src) {
         }
     }
     src->pool_count = 0;
+    heap_pool_bytes(dst);
 }
 
 /* --------------------------------------------------------------------------

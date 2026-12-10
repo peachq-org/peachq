@@ -161,6 +161,8 @@ typedef struct {
     size_t direct_bytes;     /* bytes in direct mmaps */
     size_t sys_current;      /* sys allocator: current mmap'd bytes */
     size_t sys_peak;         /* sys allocator: peak mmap'd bytes */
+    size_t pool_bytes;       /* the heap's size: bytes of every pool it holds from the OS */
+    size_t pool_peak;        /* the largest pool_bytes so far */
 } ray_mem_stats_t;
 
 /* ===== Forward Declarations (internal types) ===== */
@@ -184,12 +186,16 @@ void     ray_mem_stats(ray_mem_stats_t* out);
 
 void ray_heap_gc(void);
 void ray_heap_release_pages(void);
+/* q's `\g` mode, process-wide: immediate returns a freed block of RAY_HEAP_OS_ORDER or more to the OS at the free
+ * (kdbx/ref/syscmds.md:301-303); deferred, the default, leaves every free to the next ray_heap_gc. */
+void ray_heap_gc_immediate(bool on);
 
 /* --------------------------------------------------------------------------
  * Constants
  * -------------------------------------------------------------------------- */
 #define RAY_HEAP_POOL_ORDER  25      /* 32 MB standard pool */
 #define RAY_HEAP_MAX_ORDER   38      /* 256 GB max pool */
+#define RAY_HEAP_OS_ORDER    27      /* a block past 64 MB: the object immediate mode hands back at once */
 #define RAY_HEAP_FL_SIZE     (RAY_HEAP_MAX_ORDER + 1)
 #define RAY_MAX_POOLS        512
 

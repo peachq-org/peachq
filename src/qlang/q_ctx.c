@@ -22,7 +22,7 @@
                                    * q_str_split_lines / q_str_charv_out — a whole-text file as read0's lines */
 #include "qlang/q_builtins.h"     /* q_dotq_sha1_fn — a known file's digest */
 #include "qlang/q_dotz.h"         /* q_dotz_quiet — `-q` silences a transcript's prompt and echo, as the piped console's */
-#include "qlang/ops/q_sys.h"      /* q_sys_gc_mode / q_sys_err_trap_mode — the statement-seam policy; q_sys_prompt */
+#include "qlang/ops/q_sys.h"      /* q_sys_err_trap_mode — the statement-seam policy; q_sys_prompt */
 #include "qlang/io/q_io.h"        /* q_io_read_slice — THE byte core a load reads through */
 #include "lang/env.h"             /* ray_fn_binary / ray_fn_vary — the .pq.c.console and .pq.c.timeoutRun natives */
 #include "lang/eval.h"            /* ray_eval_set_remote_value_fn, RAY_FN_NONE */
@@ -87,17 +87,6 @@ void q_ctx_console_close(void) {
     if (g_line.s) ctx_line_done(NULL, "exit");
     ctx_tty_restore();
     if (g_console_close) g_console_close();
-}
-
-/* GC policy has ONE home: this statement seam, covering both doors
- * (run_line, remote_value).  `\g 0` (deferred, the kdb
- * default — basics/syscmds.md#g-garbage-collection-mode) collects NOTHING
- * here, so the default path is byte-for-byte the pre-`\g` behaviour; `\g 1`
- * (immediate) collects after every statement.  ray_heap_gc self-gates its
- * cross-heap passes on ray_parallel_flag == 0, and a statement end is that
- * state by construction. */
-static void ctx_statement_end(void) {
-    if (q_sys_gc_mode()) ray_heap_gc();
 }
 
 /* THE error display: ONE home, ONE form for every statement error — kdb's
@@ -215,7 +204,6 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
         ray_t* stop = q_err(QE_STOP);
         if (!in_load) ctx_line_done(stop, NULL);
         ctx_show_err(out, err, stop);
-        ctx_statement_end();
         q_dbg_statement_end(dbg_prev);
         if (in_load) {             /* a Ctrl-C aborts the load — never suspends */
             if (esig) *esig = q_err(QE_STOP);
@@ -232,21 +220,18 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
                 ray_error_free(r);
                 ray_release(rep);
                 fflush(out);
-                ctx_statement_end();
                 q_dbg_statement_end(dbg_prev);
                 return 0;
             }
             if (rep) { ray_error_free(r); r = rep; }   /* 'e — abort with the re-signal */
             q_err_sig_t t;
             int code = ctx_load_abort(r, out, err, &t);
-            ctx_statement_end();
             q_dbg_statement_end(dbg_prev);
             ctx_load_esig(esig, &t);
             return code;
         }
         ctx_line_done(r, NULL);
         ctx_show_err(out, err, r);
-        ctx_statement_end();
         q_dbg_statement_end(dbg_prev);
         return 0;
     }
@@ -263,7 +248,6 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
     ray_release(r);
     fflush(out);
     if (!in_load && g_line.s) ctx_line_done(NULL, "ok");
-    ctx_statement_end();
     q_dbg_statement_end(dbg_prev);
     return 0;
 }
@@ -663,7 +647,6 @@ void q_ctx_run_value_src(const char* s, size_t n, FILE* out, FILE* err) {
     }
     fflush(out);
     q_console_door(door);
-    ctx_statement_end();
     q_dbg_statement_end(dbg_prev);
 }
 
@@ -934,7 +917,6 @@ int q_ctx_run_load(const char* name, FILE* out, FILE* err) {
     if (rc) ctx_show_err(out, err, r);
     else if (r) ray_release(r);
     fflush(out);
-    ctx_statement_end();
     q_dbg_statement_end(tok);
     return rc;
 }
@@ -981,7 +963,6 @@ ray_t* q_ctx_remote_call(ray_t* fn, ray_t* msg, int kind, char** trace, size_t* 
     if (r && q_err_is(r, QE_STOP)) q_eval_interrupt_served();   /* the client receives it */
     q_ctx_callback_end();
     q_console_door(door);
-    ctx_statement_end();
     if (r && RAY_IS_ERR(r) && !q_dbg_reported(r) && (mode == 2 || kind == Q_CTX_ASYNC)) {
         if (kind == Q_CTX_HTTP) *trace = q_dbg_trace(r, 1, tn);
         else q_dbg_print_trace(stderr, r, mode == 2);

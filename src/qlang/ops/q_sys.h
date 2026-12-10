@@ -37,7 +37,6 @@ int64_t     q_sys_ctx_named(const char* name, size_t len);   /* the context `\d 
 
 /* The live `\g` gc mode (0 deferred / 1 immediate).  Consumed ONLY by the
  * q_ctx statement seam — the one place that acts on it. */
-int q_sys_gc_mode(void);
 
 /* The live `\W` start-of-week day (0 = Saturday) and `\o` offset in seconds east of UTC; false = `0N`, the OS offset. */
 int  q_sys_week_offset(void);

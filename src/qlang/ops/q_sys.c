@@ -181,6 +181,7 @@ void q_sys_cfg_init(void) {
     q_console_clip_set(25, 80);  /* `\c` clip ARMED at the 25 80 default (q_console.c) */
     g_http_rows = 36; g_http_cols = 2000;
     g_gc_mode   = 0;
+    ray_heap_gc_immediate(false);
     g_utc_offset = NULL_I32;     /* 0N — "use the machine offset" */
     g_week_offset = 2;           /* Monday (0 = Saturday) */
     q_tok_date_order_set(0);     /* `\z` — mm/dd/yyyy (state single-homed in q_tok.c) */
@@ -937,7 +938,8 @@ static ray_t* h_P(const char* arg, size_t alen) {
 }
 
 /* `\w` — workspace: 6 longs `used heap peak wmax mmap mphy` (basics/syscmds.md#w-workspace), the one source
- * of .Q.w.  mmap is the splay registry's live mapped bytes; wmax 0 (no -w limit) is a recorded gap.
+ * of .Q.w.  heap is "heap size in bytes", the pools held from the OS, and peak the "maximum heap size so far"
+ * (kdbx/ref/syscmds.md:762-768).  mmap is the splay registry's live mapped bytes; wmax 0 (no -w limit) is a recorded gap.
  * `\w 0|1` → (internalized symbols; their memory), the memory 0: no cheap total, a recorded gap.
  * `\w n` (set the limit) is deferred → 'nyi. */
 static ray_t* h_w(const char* arg, size_t alen) {
@@ -946,7 +948,7 @@ static ray_t* h_w(const char* arg, size_t alen) {
     ray_mem_stats_t st;
     ray_mem_stats(&st);
     int64_t vals[6] = {
-        (int64_t)st.bytes_allocated, (int64_t)st.sys_current, (int64_t)st.peak_bytes, 0, q_splay_mapped_bytes(),
+        (int64_t)st.bytes_allocated, (int64_t)st.pool_bytes, (int64_t)st.pool_peak, 0, q_splay_mapped_bytes(),
         ray_phys_mem(),
     };
     ray_t* v = ray_vec_new(RAY_I64, 6);
@@ -993,20 +995,19 @@ static ray_t* h_C(const char* rest, size_t restlen) {
     return NULL;
 }
 
-/* `\g` — garbage-collection mode.  `\g`→`0i`; `\g 0|1` sets it.  The mode is
- * ACTED ON solely at the q_ctx statement seam (ctx_statement_end) — kdb also
- * runs .Q.gc[] on the set itself; a `\g 1` line gets that via the seam, a
- * `\g 0` set-time collect is a recorded deferral (one place decides). */
+/* `\g` — garbage-collection mode (kdbx/ref/syscmds.md:287-306).  `\g`→`0i`; `\g 0|1` sets it and collects ("Setting
+ * the garbage-collection mode will automatically call .Q.gc[]").  The heap acts on the mode at each free: 1 hands a
+ * freed object past 64 MB back to the OS there, 0 leaves it to .Q.gc[]. */
 static ray_t* h_g(const char* arg, size_t alen) {
     if (alen == 0) return ray_i32(g_gc_mode);
     int64_t v;
     if (!parse_i64(arg, alen, &v)) return q_err(QE_PARSE);
     if (v != 0 && v != 1) return NULL;               /* only 0|1 valid */
     g_gc_mode = (int32_t)v;
+    ray_heap_gc_immediate(v == 1);
+    ray_heap_gc();
     return NULL;
 }
-
-int q_sys_gc_mode(void) { return (int)g_gc_mode; }
 
 int q_sys_err_trap_mode(void) { return (int)g_err_trap; }
 
