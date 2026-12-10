@@ -1579,13 +1579,15 @@ ray_t* q_index_assign_wrap(ray_t* x, ray_t* y) {
  * the column's domain and widened (append memcpy's esz bytes — so the domain must match and every id fit);
  * HAS_NULLS is derived from the result (so it is OR'd in here); a STR column merges pools.  A general list takes
  * each item of a list or typed vector as one cell and never collapses (an append is additive: owner 2026-09-14);
- * a table, dict or STR payload keeps the copying join's law.  An index-backed letter is admitted: its block is
- * lifted off before the first write and the retention law extends or drops it. */
+ * a table, dict or STR payload keeps the copying join's law.  An enum takes positions of its own domain (the
+ * caller coerces).  An index-backed letter is admitted: its block is lifted off before the first write and the
+ * retention law extends or drops it. */
 int q_index_growable(ray_t* x, ray_t* y) {
     if (!x || !y || x->mmod || (x->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_LINK)) ||
         (y->attrs & RAY_ATTR_SLICE))
         return 0;
     if (x->type == RAY_LIST) return y->type == RAY_LIST || (ray_is_vec(y) && y->type != RAY_STR);
+    if (x->type == RAY_ENUM) return y->type == RAY_ENUM && q_enum_domain(x) == q_enum_domain(y);
     if (!ray_is_vec(x) || x->type == RAY_STR || y->type != x->type) return 0;
     if (x->type == RAY_SYM) {
         if (ray_sym_vec_domain(x) != ray_sym_vec_domain(y)) return 0;
@@ -1606,7 +1608,7 @@ ray_t* q_index_grow(ray_t** px, ray_t* y) {
     ray_t* held = ray_index_has(x) ? x->index : NULL;
     if (held) { ray_retain(held); ray_index_drop(&x); }
     uint8_t esz = ray_sym_elem_size(y->type, y->attrs), xesz = ray_sym_elem_size(x->type, x->attrs);
-    int nulls = 0;
+    int nulls = x->type == RAY_ENUM && (y->attrs & RAY_ATTR_HAS_NULLS);
     x->attrs &= (uint8_t)~RAY_ATTR_SORTED;               /* append keeps attrs; the law re-derives s */
     for (int64_t i = 0, n = q_count(y); i < n; i++) {
         ray_t* nv;
@@ -1628,6 +1630,7 @@ ray_t* q_index_grow(ray_t** px, ray_t* y) {
         x = nv;
     }
     if (nulls) x->attrs |= RAY_ATTR_HAS_NULLS;
+    q_enum_attr_set(x, 0);                               /* an enum's s rides its domain slot: the copying join drops it */
     *px = q_attr_append_keep(lx, nx, held, x);
     return NULL;
 }
