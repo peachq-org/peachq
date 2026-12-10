@@ -1933,6 +1933,30 @@ int q_io_names_dir(ray_t* x) {
     return dir;
 }
 
+int64_t q_io_slashed(const char* sp, size_t n) {
+    if (n && sp[n - 1] == '/') return ray_sym_intern_runtime(sp, n);
+    char* d = (char*)malloc(n + 1);
+    if (!d) return -1;
+    memcpy(d, sp, n);
+    d[n] = '/';
+    int64_t sym = ray_sym_intern_runtime(d, n + 1);
+    free(d);
+    return sym;
+}
+
+ray_t* q_io_set_dir(ray_t* x, ray_t* y) {
+    ray_t* s = q_io_is_fsym(x) ? ray_sym_str(x->i64) : NULL;          /* borrowed */
+    int64_t id = s ? q_io_slashed(ray_str_ptr(s), ray_str_len(s)) : -1;
+    if (id < 0) return s ? q_err(QE_OOM) : q_err(QE_TYPE);
+    ray_t* d = ray_sym(id);
+    ray_t* r = q_io_set(d, y);
+    ray_release(d);
+    if (RAY_IS_ERR(r)) return r;
+    ray_release(r);
+    ray_retain(x);
+    return x;
+}
+
 ray_t* q_io_set(ray_t* x, ray_t* y) {
     ray_t* pr = q_provider_write(x, y, 0);   /* a table coordinate -> .X.set */
     if (pr) return pr;

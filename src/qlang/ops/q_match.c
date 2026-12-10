@@ -146,6 +146,12 @@ static int match_rec(int tol, ray_t* a, ray_t* b) {
     if (a->type == RAY_DICT || a->type == RAY_TABLE) {
         ray_t** ea = (ray_t**)ray_data(a);
         ray_t** eb = (ray_t**)ray_data(b);
+        /* a deferred splay holds its path, not its data (kdbx kdb-files.md:394-411), so it matches as cols!`:dir/:
+         * never the table that was set (qlings ts16 on q 5f) */
+        uint8_t ka = q_type_coord_kind(a), kb = q_type_coord_kind(b);
+        int da = a->type == RAY_TABLE && (ka == Q_COORD_SPLAY_DEFERRED || ka == Q_COORD_SPLAY_UNRESOLVED);
+        int db = b->type == RAY_TABLE && (kb == Q_COORD_SPLAY_DEFERRED || kb == Q_COORD_SPLAY_UNRESOLVED);
+        if (da || db) return da && db && q_type_coord_sym(a) == q_type_coord_sym(b) && match_go(tol, ea[0], eb[0]);
         return match_go(tol, ea[0], eb[0]) && match_go(tol, ea[1], eb[1]);
     }
     if (a->type == RAY_LIST || ray_is_vec(a)) {

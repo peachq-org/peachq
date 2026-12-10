@@ -12,7 +12,7 @@
 #include "qlang/q_count.h"
 #include "qlang/io/q_splay.h"
 #include "qlang/io/q_handles.h" /* a `:pq:` coordinate is never a splay directory */
-#include "qlang/io/q_io.h"           /* q_io_file_path, q_io_guard — the restricted path rule */
+#include "qlang/io/q_io.h"           /* q_io_file_path, q_io_guard — the restricted path rule; q_io_slashed */
 #include "qlang/net/q_wirefile.h"
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"      /* q_type_coord_mark — THE aux mark that says "flipped from a coordinate" */
@@ -93,7 +93,8 @@ static splay_region* g_regs = NULL;
 static int64_t g_regn = 0, g_regcap = 0;
 static int64_t g_mapped_bytes = 0;
 static int64_t g_reg_created = 0, g_reg_freed = 0;
-static int64_t g_asks = 0;      /* cumulative "is this table deferred?" — the witness that no list is searched */
+static int64_t g_asks = 0;      /* cumulative "is this table deferred?" — the witness that no argument is searched */
+static int g_held = 0;          /* a container has taken a partitioned table unread: until then no list is searched */
 static int64_t g_zblocks = 0;   /* cumulative blocks inflated — the laziness witness */
 static volatile sig_atomic_t g_zfault = 0;   /* a fault-time inflate failed since the last ask */
 
@@ -894,17 +895,24 @@ ray_t* q_splay_deferred_map(ray_t* t, ray_t* want) {
     return m || q_type_coord_kind(t) != Q_COORD_SPLAY_DEFERRED ? m : q_splay_absent(t, want);
 }
 
-ray_t* q_splay_absent(ray_t* t, ray_t* want) {
-    ray_t* ids = splay_wanted(t, want);
-    if (RAY_IS_ERR(ids)) return ids;
-    ray_t* hs = ray_sym(q_type_coord_sym(t));
+/* why folder `dirsym` gives no columns `ids`: the OS on the first column file (loading-db.md:283-286), else 'io */
+static ray_t* splay_missing(int64_t dirsym, ray_t* ids) {
+    ray_t* hs = ray_sym(dirsym);
     ray_t* dir = q_io_file_path(hs);
     ray_t* col = dir && q_count(ids) ? splay_col_path(dir, ray_vec_get_sym_id(ids, 0)) : NULL;
+    ray_t* e = col ? q_io_guard(ray_str_ptr(col), ray_str_len(col)) : NULL;
     struct stat st;
-    ray_t* e = col && stat(ray_str_ptr(col), &st) != 0 ? q_err_os(ray_str_ptr(col), ray_str_len(col)) : q_err(QE_IO);
+    if (!e) e = col && stat(ray_str_ptr(col), &st) != 0 ? q_err_os(ray_str_ptr(col), ray_str_len(col)) : q_err(QE_IO);
     if (col) ray_release(col);
     if (dir) ray_release(dir);
     ray_release(hs);
+    return e;
+}
+
+ray_t* q_splay_absent(ray_t* t, ray_t* want) {
+    ray_t* ids = splay_wanted(t, want);
+    if (RAY_IS_ERR(ids)) return ids;
+    ray_t* e = splay_missing(q_type_coord_sym(t), ids);
     ray_release(ids);
     return e;
 }
@@ -920,14 +928,20 @@ ray_t* q_splay_deferred_rows(ray_t* t, ray_t* want, int64_t lo, int64_t n) {
     return splay_deferred_table(t, want, lo, n);
 }
 
-/* A value entering a list or dict (q_splay_contained, which sends only tables here): a deferred table goes in mapped
- * at once, as `get` without the slash answers it, so no container holds a deferred table and no verb searches one
- * for it.  Consumes t: t itself, its mapped table, or a RAY_ERROR. */
+/* A value entering a list or dict (q_splay_contained, which sends only tables here): a deferred splay goes in mapped
+ * at once, as `get` without the slash answers it; a partitioned table goes in unread, as a name holds it (TorQ
+ * pubsub.q:106-110 lists every table, partitions missing some).  Consumes t: t itself, its mapped table, or a RAY_ERROR. */
 ray_t* q_splay_contained_table(ray_t* t) {
+    if (q_splay_table_named(t)) {
+        g_held = 1;
+        return t;
+    }
     ray_t* m = q_splay_deferred_map(t, NULL);
     if (m) ray_release(t);
     return m ? m : t;
 }
+
+int q_splay_any_held(void) { return g_held; }
 
 /* One column of a deferred table by name, mapped and owned — a dotted name, a foreign-key walk.  NULL when t is
  * not deferred, does not resolve or has no such column; a RAY_ERROR when its files are bad. */
@@ -952,17 +966,6 @@ static ray_t* splay_vec_file(ray_t* path) {
     return h.mappable ? splay_read(path, &h) : NULL;
 }
 
-/* the handle sym of the folder a slash-less `:dir names, or -1 */
-static int64_t splay_slashed(const char* sp, size_t sn) {
-    char* d = (char*)malloc(sn + 1);
-    if (!d) return -1;
-    memcpy(d, sp, sn);
-    d[sn] = '/';
-    int64_t sym = ray_sym_intern_runtime(d, sn + 1);
-    free(d);
-    return sym;
-}
-
 /* `get` of a `:path sym atom: `:dir/` the deferred table, `:dir` the same folder mapped at once, a `:file` of one
  * fixed-width vector that vector mapped.  NULL for anything else (the caller falls through to the flat reader), or
  * a RAY_ERROR: a header that does not validate, a file that will not map. */
@@ -984,7 +987,7 @@ ray_t* q_splay_get(ray_t* x) {
         if (path) ray_release(path);
         if (v || !have || !S_ISDIR(st.st_mode)) return v;
         /* `get `:db/t` reads the folder `get `:db/t/` names (kb/splayed-tables.md:273), mapped at once */
-        dirsym = splay_slashed(sp, sn);
+        dirsym = q_io_slashed(sp, sn);
         if (dirsym < 0) return q_err(QE_OOM);
     }
     ray_t* err = NULL;
@@ -1116,6 +1119,20 @@ ray_t* q_splay_named_rows(ray_t* t, ray_t* parts) {
     return r;
 }
 
+ray_t* q_splay_named_count(ray_t* t) {
+    return q_eval_apply_concrete(q_eval_apply_call_name(".Q.i.count", 10, &t, 1));
+}
+
+ray_t* q_splay_dir_cols(ray_t* x) {
+    ray_t* p = q_io_dir_path(x, ".d", 2);
+    if (!p) return q_err(QE_TYPE);
+    ray_t* d = q_io_guard(ray_str_ptr(p), ray_str_len(p));
+    if (!d) d = q_wirefile_read_column(p);
+    ray_release(p);
+    if (d && !RAY_IS_ERR(d) && d->type != RAY_SYM) { ray_release(d); d = q_err(QE_CORRUPT); }
+    return d ? d : q_err(QE_IO);
+}
+
 /* the length of the mounted segment p lies in (a link there may lead out, and q_io_guard_lend decides whether the
  * partition's reads may follow it), 0 for any other path */
 static size_t splay_segment(const char* p, size_t n) {
@@ -1133,7 +1150,7 @@ ray_t* q_splay_part_fn(ray_t** args, int64_t n) {
     if (!q_type_strict_i64(args[2], &rows) || rows < 0) return q_err(QE_TYPE);
     ray_t* s = ray_sym_str(args[0]->i64);                               /* borrowed */
     size_t sn = s ? ray_str_len(s) : 0;
-    int64_t dirsym = sn > 1 && ray_str_ptr(s)[0] == ':' ? splay_slashed(ray_str_ptr(s), sn) : -1;
+    int64_t dirsym = sn > 1 && ray_str_ptr(s)[0] == ':' ? q_io_slashed(ray_str_ptr(s), sn) : -1;
     size_t rn = dirsym < 0 ? 0 : splay_segment(ray_str_ptr(s) + 1, sn - 1);
     if (rn) q_io_guard_lend(ray_str_ptr(s) + 1, rn);
     ray_t* err = NULL;
@@ -1141,6 +1158,7 @@ ray_t* q_splay_part_fn(ray_t** args, int64_t n) {
     /* the row read where the partition holds more than `rows` (q_splay_deferred_rows' seam), else the mapped whole */
     ray_t* m = e && rows < INT64_MAX ? splay_table(e, args[1], 0, rows) : NULL;
     if (!m) m = e ? splay_table(e, args[1], 0, -1) : err;
+    if (!m && dirsym >= 0) m = splay_missing(dirsym, args[1]);
     if (rn) q_io_guard_lend(NULL, 0);
     return m ? m : q_err(QE_IO);
 }

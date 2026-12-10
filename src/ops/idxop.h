@@ -47,6 +47,7 @@
 
 #include <rayforce.h>
 #include "mem/heap.h"  /* RAY_ATTR_HAS_INDEX */
+#include "lang/eval.h" /* ray_cell_eq_t */
 
 /* Index kinds.  Stored in ray_index_t.kind. */
 typedef enum {
@@ -78,6 +79,10 @@ typedef enum {
      * allocated on first touch — keeps a sparse id set from paying for the gap.
      * One kind carries all three kdb letters (see the codes arm below); heap-only. */
     RAY_IDX_CODES      = 8,
+    /* A general list's items: the HASH arm's table, chain and first list, keyed by each item's rows hash
+     * (ray_row_item_hash) and met under the builder's eq.  A separate kind so every lane-reading HASH front
+     * declines a boxed parent. */
+    RAY_IDX_ITEMS      = 9,
 } ray_idx_kind_t;
 
 /* 4096 ids per page: 32 KB of int64 slots, so a dense domain costs one directory
@@ -127,7 +132,7 @@ typedef struct {
 
     /* Kind-specific payload.  All ray_t* fields are owning refs. */
     union {
-        struct {                /* RAY_IDX_HASH */
+        struct {                /* RAY_IDX_HASH, RAY_IDX_ITEMS */
             /* Chained open-addressing.  table[cap] holds the head rid+1 for
              * each bucket (0 = empty); cap is a power of two, so the mask is
              * table->len - 1 (ray_index_hash_mask).  chain[parent->len] holds
@@ -141,6 +146,7 @@ typedef struct {
             ray_t*   chain;     /* RAY_I64 vec, parent->len entries */
             ray_t*   first;     /* RAY_I64 vec, one entry per distinct key; NULL on a UNIQUE build (til n) */
             int64_t  n_keys;    /* number of non-null rows indexed */
+            ray_cell_eq_t eq;   /* ITEMS: the builder's sameness for two items; NULL on HASH */
         } hash;
         struct {                /* RAY_IDX_SORT */
             ray_t* perm;        /* RAY_I64 vec, perm[i] = row id at sorted pos i */
@@ -236,6 +242,13 @@ ray_t* ray_index_attach_hash (ray_t** vp);
 /* Unique hash without a first-row list. Verify rejects duplicate non-null
  * keys during construction. The q caller owns the null policy. */
 ray_t* ray_index_attach_hash_unique(ray_t** vp, bool verify);
+/* An ITEMS index over a general list.  keyset keeps the first-row list (group, distinct); verify refuses a
+ * repeated item with a "domain" error.  A slice, or an enumeration among the items (the rows hash cannot see its
+ * symbols), is a "type" error.  *vp untouched on any error. */
+ray_t* ray_index_attach_items(ray_t** vp, bool keyset, bool verify, ray_cell_eq_t eq);
+/* The first row of col that holds item: -1 none, -2 no fresh ITEMS index or an item it cannot key (the caller
+ * scans). */
+int64_t ray_index_item_row(ray_t* col, ray_t* item);
 /* Try a verified PART directory for sparse integer runs. NULL declines, an
  * error fails, and a live result is the owned indexed column in *vp. */
 ray_t* ray_index_try_part_runs(ray_t** vp);
@@ -534,6 +547,7 @@ ray_t* ray_attr_drop_fn(ray_t* v);              /* (.attr.drop v) -> v cleared *
 ray_t* ray_attr_stamp_marker(ray_t* v, uint8_t mark); /* borrow v -> owned; stamp marker bit */
 ray_t* ray_attr_mark_attach (ray_t* v, uint8_t mark); /* no cow — mutates v in place (see impl) */
 bool   ray_attr_verify_contiguous(const ray_t* v);    /* each value one contiguous run? */
+bool   ray_attr_verify_ascending(const ray_t* v);     /* non-descending, nulls first?  A keyable type's lane. */
 bool   ray_attr_keyable(int8_t t);                    /* a hash index can key it: numeric families and guid */
 
 #endif /* RAY_IDXOP_H */

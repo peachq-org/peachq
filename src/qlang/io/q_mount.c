@@ -158,9 +158,9 @@ ray_t* q_mount_dir(const char* path, int scripts) {
     if (!q_io_abs_path(path, abs, sizeof abs) || !mount_is_dir(abs)) return q_err(QE_OS);
     size_t n = strlen(abs);
     while (n > 1 && abs[n - 1] == '/') abs[--n] = '\0';
-    /* the opened directory becomes the current directory (syscmds.md) */
-    if (chdir(abs) != 0) return q_err(QE_OS);
-    if (!mount_has_dotd(abs, n)) return mount_root(abs, n, scripts);
+    /* an opened database becomes the current directory (syscmds.md); a splayed table's does not
+     * (wp/foreign-keys.md:386-416 loads db/t, then db/companyInfo, from where it started) */
+    if (!mount_has_dotd(abs, n)) return chdir(abs) != 0 ? q_err(QE_OS) : mount_root(abs, n, scripts);
     const char* base = strrchr(abs, '/');
     base = base ? base + 1 : abs;
     size_t bn = strlen(base);

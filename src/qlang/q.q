@@ -118,8 +118,9 @@
 / `save `t` is `` `:t set t ``.  An .ext .h.tx does not key signals that ext (`xlsx).
 .q.save:{f:{p:"." vs last "/" vs 1_string h:hsym x;$[2>count p;h set get `$"." sv p;not (e:`$last p) in key .h.tx;'e;4h=type r:.h.tx[e] get `$"." sv -1_p;h 1: r;h 0: r]};$[-11h=type x;f x;11h=type x;f each x;'`type]}
 / ref/load.md: `load `t` is `t:get `:t` - the file's name IS the global's, and the name is
-/ returned; a filesymbol names the same global.  The directory-recursion arm is deferred.
-.q.load:{(`$last "/" vs 1_string h) set get h:hsym x}'
+/ returned; a filesymbol names the same global.  A directory that is no splay loads as a dictionary of its
+/ entries, recursing (kdbx ref/load.md:16,44-61).
+.q.load:{(`$last "/" vs {$["/"=last x;-1_x;x]}1_string h) set {$[(11h=type k)&not x~k:key x;$[`.d in k;get x;k!.z.s each ` sv/:x,/:k];get x]} h:hsym x}'
 / ref/save.md rsave, ref/load.md rload: a table name and the splayed directory of the same name; ref/dsave.md: each
 / table enumerated against the root (the first item of x), `p# on its first column, splayed under the path x
 .q.rsave:{(`$":",string[x],"/") set get x}'

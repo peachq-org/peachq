@@ -43,13 +43,14 @@
 .Q.ts:{-34!(x;y)};
 
 / ---- Enumeration (ref/dotq.md en/ens; KX 2025.01.17 enxs): `?` grows the domain and enumerates, as f (only `$`) would
-/ but for a null the domain file lacks: that one is the null position (owner 2026-11-15).
+/ but for a null the domain file lacks: that one is the null position (owner 2026-11-15).  A column of sym vectors is
+/ enumerated item by item since V3.4 (kb/splayed-tables.md:206-213).
 .Q.enxs:{[f;d;t;n]
   if[not f~($);'"nyi"];
   if[not 98h=type t;'"type"];
-  c:where 11h=type each flip t;
+  c:where {$[11h=type x;1b;0h<>type x;0b;(0<count x)and all 11h=type each x]} each flip t;
   h:$[d~(::);n;` sv d,n];
-  @[t;c;:;1_h?/:(enlist`symbol$()),t c]};
+  @[t;c;:;1_{[h;x] $[0h=type x;(0,sums -1_count each x)_h?raze x;h?x]}[h] each (enlist`symbol$()),t c]};
 .Q.en:{[d;t] .Q.enxs[$;d;t;`sym]};
 .Q.ens:{[d;t;n] .Q.enxs[$;d;t;n]};
 
@@ -116,9 +117,14 @@
 
 / ---- Partitioned and segmented databases (kb/partition.md, database/segment.md, ref/dotq.md) ----
 / Before a database is loaded the surface is a well-typed EMPTY date-partitioned one (`type .Q.pv` -> 14h), not a
-/ 'name error. `.Q.par` is a plain dir/partition/table join: it does not consult par.txt.
+/ 'name error.
 .Q.ind:{[x;y] x y};
-.Q.par:{[d;p;t] .Q.dd[.Q.dd[d;p];t]};
+/ .Q.par: a partition's expected place, the segment of d's par.txt picked round robin by the partition value (a relative row
+/ taken from d), else d (kdbx ref/dotq.md#par; kdbx segment.md:50-57 holds 2026.04.10 in ../s1, .11 in ../s2, .12 in ../s1).
+.Q.par:{[d;p;t]
+  s:$[()~key f:.Q.dd[d;`par.txt];();{x where 0<count each x}read0 f];
+  seg:$[count s;s("j"$p)mod count s;""];
+  .Q.dd[.Q.dd[$[not count seg;d;(d~`:.)|.Q.i.absolute seg;hsym`$seg;.Q.dd[d;`$seg]];p];t]};
 .Q.pf:`date;
 .Q.PV:0#0Nd;
 .Q.pv:0#0Nd;
@@ -129,8 +135,8 @@
 .Q.pt:0#`;
 .Q.pn:()!();
 .Q.vp:()!();
+.Q.vt:()!();
 .Q.u:1b;
-.Q.i.absent:()!();
 .Q.i.home:"";
 / wj (m 0) or wj1 (m 1) over prepared tables, for aggregates the engine kernel does not answer: each t row's window is
 / the q rows of its key with time in [lo;hi], wj adding the prevailing row (ref/wj.md); each (f;c0;..) is f . c0..cn @ it.
@@ -169,11 +175,12 @@
     names:string key segment;
     (names;part_type[segment;]each names)}[part_type;]each segments;
   letter:first("DMJ"inter raze found[;1])," ";
-  if[null letter;:`letter`dirs`parts!(letter;0#`;())];
+  stray:any raze{[found](found[1]=" ")&not"$"=last each found 0}each found;
+  if[null letter;:`letter`dirs`parts`stray!(letter;0#`;();stray)];
   names:{[letter;found]found[0]where letter=found 1}[letter;]each found;
   values:{[letter;names]{x iasc x}letter$names}[letter;]each names;
   order:iasc raze values;
-  `letter`names`values`dirs`parts!(letter;names;values;(raze(count each values)#'segments)order;(raze values)order)};
+  `letter`names`values`dirs`parts`stray!(letter;names;values;(raze(count each values)#'segments)order;(raze values)order;stray)};
 .Q.i.tabled:{[dir;name]
   s:string name;
   (first[s]in .Q.a,.Q.A)&(all s in .Q.an)&(not name in .Q.res,key`.q)&`.d in key .Q.dd[dir;name]};
@@ -182,11 +189,13 @@
 / forgets what .Q.bv built (ref/dotq.md .Q.bv: "After loading/re-loading ... invoke .Q.bv[]") and what .Q.cn counted.
 .Q.i.parts:{[keep]
   .Q.vp:()!();
-  .Q.i.absent:()!();
+  .Q.vt:()!();
   .Q.i.home:"";
   segmented:`par.txt in key`:.;
   segments:$[segmented;hsym`$read0`:par.txt;enlist`:.];
   found:.Q.i.partitions segments;
+  / a segment holds partitions alone; anything else in one is an error (kdbx segment.md:62)
+  if[segmented&found`stray;'"part"];
   if[null found`letter;:0b];
   if[not keep~(::);
     found[`values]:{[keep;held]held where held in keep}[keep;]each found`values;
@@ -198,7 +207,7 @@
   .Q.u:count[.Q.PV]=count distinct .Q.PV;
   .Q.P:$[segmented;segments;()];
   .Q.D:$[segmented;found`values;()];
-  .Q.pn:.Q.pt!count[.Q.pt]#enlist`long$();
+  .Q.pn:.Q.pt!count[.Q.pt]#enlist();
   1b};
 / `\l` of a database root, the current directory (basics/syscmds.md:441): its partitions and the tables of the most
 / recent one. It answers what the mount binds - the partition field!its values, then each table!its columns - and
@@ -208,13 +217,15 @@
   latest:.Q.dd[last .Q.PD;last .Q.PV];
   dirs:key latest;
   .Q.pt:(`symbol$()),dirs where .Q.i.tabled[latest;]each dirs;
-  .Q.pn:.Q.pt!count[.Q.pt]#enlist`long$();
-  (.Q.pf,.Q.pt)!enlist[.Q.PV],{[dir;name]get .Q.par[dir;name;`.d]}[latest;]each .Q.pt};
+  .Q.pn:.Q.pt!count[.Q.pt]#enlist();
+  (.Q.pf,.Q.pt)!enlist[.Q.PV],{[dir;name]get .Q.dd[.Q.dd[dir;name];`.d]}[latest;]each .Q.pt};
 / Back to directory dir from the database mounted in the current one, which .Q.i.home keeps for .Q.li; the partition
 / directories are made absolute, so the mount no longer depends on the current directory.
 .Q.i.leave:{[dir]
   home:system "cd";
-  .Q.PD:.Q.pd:{[root;path]$[.Q.i.absolute 1_string path;path;.Q.dd[root;`$1_string path]]}[hsym`$home;]each .Q.pd;
+  absolute:{[root;path]$[.Q.i.absolute 1_string path;path;.Q.dd[root;`$1_string path]]}[hsym`$home;];
+  .Q.PD:.Q.pd:absolute each .Q.pd;
+  .Q.vt:(absolute each key .Q.vt)!value .Q.vt;
   .Q.i.home:home;
   system "cd ",dir;};
 / .Q.l: \l of a directory (ref/dotq.md#l-load).
@@ -225,8 +236,17 @@
   dir:system "cd";
   away:0<count home:.Q.i.home;
   if[away;system "cd ",home];
-  if[.Q.i.parts .Q.pv,partitions;.Q.pf set .Q.pv];
+  if[.Q.i.parts .Q.PV,partitions;.Q.pf set .Q.pv];
   if[away;.Q.i.leave dir];};
+/ .Q.view: every partitioned query restricted to the partitions of x, through the lowercase .Q.pv/.Q.pd and the
+/ partition field's global; .Q.pn is cleared, and .Q.view[] restores the whole database (kdbx partition.md:265-304).
+.Q.view:{[x]
+  keep:$[x~(::);til count .Q.PV;where .Q.PV in x];
+  if[not count keep;'"invalid partition filter"];
+  .Q.pv:.Q.PV keep;
+  .Q.pd:.Q.PD keep;
+  .Q.pn:.Q.pt!count[.Q.pt]#enlist();
+  .Q.pf set .Q.pv;};
 / .Q.lo: .Q.l that returns to the caller's directory unless cd, and runs the database's scripts only if scripts
 / (ref/dotq.md#lo-load-without).
 .Q.lo:{[database;cd;scripts]
@@ -237,10 +257,10 @@
 / The partition values as a table of the partition column: what a query's partition constraints are answered over.
 .Q.i.values:{[] flip(1#.Q.pf)!enlist .Q.pv};
 / Partition i of partitioned table `name: its columns c, mapped from that partition's directory with at most n rows
-/ read, or the empty schema .Q.bv recorded where the table is missing from it.
+/ read, or the empty schema of .Q.vp where .Q.vt (segment!table!partitions it lacks) says it is missing.
 .Q.i.part:{[name;c;n;i]
-  if[i in .Q.i.absent name;:c#.Q.vp name];
-  .Q.c.part[.Q.par[.Q.pd i;.Q.pv i;name];c;n]};
+  if[99h=type lacks:.Q.vt .Q.pd i;if[.Q.pv[i]in lacks name;:c#.Q.vp name]];
+  .Q.c.part[.Q.dd[.Q.dd[.Q.pd i;.Q.pv i];name];c;n]};
 / Partition i of `name with its partition column first: columns c (the field not among them), at most n rows.
 .Q.i.dated:{[name;c;n;i]
   t:.Q.i.part[name;c;n;i];
@@ -257,9 +277,11 @@
   if[not name in .Q.pt;:(::)];
   c:c except .Q.pf;
   if[idx~(::);idx:til count .Q.pv];
-  if[not count idx;:0#.Q.i.dated[name;c;0W;-1+count .Q.pv]];
+  if[not count idx;:@[0#.Q.i.dated[name;c;0W;-1+count .Q.pv];.Q.pf;`s#]];
   parts:.Q.i.dated[name;c;0W;]each idx;
   t:raze parts;
+  / the partition column is s#, read in partition order (owner ruling 2026-12-09)
+  if[idx~asc idx;t:@[t;.Q.pf;`s#]];
   linked:c where{[col]$[20h=type col;(key col)in .Q.pt;0b]}each t c;
   rebase:{[rows;idx;col]
     target:key col;
@@ -279,14 +301,22 @@
 / At most n rows of the first partition of `name: what the console shows; :: when they cannot be read, so the display
 / falls back to the reference (ref/dotq.md, the .Q.bv example).
 .Q.i.earliest:{[name;c;n] $[(name in .Q.pt)&0<count .Q.pv;@[.Q.i.dated[name;c except .Q.pf;n];0;::];::]};
-/ .Q.cn: the row count of each partition of a partitioned table, kept in .Q.pn; one column of each is mapped.
+/ .Q.cn: the row count of each partition of a partitioned table, cached in .Q.pn: the first count fills every entry
+/ still null, so an append is not counted until a reload or a null written there (loading-db.md:306-317).
 .Q.cn:{[t]
   if[not 1b~.Q.qp t;:count t];
-  ref:flip t;
-  .Q.pn[value ref]:.Q.i.counts[value ref;1#key ref;til count .Q.pv];
-  .Q.pn value ref};
+  n:.Q.pn name:value flip t;
+  if[count[.Q.pv]<>count n;n:count[.Q.pv]#0N];
+  if[not count miss:where null n;:n];
+  n[miss]:.Q.i.counts[name;1#key flip t;miss];
+  / a secondary thread may not write a global (ref/dotq.md#pn-partition-counts): it counts, and caches nothing
+  .[{.Q.pn[x]:y};(name;n);::];
+  n};
+/ count of a partitioned table: the sum of its cached partition counts
+.Q.i.count:{[t] sum .Q.cn t};
 / ref/dotq.md .Q.bv: each mounted table missing from some partition gets its empty schema, the partition field first,
-/ from the last partition holding it, or the first for .Q.bv[`]
+/ from the last partition holding it, or the first for .Q.bv[`], in .Q.vp; .Q.vt is segment!table!the partitions
+/ lacking it
 .Q.bv:{[from]
   dirs:.Q.dd'[.Q.pd;.Q.pv];
   held:{[dirs;name]where .Q.i.tabled[;name]each dirs}[dirs;]each .Q.pt;
@@ -296,7 +326,8 @@
     t:0#.Q.c.part[dir;get .Q.dd[dir;`.d];0W];
     flip(.Q.pf,cols t)!enlist[0#.Q.pv],value flip t}[$[from~(::);last;first];dirs;;];
   .Q.vp:.Q.pt[gaps]!schema'[.Q.pt gaps;held gaps];
-  .Q.i.absent:.Q.pt[gaps]!(til count dirs)except/:held gaps;};
+  segs:distinct .Q.pd;
+  .Q.vt:segs!{[held;idx].Q.pt!{[idx;h].Q.pv idx except h}[idx]each held}[held]each{where .Q.pd=x}each segs;};
 / ref/dotq.md:328-342: per partition, () or the partition it filled; a table a partition lacks is written there as
 / an empty splay of the most recent partition holding it. A name already present, table or not, is never written.
 .Q.chk:{[db]
@@ -328,7 +359,8 @@
   sorted:not field~(::);
   if[98h<>type table;'"type"];
   if[sorted;if[not field in cols table;'field]];
-  table:@[table;cols table;`#];
+  / unsetting `s marks the list where it stands (ref/set-attribute.md), so a sorted column is copied first
+  table:@[table;cols table;{$[`s~attr x;`#x til count x;`#x]}];
   if[any 11h=type each flip table;table:.Q.ens[dir;table;domain]];
   mappable:{[column]
     if[type[column]|not count column;:1b];

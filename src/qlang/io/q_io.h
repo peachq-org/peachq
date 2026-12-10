@@ -171,6 +171,13 @@ int q_io_names_dir(ray_t* x);
 /* The directory file symbol x names as a path, its slash on and the n bytes of `leaf` after it: owned, or NULL. */
 ray_t* q_io_dir_path(ray_t* x, const char* leaf, size_t n);
 
+/* The handle sym of the folder the n bytes of handle text sp name, its trailing slash on, or -1. */
+int64_t q_io_slashed(const char* sp, size_t n);
+
+/* `@[x;`;:;y]`: y set to the folder file symbol x names, its slash on once (dbmaint.q add1table's `` ` sv x,` ``);
+ * x, or the error. */
+ray_t* q_io_set_dir(ray_t* x, ray_t* y);
+
 /* `set`'s file half — every path-shaped target (q_env.c's q_setg_wrap keeps
  * only name-vs-path).  Owns the on-disk-format classification: flat file,
  * the 4-item compression form, the (dir;sympath) domain overload; a

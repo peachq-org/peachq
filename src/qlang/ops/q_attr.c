@@ -7,20 +7,22 @@
  * The lifecycle rule (ARCHITECTURE.md 2026-09-16): a u/g/p letter exists only
  * with its index on the same block — attr_build mints one, and a kx p# column file's
  * waits for its own (q_attr_parted_pending); `s` needs no index, so a caller may vouch for it.
+ * The carrier is the list, typed or general (kdbx ref/set-attribute.md:36,68); `p` alone is simple-only (:17).
  * Design: git show ed7a27283:docs/attributes-status.md. */
 #define _POSIX_C_SOURCE 200809L
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h" /* the split's shared surface — brings qlang/q_registry.h + qlang/q_ops.h */
 #include "qlang/base/q_err.h"
-#include "qlang/base/q_type.h"  /* q_type_* guards */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — the retention scan composes on `<=` */
 #include "qlang/ops/q_table.h"   /* q_attr_index_keys — declared beside its group/distinct callers */
-#include "qlang/ops/q_index.h"   /* q_index_at — an enum index's keys gathered with their domain */
+#include "qlang/ops/q_index.h"   /* q_index_at — an enum or general-list index's keys gathered as items */
+#include "qlang/q_prim.h"        /* q_match_exact — a general list's items under Find's sameness; q_enum_* */
 #include "ops/idxop.h"     /* .attr.* engine calls: ray_attr_*, RAY_IDX_*, RAY_MARK_* */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS / RAY_ATTR_SORTED, ray_cow */
 #include "table/sym.h"     /* ray_sym_intern_runtime, ray_read_sym */
+#include "table/dict.h"    /* ray_dict_slots — a By result's key slot */
 #include "vec/vec.h"       /* ray_gather_by_idx — the distinct keys of a non-sym index */
-#include <stdlib.h>        /* qsort — the adopted parts, by key */
+#include <stdlib.h>        /* malloc, free — the adopted parts */
 #include <string.h>        /* strcmp — the error remap; strchr — the letter set */
 
 /* Read a vector's attribute as kdb's SINGLE letter: 's'/'u'/'g'/'p', or 0 for
@@ -34,10 +36,9 @@
 char q_attr_letter(ray_t* v) {
     if (!v || RAY_IS_ERR(v)) return 0;
     if (v->type == RAY_ENUM && !ray_index_has(v)) return q_enum_attr(v);   /* `s` rides the domain slot */
-    if (v->type == RAY_TABLE || v->type == RAY_DICT ||    /* `s#t/`s#kt key table (set-attribute.md:35-37) */
-        v->type == RAY_LIST)                              /* asc of a nested list carries s (asc.md:31-33) */
+    if (v->type == RAY_TABLE || v->type == RAY_DICT)      /* `s#t/`s#kt key table (set-attribute.md:35-37) */
         return (v->attrs & RAY_ATTR_SORTED) ? 's' : 0;
-    if (!ray_is_vec(v) && v->type != RAY_ENUM) return 0;
+    if (!ray_is_vec(v) && v->type != RAY_ENUM && v->type != RAY_LIST) return 0;
     if (ray_index_has(v)) {
         ray_index_t* ix = ray_index_payload(v->index);
         if (ix->markers & RAY_MARK_UNIQUE) return 'u';
@@ -46,8 +47,7 @@ char q_attr_letter(ray_t* v) {
         if (ix->kind == RAY_IDX_HASH) return 'g';
         if (ix->kind == RAY_IDX_PART) return 'p';
     }
-    if (ray_attr_is_sorted(v)) return 's';
-    return 0;
+    return (v->attrs & RAY_ATTR_SORTED) ? 's' : 0;
 }
 
 /* q `attr x` — the column attribute as a symbol atom (`` ` ``/`s`/`u`/`g`/`p`).
@@ -73,10 +73,12 @@ ray_t* q_attr_stamp_sorted(ray_t* x) {
 }
 
 /* True iff r[from..from+n) is non-descending.  Composes `<=`/`min`/truthiness
- * over two zero-copy slice VIEWS, so it owns no type knowledge (symbols included). */
+ * over two zero-copy slice VIEWS, so it owns no type knowledge (symbols included); `<=` is item-wise on a general
+ * list, whose items the order home compares whole. */
 static bool non_descending(ray_t* r, int64_t from, int64_t n) {
     int64_t m = n - 1;
     if (m < 1) return true;
+    if (r->type == RAY_LIST) return q_sort_non_descending(r, from, n);
     ray_t* a = ray_vec_slice(r, from, m);
     ray_t* b = ray_vec_slice(r, from + 1, m);
     ray_t* le = NULL;
@@ -141,8 +143,8 @@ ray_t* q_attr_stamp_disk(ray_t* v, uint8_t byte) {
 }
 
 /* Remap the engine's set-attribute failure codes to kdb's error text.  The
- * verification failures use "domain"; the engine's numeric-and-guid gate (reached
- * by `s#`) uses "nyi"; type guards use "type".  kdb signals: `'s-fail` (sorted not ascending), `'u-fail`
+ * verification failures use "domain"; an index kind the type cannot carry uses
+ * "nyi"; type guards use "type".  kdb signals: `'s-fail` (sorted not ascending), `'u-fail`
  * (unique not distinct OR parted not contiguous — SHARED), `'type` (wrong type
  * / non-numeric).  There is deliberately NO `p-fail` (ref set-attribute.md).
  * Consumes err, returns a fresh error; passes oom/unexpected codes through. */
@@ -188,6 +190,7 @@ ray_t* q_attr_index_clone(ray_t* x) {
 /* A kdb u# holds at most ONE null (attr_no_dup_nulls); the hash skips nulls, so a null among the new rows is judged
  * here: the letter survives iff the whole vector still holds at most one. */
 static bool u_nulls_ok(ray_t* r, int64_t nx) {
+    if (r->type == RAY_LIST) return true;             /* a general list's null is an item like any other */
     for (int64_t i = nx, n = q_count(r); i < n; i++)
         if (ray_vec_is_null(r, i)) return attr_no_dup_nulls(r);
     return true;
@@ -199,7 +202,8 @@ static bool u_nulls_ok(ray_t* r, int64_t nx) {
  * NULL when nothing could be kept), not x itself, so an append that grew x IN PLACE applies it too (x's own
  * letter is stale by then, its length the result's).  r CONSUMED (rc==1 fresh); slices/arena refused. */
 ray_t* q_attr_append_keep(char lx, int64_t nx, ray_t* idx, ray_t* r) {
-    bool vec = r && !RAY_IS_ERR(r) && ray_is_vec(r) && !q_attr_letter(r) && !(r->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA))
+    bool vec = r && !RAY_IS_ERR(r) && (ray_is_vec(r) || r->type == RAY_LIST) && !q_attr_letter(r) &&
+               !(r->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA))
             && nx <= q_count(r);
     if (lx == 'u' || lx == 'g') {
         if (idx && vec && (lx == 'g' || u_nulls_ok(r, nx)) && ray_index_extend(idx, r, nx) == 1) {
@@ -218,25 +222,14 @@ ray_t* q_attr_append_keep(char lx, int64_t nx, ray_t* idx, ray_t* r) {
     return r;
 }
 
-/* The store twin of the append law: s survives a store at pos[0..m) iff every written cell still sits between its
- * neighbours (the same scan, one window per position).  An index-backed letter left with its index at the write
- * (ray_vec_set drops it — the table's amend cell).  r is the writer's, already written. */
-void q_attr_store_keep(ray_t* r, const int64_t* pos, int64_t m) {
-    if (!r || !ray_is_vec(r) || !(r->attrs & RAY_ATTR_SORTED)) return;
-    int64_t n = q_count(r);
-    for (int64_t j = 0; j < m; j++) {
-        int64_t from = pos[j] > 0 ? pos[j] - 1 : 0;
-        if (!non_descending(r, from, n - from < 3 ? n - from : 3)) { r->attrs &= (uint8_t)~RAY_ATTR_SORTED; return; }
-    }
-}
-
 /* Where a u/g/p letter is minted with its index: verify the layout (u distinct with
  * kdb's null policy, p contiguous, g nothing), build the index on the block,
  * set the identity marker.  A SYMBOL vector is already id-coded, so its index
  * is the direct-addressed CODES kind (its build is the verify; the domain
  * pointer stays in place beside it). Sparse resident integer partitions
  * can use a run directory. The remaining numeric vectors and enum
- * positions use the hash with the builder's canonical key.
+ * positions use the hash with the builder's canonical key.  A general list takes the ITEMS kind for u and g: its
+ * items keyed by the rows hash under Find's sameness.
  * `trusted` is the disk door's: the layout is the writer's word and the scan is skipped (a symbol vector's build
  * still refuses what it cannot hold).  The engine attach contract: *vp is
  * the caller's owned live vector, cow'd when shared; NULL on success, else an
@@ -247,6 +240,12 @@ static ray_t* attr_build(ray_t** vp, char letter, bool trusted) {
     if (ray_is_vec(v) && v->type == RAY_SYM) {
         ray_t* e = ray_index_attach_codes(vp, letter == 'u' ? RAY_CODES_UNIQUE
                                             : letter == 'p' ? RAY_CODES_PARTED : RAY_CODES_GROUPED);
+        if (RAY_IS_ERR(e)) return e;
+        ray_index_payload((*vp)->index)->markers |= mark;
+        return NULL;
+    }
+    if (v->type == RAY_LIST && letter != 'p') {
+        ray_t* e = ray_index_attach_items(vp, letter == 'g', letter == 'u' && !trusted, q_match_exact);
         if (RAY_IS_ERR(e)) return e;
         ray_index_payload((*vp)->index)->markers |= mark;
         return NULL;
@@ -353,43 +352,42 @@ static ray_t* attr_set_table_s(ray_t* y) {
     return out;
 }
 
-/* `s#` on a KEYED table stamps the KEY table IN PLACE (set-attribute.md:63 — why the :35-37 pin sees
- * `s from an UNASSIGNED `s#t), the outer dict untouched: a select-by result's own shape.  The key
- * table's first column is sorted, not parted: q 5 writes it 0b 01 (community/wire/attributes.qcmd,
- * Dcdmxr).  Borrows y; NULL, or the owned error. */
-ray_t* q_attr_sort_keyed_key(ray_t* y) {
-    ray_t* kt = ray_dict_keys(y);                            /* borrowed key TABLE */
-    if (!kt || kt->type != RAY_TABLE || ray_table_ncols(kt) < 1) return q_err(QE_TYPE);
-    ray_t* c0 = ray_table_get_col_idx(kt, 0);
-    if (!c0 || !non_descending(c0, 0, q_count(c0))) return q_err(QE_SFAIL);
-    kt->attrs |= RAY_ATTR_SORTED;
-    c0->attrs |= RAY_ATTR_SORTED;
+static ray_t* attr_sorted(ray_t* y);
+
+/* The key of dict y as `s#` leaves it: a key list through the list's own `s#`, a key table marked with its first
+ * column — sorted, not parted: q 5 writes it 0b 01 (community/wire/attributes.qcmd, Dcdmxr).  The key itself where
+ * `s#` marks in place, a copy where it copies.  Owned, or the error. */
+static ray_t* attr_sorted_key(ray_t* y) {
+    ray_t* k = ray_dict_keys(y);                             /* borrowed */
+    ray_t* c0 = k && k->type == RAY_TABLE ? ray_table_get_col_idx(k, 0) : k;
+    ray_t* s0 = c0 ? attr_sorted(c0) : q_err(QE_TYPE);
+    if (RAY_IS_ERR(s0) || c0 == k) return s0;
+    ray_retain(k);
+    ray_t* nk = s0 == c0 ? k : ray_cow(k);
+    if (nk && !RAY_IS_ERR(nk)) {
+        if (s0 != c0) ray_table_set_col_idx(nk, 0, s0);
+        nk->attrs |= RAY_ATTR_SORTED;
+    }
+    ray_release(s0);
+    return nk ? nk : q_err(QE_OOM);
+}
+
+/* `s#` on a dictionary or keyed table "sets the sorted attribute for the key but copies the outer object"
+ * (set-attribute.md:63): the key's half alone, which is all a select-by or exec-by result carries.  Borrows y,
+ * whose header the caller owns; NULL, or the owned error. */
+ray_t* q_attr_sort_key(ray_t* y) {
+    ray_t* nk = attr_sorted_key(y);
+    if (RAY_IS_ERR(nk)) return nk;
+    ray_t** slots = ray_dict_slots(y);
+    ray_release(slots[0]);
+    slots[0] = nk;
     return NULL;
 }
 
-/* `s#kt` "copies the outer object" (set-attribute.md:75): the RESULT is a sorted dict, the argument's own
- * dict keeps its attribute. */
-static ray_t* attr_set_keyed_s(ray_t* y) {
-    ray_t* e = q_attr_sort_keyed_key(y);
-    if (e) return e;
-    ray_t* kt = ray_dict_keys(y);
-    ray_t* vals = ray_dict_vals(y);
-    ray_retain(kt); ray_retain(vals);
-    ray_t* d = ray_dict_new(kt, vals);                       /* consumes both */
-    if (d && !RAY_IS_ERR(d)) d->attrs |= RAY_ATTR_SORTED;
-    return d;
-}
-
-/* `s#` on a DICT: verify the key order (the step-function contract), stamp the
- * key vector and the copied outer dict. */
+/* The copying half: the RESULT is the step function, the argument's own dict stays unmarked. */
 static ray_t* attr_set_dict_s(ray_t* y) {
-    ray_t* k = ray_dict_keys(y);                             /* borrowed */
-    if (!k || !ray_is_vec(k)) return q_err(QE_TYPE);
-    if (!non_descending(k, 0, q_count(k))) return q_err(QE_SFAIL);
-    ray_retain(k);
-    ray_t* nk = ray_cow(k);
-    if (!nk || RAY_IS_ERR(nk)) return nk ? nk : q_err(QE_OOM);
-    nk->attrs |= RAY_ATTR_SORTED;
+    ray_t* nk = attr_sorted_key(y);
+    if (RAY_IS_ERR(nk)) return nk;
     ray_t* vals = ray_dict_vals(y);
     ray_retain(vals);
     ray_t* d = ray_dict_new(nk, vals);                       /* consumes both */
@@ -414,7 +412,7 @@ static ray_t* attr_clear_container(ray_t* y) {
     }
     ray_t* k = ray_dict_keys(y);
     ray_t* nk = k && k->type == RAY_TABLE ? attr_clear_container(k)
-              : k && ray_is_vec(k)        ? ray_attr_drop_fn(k)
+              : k && (ray_is_vec(k) || k->type == RAY_LIST) ? ray_attr_drop_fn(k)
               : NULL;
     if (!nk || RAY_IS_ERR(nk)) return nk ? nk : q_err(QE_TYPE);
     ray_t* vals = ray_dict_vals(y);
@@ -428,7 +426,7 @@ static ray_t* attr_set_enum(ray_t* n, char letter, ray_t* y) {
     if (letter == 's') {
         ray_t* v = q_enum_val_image(y);
         ray_t* sv = v && !RAY_IS_ERR(v) ? q_attr_set_dispatch(n, v) : v;
-        if (v && v != sv) ray_release(v);
+        if (v && !RAY_IS_ERR(v)) ray_release(v);     /* sv may be v itself, marked where it stands and retained */
         if (!sv || RAY_IS_ERR(sv)) return sv ? sv : q_err(QE_OOM);
         ray_release(sv);
     }
@@ -449,22 +447,48 @@ static ray_t* attr_set_enum(ray_t* n, char letter, ray_t* y) {
     return w;
 }
 
-/* `x # y` is the set-attribute form when x is a symbol atom and y is a vector, enum, table, dict, or a general
- * list — any list for the CLEAR form (D48), only the empty one for a letter.  Containers otherwise keep take's
- * column meaning. */
+/* Setting or unsetting `s` on a list "will not cause a copy to be made, and hence will affect the original list
+ * in-place" (set-attribute.md:52) — except a list that must first lose its index, a view, and a file's mapped
+ * column, whose letter is the file's word. */
+static bool attr_copies(ray_t* y) {
+    return ray_index_has(y) || y->mmod || (y->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA));
+}
+
+/* `` `#y `` on a list.  Borrows y. */
+static ray_t* attr_clear(ray_t* y) {
+    if (attr_copies(y)) return ray_attr_drop_fn(y);
+    ray_retain(y);
+    y->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+    return y;
+}
+
+/* `` `s#y `` on a list: the engine's verify orders a numeric or guid lane exactly; symbols order by string and a
+ * general list by q's total order, which the composition and the order home read.  Borrows y. */
+static ray_t* attr_sorted(ray_t* y) {
+    if (y->type == RAY_ENUM) return q_attr_set_letter('s', y);
+    int composed = y->type == RAY_SYM || y->type == RAY_LIST;
+    if (!composed && !(ray_is_vec(y) && ray_attr_keyable(y->type))) return q_err(QE_TYPE);
+    if (!(composed ? non_descending(y, 0, q_count(y)) : ray_attr_verify_ascending(y))) return q_err(QE_SFAIL);
+    if (!attr_copies(y)) return q_attr_stamp_sorted(y);
+    ray_t* w = ray_cow(ray_attr_drop_fn(y));
+    if (!w || RAY_IS_ERR(w)) return w ? w : q_err(QE_OOM);
+    w->attrs |= RAY_ATTR_SORTED;
+    return w;
+}
+
+/* `x # y` is the set-attribute form when x is a symbol atom and y is a list (typed, general or enumerated), a
+ * table or a dict.  Containers otherwise keep take's column meaning. */
 bool q_attr_set_admits(ray_t* x, ray_t* y) {
     return x && x->type == -RAY_SYM && y &&
-        (ray_is_vec(y) || y->type == RAY_ENUM || y->type == RAY_TABLE || y->type == RAY_DICT ||
-         (y->type == RAY_LIST && (q_type_is_null_sym(x) || q_count(y) == 0)));
+        (ray_is_vec(y) || y->type == RAY_ENUM || y->type == RAY_TABLE || y->type == RAY_DICT || y->type == RAY_LIST);
 }
 
 /* q `sym # vec` — set / clear a column attribute.  sym is a symbol ATOM: the
  * empty symbol clears (`.attr.drop`), `s`/`u`/`g`/`p` set the matching
  * attribute, any other letter is `'type` (the 5-symbol allow-list IS the guard —
- * a non-attribute symbol against a flat vector has no take meaning).  `s` goes
- * through the rayfall-native engine setter; `u`/`g`/`p` are built in q
- * (attr_build) so the kdb accelerator policy stays out of the frozen engine.
- * Borrows both args. */
+ * a non-attribute symbol against a flat vector has no take meaning).  `s` is
+ * verified and marked here; `u`/`g`/`p` are built in q (attr_build) so the kdb
+ * accelerator policy stays out of the engine.  Borrows both args. */
 ray_t* q_attr_set_dispatch(ray_t* n, ray_t* vec) {
     char letter = '?';                               /* unknown -> 'type */
     ray_t* s = ray_sym_str(n->i64);                  /* owned -RAY_STR */
@@ -476,18 +500,16 @@ ray_t* q_attr_set_dispatch(ray_t* n, ray_t* vec) {
     }
     if (vec && (vec->type == RAY_TABLE || vec->type == RAY_DICT)) {
         if (letter == 0)   return attr_clear_container(vec);
-        if (letter == 's') return vec->type == RAY_TABLE ? attr_set_table_s(vec)
-                                : q_type_is_keyed(vec)   ? attr_set_keyed_s(vec)
-                                                         : attr_set_dict_s(vec);
+        if (letter == 's') return vec->type == RAY_TABLE ? attr_set_table_s(vec) : attr_set_dict_s(vec);
         return q_err(QE_TYPE);
     }
     if (vec && vec->type == RAY_ENUM)
         return letter && !strchr("supg", letter) ? q_err(QE_TYPE) : attr_set_enum(n, letter, vec);
-    /* the empty general list holds no item to contradict a letter, so it takes any; a carrier it lacks drops */
-    if (letter && strchr("supg", letter) && vec && vec->type == RAY_LIST && q_count(vec) == 0)
-        return q_attr_rebuild(ray_cow(ray_attr_drop_fn(vec)), letter);
+    /* the empty general list holds no item to contradict a letter: `p`, which no general list carries, drops */
+    if (letter == 'p' && vec && vec->type == RAY_LIST && q_count(vec) == 0) return ray_attr_drop_fn(vec);
     switch (letter) {
-    case 0:   return ray_attr_drop_fn(vec);          /* `#vec -> drop all */
+    case 0:   return attr_clear(vec);
+    case 's': return attr_sorted(vec);
     case 'u': case 'p': case 'g': {
         ray_t* r = ray_attr_drop_fn(vec);            /* `` `x# `` REPLACES any prior attribute: cleared base, owned */
         if (!r || RAY_IS_ERR(r)) return r ? r : q_err(QE_OOM);
@@ -495,29 +517,8 @@ ray_t* q_attr_set_dispatch(ray_t* n, ray_t* vec) {
         if (e) { ray_release(r); return attr_remap_err(e, letter); }
         return r;
     }
-    case 's': break;
     default:  return q_err(QE_TYPE);        /* `z#vec etc. */
     }
-    if (vec && vec->type == RAY_SYM) {      /* the engine setter orders ids; kdb orders by string, as `<=` does */
-        if (!non_descending(vec, 0, q_count(vec))) return q_err(QE_SFAIL);
-        ray_t* w = ray_cow(ray_attr_drop_fn(vec));   /* the engine's numeric setter stamps a cow'd copy the same way */
-        if (!w || RAY_IS_ERR(w)) return w ? w : q_err(QE_OOM);
-        w->attrs |= RAY_ATTR_SORTED;
-        return w;
-    }
-    ray_t* nm = ray_sym(ray_sym_intern_runtime("sorted", 6));   /* owned -RAY_SYM */
-    /* kdb: a vector carries at most ONE attribute, and `` `x# `` REPLACES any
-     * prior one (`` attr `s#`g#1 2 3 `` -> `` `s ``).  The rayfall-native setter
-     * preserves existing markers/index, so drop first, then set on the cleared
-     * base.  ray_attr_drop_fn borrows vec and returns an owned (possibly COW'd)
-     * result; ray_attr_set_fn borrows that base. */
-    ray_t* base = ray_attr_drop_fn(vec);              /* owned */
-    if (!base || RAY_IS_ERR(base)) { ray_release(nm); return base ? base : q_err(QE_OOM); }
-    ray_t* r = ray_attr_set_fn(nm, base);             /* borrows nm, base */
-    ray_release(nm);
-    ray_release(base);
-    if (r && RAY_IS_ERR(r)) return attr_remap_err(r, letter);
-    return r;
 }
 
 /* `.Q.c.parted` — asc's multi-column producer twin: p built on a column asc
@@ -558,7 +559,7 @@ ray_t* q_attr_index_keys(ray_t* x, ray_t** rows) {
             keys = ray_vec_append(keys, &id);
         }
         if (!RAY_IS_ERR(keys)) ray_sym_vec_adopt_domain(keys, x);
-    } else if (x->type == RAY_ENUM) keys = q_index_at(x, &r, 1);   /* a key is an item: the gather keeps its domain */
+    } else if (x->type == RAY_ENUM || x->type == RAY_LIST) keys = q_index_at(x, &r, 1);   /* a key is an item: an enum's keeps its domain */
     else keys = ray_gather_by_idx(x, (int64_t*)ri, k);     /* carries HAS_NULLS, which `in` reads off its needles */
     if (!keys || RAY_IS_ERR(keys)) { ray_release(r); return keys ? keys : q_err(QE_OOM); }
     if (rows) *rows = r; else ray_release(r);

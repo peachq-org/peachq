@@ -23,6 +23,8 @@ ray_t*  q_splay_absent(ray_t* t, ray_t* want);
 ray_t*  q_splay_deferred_col(ray_t* t, int64_t name);
 ray_t*  q_splay_deferred_rows(ray_t* t, ray_t* want, int64_t lo, int64_t n);
 ray_t*  q_splay_contained_table(ray_t* t);
+/* Has a container taken a partitioned table unread this session?  Sticky: once set, never cleared. */
+int     q_splay_any_held(void);
 static inline ray_t* q_splay_contained(ray_t* v) { return v && v->type == RAY_TABLE ? q_splay_contained_table(v) : v; }
 
 /* A partitioned table is the reference flipped from a plain name (kb/partition.md; ref/flip-splayed.md:21).  What the
@@ -42,6 +44,11 @@ ray_t*  q_splay_named_latest(ray_t* t);
  * first partition (owner ruling 2026-11-13).  NULL when those cannot be read — the display shows the reference. */
 ray_t*  q_splay_deferred_shown(ray_t* t, int64_t rows);
 ray_t*  q_splay_named_rows(ray_t* t, ray_t* parts);
+/* `count t` of partitioned table t (.Q.i.count): its partitions' counts as .Q.cn caches them in .Q.pn
+ * (loading-db.md:306-317). */
+ray_t*  q_splay_named_count(ray_t* t);
+/* `cols` of directory handle x: the symbols of its .d alone, no column read (storage-architecture.md). */
+ray_t*  q_splay_dir_cols(ray_t* x);
 /* `.Q.c.part[dir;names;rows]`: the named columns of the splayed table in directory `dir`, mapped — one partition's;
  * a finite `rows` reads at most that many rows (0W: all of them). */
 ray_t*  q_splay_part_fn(ray_t** args, int64_t n);

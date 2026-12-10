@@ -185,6 +185,12 @@ static int ord_cmp_at(ray_t* v, int64_t i, int64_t j) {
     return c;
 }
 
+bool q_sort_non_descending(ray_t* x, int64_t from, int64_t n) {
+    for (int64_t i = from; i + 1 < from + n; i++)
+        if (ord_cmp_at(x, i, i + 1) > 0) return false;
+    return true;
+}
+
 /* THE comparison grade: a stable bottom-up merge sort of `til count x` under
  * ord_cmp.  Ties take the left run, so equals keep input order for idesc too. */
 static ray_t* ord_grade(ray_t* x, int desc) {

@@ -16,6 +16,7 @@
 #include "ops/ops.h"                   /* ray_is_lazy — DAG guard in q_str_charv_out */
 #include "table/sym.h"                 /* ray_sym_str — sym renders bare; ray_read_sym — a symbol cell's id */
 #include "qlang/ops/q_index.h"         /* q_index_elem_at, q_index_at — the element read and the gather */
+#include "vec/list.h"                  /* ray_list_written — the in-place charv rewrite of a list's items */
 #include <string.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -135,7 +136,7 @@ ray_t* q_str_charv_out(ray_t* r) {
         int64_t n = q_count(r);
         ray_t** e = (ray_t**)ray_data(r);
         if (r->rc == 1) {                        /* sole owner: rewrite in place */
-            ray_list_unmark(r);
+            ray_list_written(r);
             for (int64_t i = 0; i < n; i++) {
                 ray_t* c = q_str_charv_out(e[i]);    /* consumes the slot's ref */
                 if (RAY_IS_ERR(c)) { e[i] = RAY_NULL_OBJ; ray_release(r); return c; }

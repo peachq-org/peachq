@@ -29,7 +29,7 @@
 #include "qlang/q_registry.h"
 #include "qlang/base/q_type.h"     /* q_type_is_keyed — the type axis home */
 #include "qlang/io/q_handles.h"
-#include "qlang/io/q_io.h"     /* q_io_set — Amend Entire `:` on a file target */
+#include "qlang/io/q_io.h"     /* q_io_set, q_io_set_dir — `:` on a file target */
 #include "qlang/io/q_kapi.h"   /* q_kapi_invoke — the 112h (`2:`-loaded) arm */
 #include "qlang/io/q_splay.h"  /* q_splay_fault_pending; a mapped global refuses by-name amends */
 #include "qlang/net/q_wirefile.h"  /* q_wirefile_append, q_wirefile_amend — amend on a file */
@@ -1909,6 +1909,15 @@ static int passes_named(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n) {
     return (n == 1 && !strcmp(nm, "show")) || (n == 2 && !strcmp(nm, "set") && !q_io_is_fsym(args[0]));
 }
 
+/* The applications that meet a deferred table as the path it holds, not its rows (kdbx kdb-files.md:394-411): `-3!`
+ * shows it as cols!`:dir/, and `~` compares it so, never matching the table that was set (qlings ts16 on q 5f). */
+static int passes_deferred(const q_op_t* row, ray_t** args, int64_t n) {
+    const char* nm = row ? row->name : NULL;
+    int64_t c = 0;
+    if (!nm || n != 2) return 0;
+    return !strcmp(nm, "~") || (!strcmp(nm, "!") && args[0] && q_type_strict_i64(args[0], &c) && c == -3);
+}
+
 /* Does this application read its arguments' cells?  One that projects reads none; a lambda, projection or
  * composition only passes them on, as do Apply and Trap; the index home and functional qSQL map the columns they
  * name. */
@@ -1929,14 +1938,15 @@ static int reads_args(ray_t* fv, const q_op_t* row, q_car_kind_t kind, ray_t** a
 
 /* An application that reads a deferred argument (ref/get.md:29; kb/file-compression.md:150): `out` is args with
  * each deferred table replaced by its owned mapped one, for this application alone.  Only an argument ITSELF is
- * asked — no container holds a deferred table (q_splay_contained), so no list is ever searched.  The count
- * replaced, or -1 with *err. */
+ * asked here: a container holds a splay mapped and a partitioned table unread (q_splay_contained), which
+ * apply_inner maps in a list it hands a verb that reads items (items_role).  The count replaced, or -1 with *err. */
 static int64_t map_deferred(ray_t* fv, const q_op_t* row, q_car_kind_t kind, ray_t** args, int64_t n, ray_t** out,
                             ray_t** err) {
     int64_t k = 0;
     for (int64_t i = 0; i < n && !k; i++) k = args[i] && args[i]->type == RAY_TABLE && q_splay_table_deferred(args[i]);
     if (!k || !reads_args(fv, row, kind, args, n)) return 0;
     if (passes_named(fv, row, args, n) && q_splay_table_named(args[n - 1])) return 0;
+    if (passes_deferred(row, args, n)) return 0;
     int one = shape_verb(row, n) == 2 && q_splay_table_deferred(args[0]);
     k = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -1951,6 +1961,77 @@ static int64_t map_deferred(ray_t* fv, const q_op_t* row, q_car_kind_t kind, ray
         if (m) out[i] = m;
     }
     return k;
+}
+
+/* How a verb meets a list's items, by name at this one site.  ITEMS_MOVED: it builds, takes apart, indexes, counts,
+ * types, shows or writes a container, so a partitioned table it holds passes as the reference it is; a positional
+ * mover handed a dict is ITEMS_KEYS, since it looks the keys up.  ITEMS_READ: any other verb's kernel may read items
+ * as values, which a held reference is not, so it meets them mapped. */
+enum { ITEMS_READ, ITEMS_MOVED, ITEMS_KEYS };
+static int items_role(const q_op_t* row, ray_t** args, int64_t n) {
+    static const char* const any[] = { "enlist", "first", "last", "reverse", "rotate", "next", "prev", "value", "get",
+                                       "key", "type", "count", "cols", "flip", "attr", "::", "set", "show" };
+    static const char* const at[] = { ",", "!", "#", "_", "@", "." };
+    static const char* const monad[] = { "*", "+", "|" };
+    for (size_t i = 0; i < sizeof any / sizeof *any; i++) if (!strcmp(row->name, any[i])) return ITEMS_MOVED;
+    for (size_t i = 0; n == 1 && i < sizeof monad / sizeof *monad; i++)
+        if (!strcmp(row->name, monad[i])) return ITEMS_MOVED;
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        if (strcmp(row->name, at[i])) continue;
+        for (int64_t j = 0; j < n; j++) if (args[j]->type == RAY_DICT) return ITEMS_KEYS;
+        return ITEMS_MOVED;
+    }
+    return ITEMS_READ;
+}
+
+/* x with every partitioned table it holds, at any depth of general lists and dicts, mapped (owned); NULL when it
+ * holds none, or a RAY_ERROR from a map.  A table's cells are its own verbs' (qSQL reads the columns it names), so
+ * a general column holding one is not walked. */
+static ray_t* items_mapped(ray_t* x) {
+    if (!x) return NULL;
+    if (q_splay_table_named(x)) return q_splay_named_map(x, NULL, NULL);
+    if (x->type == RAY_DICT) {
+        ray_t* k = items_mapped(ray_dict_keys(x));
+        ray_t* v = k && RAY_IS_ERR(k) ? NULL : items_mapped(ray_dict_vals(x));
+        if (v && RAY_IS_ERR(v)) { if (k) ray_release(k); return v; }
+        if (!k && !v) return NULL;
+        if (k && RAY_IS_ERR(k)) return k;
+        if (!k) { k = ray_dict_keys(x); ray_retain(k); }
+        if (!v) { v = ray_dict_vals(x); ray_retain(v); }
+        return ray_dict_new(k, v);
+    }
+    if (x->type != RAY_LIST) return NULL;
+    int64_t n = q_count(x);
+    ray_t** e = (ray_t**)ray_data(x);
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < n; i++) {
+        ray_t* m = items_mapped(e[i]);
+        if (m && RAY_IS_ERR(m)) { if (out) ray_release(out); return m; }
+        if (!m && !out) continue;
+        if (!out) {
+            out = ray_list_new(n);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, e[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, m ? m : e[i]);
+        if (m) ray_release(m);
+        if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
+    }
+    return out;
+}
+
+/* A dict whose keys hold partitioned tables, those mapped (owned); NULL when they hold none, or a RAY_ERROR. */
+static ray_t* keys_mapped(ray_t* d) {
+    ray_t* k = d->type == RAY_DICT ? items_mapped(ray_dict_keys(d)) : NULL;
+    if (!k || RAY_IS_ERR(k)) return k;
+    ray_t* v = ray_dict_vals(d);
+    ray_retain(v);
+    return ray_dict_new(k, v);
+}
+
+/* An argument that is a general list or a dict */
+static int holds_items(ray_t** args, int64_t n) {
+    for (int64_t i = 0; i < n; i++) if (args[i] && (args[i]->type == RAY_LIST || args[i]->type == RAY_DICT)) return 1;
+    return 0;
 }
 
 /* Does fv at n arguments take the atomic lift?  On a TWO-VALENCE row `family` describes the DYAD (q_ops.c FAMILY
@@ -2106,7 +2187,7 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
      * table to answer for and goes to its family's lift, or past it for two scalars. */
     if (kind == Q_EVAL_CAR_LAMBDA && n == rank_of(fv) && all_given(args, n) && !hof_row(fv, row, kind, n))
         return lambda_call(fv, args, n);
-    if (fixed_verb(fv, row, n) && all_given(args, n) && !any_table(args, n)) {
+    if (fixed_verb(fv, row, n) && all_given(args, n) && !any_table(args, n) && !(q_splay_any_held() && holds_items(args, n))) {
         if (atomic_scalars(fv, row, args, n))
             return map_binary((ray_binary_fn)(uintptr_t)fv->i64, row, args[0], args[1]);
         return verb_apply(fv, row, args, n);
@@ -2124,6 +2205,27 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
             kind = Q_EVAL_CAR_NONE;
         }
     }
+    int role = q_splay_any_held() && kind == Q_EVAL_CAR_NONE && row && all_given(args, n) && holds_items(args, n) ?
+        items_role(row, args, n) : ITEMS_MOVED;
+    if (role != ITEMS_MOVED) {
+        ray_t* held[APPLY_MAX_ARGS];
+        int64_t k = 0;
+        for (int64_t i = 0; i < n; i++) {
+            ray_t* m = role == ITEMS_KEYS ? keys_mapped(args[i]) : items_mapped(args[i]);
+            if (m && RAY_IS_ERR(m)) {
+                for (int64_t j = 0; j < i; j++) if (held[j] != args[j]) ray_release(held[j]);
+                return m;
+            }
+            held[i] = m ? (k++, m) : args[i];
+        }
+        if (k) {
+            ray_t* r = q_eval_apply_concrete(apply_inner(fv, row, held, n));
+            for (int64_t i = 0; i < n; i++) if (held[i] != args[i]) ray_release(held[i]);
+            return r;
+        }
+    }
+    if (kind == Q_EVAL_CAR_NONE && shape_verb(row, n) == 2 && q_splay_table_named(args[0]))
+        return q_splay_named_count(args[0]);         /* the partition counts .Q.pn caches (loading-db.md:306-317) */
     ray_t* mapped[APPLY_MAX_ARGS];
     ray_t* bad = NULL;
     int64_t nmapped = map_deferred(fv, row, kind, args, n, mapped, &bad);
@@ -2391,17 +2493,26 @@ static ray_t* name_lift(const q_op_t* row, ray_t** args, int64_t n, int dot) {
     if (kind == Q_SYM_PROCESS) return q_err(QE_TYPE);   /* a process holds no data to amend */
     if (kind == Q_SYM_PATH) {
         /* Amend on a file (ref/amend.md; kb/performance-tips.md:151-152): Amend Entire `,` appends and `:` sets;
-         * any other amend reads the file, amends and writes it back — a directory's one column file. */
+         * `:` at the null symbol sets the folder (`` ` sv x,` ``, dbmaint.q add1table); any other amend reads the
+         * file, amends and writes it back — a directory's one column file. */
         if (amend_entire_with(args, n, dot, ",")) return q_wirefile_append(args[0], args[3]);
         if (amend_entire_with(args, n, dot, ":")) return q_io_set(args[0], args[3]);
         const char* ps; size_t pn;
         if (q_handles_pq_of(args[0], &ps, &pn) != Q_PQ_NONE) return q_err(QE_NYI);   /* a provider coordinate is no file */
+        if (!dot && n == 4 && q_type_is_null_sym(args[1]) && q_registry_row_of(args[2], Q_DYADIC) == q_ops_find(":", 1))
+            return q_io_set_dir(args[0], args[3]);
         return q_wirefile_amend(args, n, dot);
     }
     int64_t id = args[0]->i64;
     if (q_env_writable(id) != RAY_OK) return q_env_err(RAY_ERR_NOUPDATE);   /* before the amend's function runs */
     ray_t* cur = q_env_handle_peek(id);              /* borrowed, at the session `\d`; a write loads no library */
     int stole = 0;
+    if (amend_entire_with(args, n, dot, ":") && !q_env_ns_exists(id)) {   /* reads no old value, so a mapped one too */
+        ray_err_t e = q_env_handle_set(id, args[3]);
+        if (e != RAY_OK) return q_env_err(e);
+        ray_retain(args[0]);
+        return args[0];
+    }
     if (q_splay_table_path(cur)) return q_err(QE_SPLAY);   /* a mapped global takes no write (kb/splayed-tables.md:350) */
     if (cur && !RAY_IS_ERR(cur)) {
         ray_retain(cur);                             /* the consumable ref */
@@ -2409,11 +2520,6 @@ static ray_t* name_lift(const q_op_t* row, ray_t** args, int64_t n, int dot) {
     } else if (q_env_ns_exists(id)) {
         cur = q_env_ns_view(id);       /* owned namespace dict: amend, rebind */
         if (!cur) return q_err(QE_DOMAIN);
-    } else if (amend_entire_with(args, n, dot, ":")) {
-        ray_err_t e = q_env_handle_set(id, args[3]);   /* the one amend that creates */
-        if (e != RAY_OK) return q_env_err(e);
-        ray_retain(args[0]);
-        return args[0];
     } else {
         return q_err(QE_DOMAIN);                     /* not a handle */
     }

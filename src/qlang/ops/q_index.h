@@ -55,8 +55,8 @@ ray_t* q_index_at(ray_t* x, ray_t* const* ix, int64_t k);
  * else u[S] / v[S;y].  x consumed on success, the caller's on error. */
 ray_t* q_index_amend(ray_t* x, ray_t* const* ix, int64_t k, ray_t* f, ray_t* y);
 
-/* Is dict d a step function?  Its keys carry `s; a keyed table's outer dict too, since `s# "sets the sorted attribute
- * for the key but copies the outer object" (ref/set-attribute.md:75) and a select-by key is sorted but not a step. */
+/* Is dict d a step function?  Only when the dictionary itself carries `s: `s on its key alone — `(`s#1 3 5)!v`, a
+ * select-by or exec-by result — is not a step (kdbx learn/q4m/8_Tables.md:1555-1569). */
 int q_index_is_step(ray_t* d);
 
 /* A step dictionary's miss: its keys carry `s (ref/apply.md:308 "keys are a sorted vector") and a key outside the

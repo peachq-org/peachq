@@ -24,6 +24,7 @@
 #include "qlang/ops/q_table.h"  /* q_table_is_cell — the per-column rank rule a record probe is read under */
 #include "lang/eval.h"     /* ray_in_fn, ray_find_fn */
 #include "lang/internal.h" /* atom_eq, ray_sorted_bound */
+#include "ops/idxop.h"     /* ray_index_item_row — Find through a general list's index */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS — ? find miss remap */
 #include <stdint.h>
 #include <stdlib.h>
@@ -356,6 +357,8 @@ static ray_t* keys_at(ray_t* keys, ray_t* i) {
 }
 
 int64_t q_search_find_item(ray_t* x, ray_t* v, int64_t cnt) {
+    int64_t row = ray_index_item_row(x, v);          /* a `u#`/`g#` general list answers from its index */
+    if (row > -2) return row < 0 || row >= cnt ? cnt : row;   /* the first row of all: past cnt is a miss */
     ray_t** ex = (ray_t**)ray_data(x);
     for (int64_t i = 0; i < cnt; i++)
         if (ex[i] && v && q_match_exact(ex[i], v)) return i;

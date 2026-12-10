@@ -202,7 +202,7 @@ static ray_t* list_take(ray_t* x, ray_t* y) {
     if (x->type == RAY_SYM && q_count(x) == 1 && (ray_is_vec(y) || y->type == RAY_ENUM || y->type == RAY_LIST)) {
         ray_t* nm = ray_sym_str(ray_vec_get_sym_id(x, 0));       /* borrowed */
         size_t nl = nm ? ray_str_len(nm) : (size_t)-1;
-        if (nl == 0 || (nl == 1 && y->type != RAY_LIST && strchr("supg", ray_str_ptr(nm)[0]))) {
+        if (nl == 0 || (nl == 1 && strchr("supg", ray_str_ptr(nm)[0]))) {
             ray_t* a = ray_sym(ray_vec_get_sym_id(x, 0));
             ray_t* r = q_attr_set_dispatch(a, y);
             ray_release(a);

@@ -30,6 +30,7 @@
 #include "table/sym.h"
 #include "table/domain.h"
 #include "lang/eval.h"
+#include "lang/internal.h"   /* ray_row_item_hash, ray_item_has_enum, ray_items_have_enum: a general list's item as a key */
 #include "ops/ops.h"
 #include "ops/rowsel.h"
 #include <math.h>
@@ -133,6 +134,28 @@ static inline bool same_guid(const uint8_t* base, int8_t t, int64_t r, const uin
 /* Row r holds the key whose word is kw and, for a guid, whose bytes are g. */
 static inline bool key_match(const uint8_t* base, int8_t t, int64_t r, uint64_t kw, const uint8_t* g) {
     return numeric_key_word(base, t, r) == kw && same_guid(base, t, r, g);
+}
+
+/* A row as the hash keys it: a lane's word, or a general list item's rows hash; a typed null has no key. */
+static inline bool row_keyless(const ray_t* v, int64_t i) {
+    return v->type != RAY_LIST && ray_vec_is_null((ray_t*)v, i);
+}
+
+static inline uint64_t row_key_word(const ray_t* v, const uint8_t* base, int64_t i) {
+    return v->type == RAY_LIST ? ray_row_item_hash(((ray_t* const*)base)[i]) : numeric_key_word(base, v->type, i);
+}
+
+/* Two items of an ITEMS parent are one key: the same object, or equal under the builder's eq (a hole only meets a
+ * hole). */
+static inline bool items_same(const ray_index_t* ix, ray_t* a, ray_t* b) {
+    return a == b || (a && b && ix->u.hash.eq(a, b));
+}
+
+/* Row r holds row i's key, whose word is kw. */
+static inline bool rows_match(const ray_index_t* ix, const ray_t* v, const uint8_t* base, int64_t r, int64_t i,
+                              uint64_t kw) {
+    if (v->type != RAY_LIST) return key_match(base, v->type, r, kw, guid_at(base, v->type, i));
+    return items_same(ix, ((ray_t* const*)base)[r], ((ray_t* const*)base)[i]);
 }
 
 static bool vec_has_null(const ray_t* v) {
@@ -366,7 +389,7 @@ void ray_index_retain_saved(ray_index_t* ix) {
 
 void ray_index_release_payload(ray_index_t* ix) {
     switch ((ray_idx_kind_t)ix->kind) {
-    case RAY_IDX_HASH:
+    case RAY_IDX_HASH: case RAY_IDX_ITEMS:
         if (ix->u.hash.table && !RAY_IS_ERR(ix->u.hash.table))
             ray_release(ix->u.hash.table);
         if (ix->u.hash.chain && !RAY_IS_ERR(ix->u.hash.chain))
@@ -421,7 +444,7 @@ void ray_index_release_payload(ray_index_t* ix) {
 
 void ray_index_retain_payload(ray_index_t* ix) {
     switch ((ray_idx_kind_t)ix->kind) {
-    case RAY_IDX_HASH:
+    case RAY_IDX_HASH: case RAY_IDX_ITEMS:
         if (ix->u.hash.table && !RAY_IS_ERR(ix->u.hash.table))
             ray_retain(ix->u.hash.table);
         if (ix->u.hash.chain && !RAY_IS_ERR(ix->u.hash.chain))
@@ -677,6 +700,7 @@ static ray_err_t chunk_zone_scan(ray_t* v, ray_index_t* ix) {
 
 static ray_t* attach_finalize(ray_t* parent, ray_t* idx) {
     ray_index_t* ix = ray_index_payload(idx);
+    ray_list_unmark(parent);
     /* Snapshot the parent's 16 raw bytes verbatim. */
     memcpy(ix->saved_aux, parent->aux, 16);
     ix->saved_attrs = parent->attrs & RAY_ATTR_HAS_NULLS;
@@ -704,16 +728,17 @@ static ray_t* attach_finalize(ray_t* parent, ray_t* idx) {
 /* Validate + COW + drop existing index.  Returns the (possibly new) parent
  * pointer and updates *vp.  On error returns a RAY_ERROR; caller must
  * propagate without further modifying *vp. */
+#define ATTACH_NUMERIC_ONLY ((int8_t)-1)
 static ray_t* check_attach_type(ray_t* v, const char* what, int8_t extra_type) {
     if (!v || RAY_IS_ERR(v))
         return ray_error("type", "%s: null/error vector", what);
-    if (!ray_is_vec(v) && v->type != RAY_ENUM)
+    if (!ray_is_vec(v) && v->type != RAY_ENUM && v->type != extra_type)
         return ray_error("type", "%s: index can only attach to a vector", what);
     if (v->attrs & RAY_ATTR_SLICE)
         return ray_error("type", "%s: cannot index a slice; materialize first", what);
     /* Numeric vectors carry any index kind. The caller names the one extra
-     * type its representation admits (e.g. STR for DICT, SYM for CODES). */
-    if (numeric_elem_size(v->type) == 0 && !(extra_type && v->type == extra_type))
+     * type its representation admits (STR for DICT, SYM for CODES, the general list for ITEMS). */
+    if (numeric_elem_size(v->type) == 0 && v->type != extra_type)
         return ray_error("nyi", "%s: only numeric vectors supported (got type %d)",
                          what, (int)v->type);
     return NULL;
@@ -734,7 +759,7 @@ static ray_t* prepare_attach_ex(ray_t** vp, const char* what, int8_t extra_type)
     return v;
 }
 static ray_t* prepare_attach(ray_t** vp, const char* what) {
-    return prepare_attach_ex(vp, what, 0);
+    return prepare_attach_ex(vp, what, ATTACH_NUMERIC_ONLY);
 }
 
 ray_t* ray_index_attach_zone(ray_t** vp) {
@@ -922,7 +947,8 @@ ray_t* ray_index_attach_built(ray_t** vp, ray_t* idx) {
     if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX)
         return ray_error("type", "attach_built: not an index object");
     uint8_t kind = ray_index_payload(idx)->kind;
-    int8_t extra = kind == RAY_IDX_DICT ? RAY_STR : kind == RAY_IDX_CODES ? RAY_SYM : kind == RAY_IDX_HASH ? RAY_GUID : 0;
+    int8_t extra = kind == RAY_IDX_DICT ? RAY_STR : kind == RAY_IDX_CODES ? RAY_SYM : kind == RAY_IDX_HASH ? RAY_GUID
+                 : kind == RAY_IDX_ITEMS ? RAY_LIST : ATTACH_NUMERIC_ONLY;
     ray_t* v = prepare_attach_ex(vp, "index", extra);   /* rc=1 → ray_cow no-op */
     if (!v || RAY_IS_ERR(v)) return v;
     return attach_finalize(v, idx);
@@ -971,13 +997,12 @@ static ray_t* hash_build(ray_t* v, int64_t upto, int64_t sized_for, ray_index_t*
     int64_t n_keys = 0, nfirst = 0;
     uint64_t mask = cap - 1;
     for (int64_t i = 0; i < upto; i++) {
-        if (ray_vec_is_null(v, i)) continue;
-        uint64_t kw = numeric_key_word(base, v->type, i);
+        if (row_keyless(v, i)) continue;
+        uint64_t kw = row_key_word(v, base, i);
         uint64_t slot = mix64(kw) & mask;
         if (keyset || verify_unique) {
             int64_t r = tbl[slot] - 1;
-            const uint8_t* g = guid_at(base, v->type, i);
-            while (r >= 0 && !key_match(base, v->type, r, kw, g)) r = chn[r] - 1;
+            while (r >= 0 && !rows_match(ix, v, base, r, i, kw)) r = chn[r] - 1;
             if (verify_unique && r >= 0) {
                 ray_release(table);
                 ray_release(chain);
@@ -1003,14 +1028,18 @@ static ray_t* hash_build(ray_t* v, int64_t upto, int64_t sized_for, ray_index_t*
     return NULL;
 }
 
-static ray_t* attach_hash(ray_t** vp, bool keyset, bool verify_unique) {
+/* eq names the ITEMS kind: a general list's items under the caller's sameness, where NULL is a lane's HASH. */
+static ray_t* attach_hash(ray_t** vp, bool keyset, bool verify_unique, ray_cell_eq_t eq) {
     ray_t* v = vp ? *vp : NULL;
-    ray_t* invalid = check_attach_type(v, "hash", RAY_GUID);
+    ray_t* invalid = check_attach_type(v, "hash", eq ? RAY_LIST : RAY_GUID);
     if (invalid) return invalid;
+    if (eq && (v->type != RAY_LIST || ray_items_have_enum(v, 0)))
+        return ray_error("type", "items: a general list free of enumerations");
 
     int64_t n = v->len;
-    ray_t* idx = ray_index_alloc(RAY_IDX_HASH, v->type, n);
+    ray_t* idx = ray_index_alloc(eq ? RAY_IDX_ITEMS : RAY_IDX_HASH, v->type, n);
     if (!idx || RAY_IS_ERR(idx)) return idx ? idx : ray_error("oom", NULL);
+    ray_index_payload(idx)->u.hash.eq = eq;
     ray_t* e = hash_build(v, n, n, ray_index_payload(idx), keyset, verify_unique);
     if (e) { ray_release(idx); return e; }
     /* Verify and allocate before replacing the parent's current index. */
@@ -1018,16 +1047,19 @@ static ray_t* attach_hash(ray_t** vp, bool keyset, bool verify_unique) {
     if (!out || RAY_IS_ERR(out)) ray_release(idx);
     return out ? out : ray_error("oom", NULL);
 }
-ray_t* ray_index_attach_hash(ray_t** vp) { return attach_hash(vp, true, false); }
-ray_t* ray_index_attach_hash_unique(ray_t** vp, bool verify) { return attach_hash(vp, false, verify); }
+ray_t* ray_index_attach_hash(ray_t** vp) { return attach_hash(vp, true, false, NULL); }
+ray_t* ray_index_attach_hash_unique(ray_t** vp, bool verify) { return attach_hash(vp, false, verify, NULL); }
+ray_t* ray_index_attach_items(ray_t** vp, bool keyset, bool verify, ray_cell_eq_t eq) {
+    return attach_hash(vp, keyset, verify, eq);
+}
 
 /* Chains stay short up to this load; the rebuild sizes for the whole vector, so a run of appends amortises to O(1). */
 #define HASH_LOAD_MAX_PCT 70
 
 /* Rows [from, len) of v go into the hash, each probed first: a miss joins the first list, a hit under the UNIQUE
- * marker is the duplicate.  1 extended, 0 a duplicate, -1 OOM. */
+ * marker is the duplicate.  1 extended, 0 a duplicate, -1 OOM or a new item the ITEMS kind cannot key. */
 static int hash_extend(ray_index_t* ix, ray_t* v, int64_t from) {
-    if (!own_child(&ix->u.hash.table)) return -1;
+    if (!own_child(&ix->u.hash.table) || (v->type == RAY_LIST && ray_items_have_enum(v, from))) return -1;
     const uint8_t* base = (const uint8_t*)ray_data(v);
     for (int64_t i = from; i < v->len; i++) {
         if ((uint64_t)(ix->u.hash.n_keys + 1) * 100 > (ray_index_hash_mask(ix) + 1) * HASH_LOAD_MAX_PCT) {
@@ -1038,14 +1070,13 @@ static int hash_extend(ray_index_t* ix, ray_t* v, int64_t from) {
             ix->u.hash = nb.u.hash;
         }
         if (!i64_push(&ix->u.hash.chain, 0)) return -1;
-        if (ray_vec_is_null(v, i)) continue;
+        if (row_keyless(v, i)) continue;
         int64_t* tbl = (int64_t*)ray_data(ix->u.hash.table);
         int64_t* chn = (int64_t*)ray_data(ix->u.hash.chain);
-        uint64_t kw = numeric_key_word(base, v->type, i);
+        uint64_t kw = row_key_word(v, base, i);
         uint64_t slot = mix64(kw) & ray_index_hash_mask(ix);
         int64_t r = tbl[slot] - 1;
-        const uint8_t* g = guid_at(base, v->type, i);
-        while (r >= 0 && !key_match(base, v->type, r, kw, g)) r = chn[r] - 1;
+        while (r >= 0 && !rows_match(ix, v, base, r, i, kw)) r = chn[r] - 1;
         if (r >= 0 && (ix->markers & RAY_MARK_UNIQUE)) return 0;
         if (r < 0 && ix->u.hash.first && !i64_push(&ix->u.hash.first, i)) return -1;
         chn[i] = tbl[slot];
@@ -2450,13 +2481,14 @@ static int codes_extend(ray_index_t* ix, ray_t* v, int64_t from) {
 }
 
 int ray_index_extend(ray_t* idx, ray_t* vec, int64_t old_len) {
-    if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX || !vec || RAY_IS_ERR(vec) || !ray_is_vec(vec))
+    if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX || !vec || RAY_IS_ERR(vec) ||
+        (!ray_is_vec(vec) && vec->type != RAY_LIST))
         return -1;
     ray_index_t* ix = ray_index_payload(idx);
     if (ix->parent_type != vec->type || ix->built_for_len != old_len || old_len > vec->len)
         return -1;
     int r = -1;
-    if (ix->kind == RAY_IDX_HASH) r = hash_extend(ix, vec, old_len);
+    if (ix->kind == RAY_IDX_HASH || ix->kind == RAY_IDX_ITEMS) r = hash_extend(ix, vec, old_len);
     else if (ix->kind == RAY_IDX_CODES && saved_sym_domain(ix) == ray_sym_vec_domain(vec)) r = codes_extend(ix, vec, old_len);
     if (r != 1) return r;
     ix->built_for_len = vec->len;
@@ -2531,6 +2563,7 @@ static const char* kind_name(ray_idx_kind_t k) {
     case RAY_IDX_PART:       return "part";
     case RAY_IDX_DICT:       return "dict";
     case RAY_IDX_CODES:      return "codes";
+    case RAY_IDX_ITEMS:      return "items";
     default:                 return "none";
     }
 }
@@ -2595,7 +2628,7 @@ ray_t* ray_index_info(ray_t* v) {
         r = dict_append_sym_i64(&keys, &vals, "n_nulls", ix->u.zone.n_nulls);
         if (RAY_IS_ERR(r)) goto fail;
         break;
-    case RAY_IDX_HASH:
+    case RAY_IDX_HASH: case RAY_IDX_ITEMS:
         r = dict_append_sym_i64(&keys, &vals, "capacity", (int64_t)(ray_index_hash_mask(ix) + 1));
         if (RAY_IS_ERR(r)) goto fail;
         r = dict_append_sym_i64(&keys, &vals, "n_keys",   ix->u.hash.n_keys);
@@ -2746,6 +2779,7 @@ ray_t* ray_attr_mark_attach(ray_t* v, uint8_t mark) {
  * compose kdb attribute policy without baking attribute-name or error-text
  * choices into the engine.  They carry NO policy — pure mechanism. */
 bool ray_attr_verify_contiguous(const ray_t* v) { return vec_is_parted_contiguous(v); }
+bool ray_attr_verify_ascending(const ray_t* v) { return vec_is_ascending(v); }
 bool ray_attr_keyable(int8_t t) { return hash_elem_size(t) > 0; }
 
 /* unique: verify distinctness, then set a block-resident marker bit.  If the
@@ -2940,6 +2974,18 @@ int64_t ray_index_find_row(ray_t* col, int64_t key) {
     return min_rid;  /* -1 when nothing matched = key provably absent */
 }
 
+int64_t ray_index_item_row(ray_t* col, ray_t* item) {
+    if (!item || !idx_fresh(col, RAY_IDX_ITEMS) || ray_item_has_enum(item)) return -2;
+    const ray_index_t* ix = ray_index_payload(col->index);
+    ray_t* const* e = (ray_t* const*)ray_data(col);
+    const int64_t* tbl = (const int64_t*)ray_data(ix->u.hash.table);
+    const int64_t* chn = (const int64_t*)ray_data(ix->u.hash.chain);
+    int64_t row = -1;                                 /* the chain descends: the last match is the first row */
+    for (int64_t r = tbl[mix64(ray_row_item_hash(item)) & ray_index_hash_mask(ix)] - 1; r >= 0; r = chn[r] - 1)
+        if (items_same(ix, e[r], item)) row = r;
+    return row;
+}
+
 /* Kind-neutral fronts: the kind the column carries answers or declines, so a new kind lights up here alone. */
 
 bool ray_index_atom_key(const ray_t* col, const ray_t* atom, int64_t* key) {
@@ -3085,7 +3131,8 @@ static ray_index_t* keyset_block(ray_t* col) {
     if (!col || RAY_IS_ERR(col) || col->len == 0) return NULL;
     ray_index_t* px = part_block(col);
     if (px) return px;
-    if (!idx_fresh_nonull(col, RAY_IDX_HASH) && !idx_fresh_nonull(col, RAY_IDX_CODES)) return NULL;
+    if (!idx_fresh_nonull(col, RAY_IDX_HASH) && !idx_fresh_nonull(col, RAY_IDX_CODES) &&
+        !idx_fresh(col, RAY_IDX_ITEMS)) return NULL;
     return ray_index_payload(col->index);
 }
 
@@ -3162,11 +3209,12 @@ static ray_t* hash_group_rows(ray_t* col, const ray_index_t* ix, int64_t first_r
     const int64_t* chn = (const int64_t*)ray_data(ix->u.hash.chain);
     int8_t t = col->type;
     int es = numeric_elem_size(t);
-    uint64_t kw = numeric_key_word(base, t, first_row);
+    uint64_t kw = row_key_word(col, base, first_row);
     const uint8_t* g = guid_at(base, t, first_row);
     int64_t m = 0, cap = HASH_GROUP_STACK, sbuf[HASH_GROUP_STACK], *buf = sbuf;
     for (int64_t r = tbl[mix64(kw) & ray_index_hash_mask(ix)] - 1; r >= first_row; r = chn[r] - 1) {
-        if (!hash_row_eq(base, t, es, r, kw, g)) continue;
+        if (!(t == RAY_LIST ? rows_match(ix, col, base, r, first_row, kw) : hash_row_eq(base, t, es, r, kw, g)))
+            continue;
         if (m == cap) {
             int64_t* nb = (int64_t*)ray_alloc_raw((size_t)cap * 2 * sizeof(int64_t));
             if (!nb) { if (buf != sbuf) ray_free_raw(buf); return NULL; }
@@ -3201,7 +3249,7 @@ ray_t* ray_index_group_rows(ray_t* col, int64_t first_row) {
         if (out) ((int64_t*)ray_data(out))[0] = first_row;
         return out;
     }
-    if (ix->kind == RAY_IDX_HASH) return hash_group_rows(col, ix, first_row);
+    if (ix->kind == RAY_IDX_HASH || ix->kind == RAY_IDX_ITEMS) return hash_group_rows(col, ix, first_row);
     int64_t id = ray_read_sym(ray_data(col), first_row, RAY_SYM, col->attrs);
     ray_t* out = i64_or_null(codes_copy_rows(ix, id, NULL));
     if (out) codes_copy_rows(ix, id, (int64_t*)ray_data(out));

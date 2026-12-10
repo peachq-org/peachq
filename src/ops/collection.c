@@ -130,6 +130,7 @@ static uint64_t item_hash_at(ray_t* e, int depth, int blank) {
  * every depth for group (its old hash), the top item for the hashset (which tagged a nested one), none for the row
  * hash, new to boxed cells. */
 uint64_t ray_item_hash(ray_t* e) { return item_hash_at(e, 0, ITEM_HASH_DEPTH + 1); }
+uint64_t ray_row_item_hash(ray_t* e) { return item_hash_at(e, 0, 0); }
 
 /* q's Find meets an enumeration with its symbols, which no hash here can see */
 static int item_has_enum(ray_t* e, int depth) {
@@ -2567,7 +2568,7 @@ static uint64_t row_hash(ray_t* const* c, int64_t k, int64_t j) {
         int64_t i = row_idx(v, j);
         uint64_t hc = row_cell_null(v, i)  ? ROW_NULL_HASH
                     : v->type == RAY_SYM   ? ray_hash_i64(sym_cell_runtime_id(v, i))
-                    : v->type == RAY_LIST  ? item_hash_at(((ray_t**)ray_data(v))[i], 0, 0)
+                    : v->type == RAY_LIST  ? ray_row_item_hash(((ray_t**)ray_data(v))[i])
                                            : hs_hash_row(v, i, v->type, ray_data(v));
         h = t ? ray_hash_combine(h, hc) : hc;
     }
@@ -2619,8 +2620,10 @@ static ray_t* row_slots(int64_t rows, uint64_t* mask) {
     return b;
 }
 
-static int col_has_enum(ray_t* c) {
-    for (int64_t i = 0; i < c->len; i++) if (item_has_enum(((ray_t**)ray_data(c))[i], 0)) return 1;
+int ray_item_has_enum(ray_t* e) { return item_has_enum(e, 0); }
+
+int ray_items_have_enum(ray_t* c, int64_t from) {
+    for (int64_t i = from; i < c->len; i++) if (item_has_enum(((ray_t**)ray_data(c))[i], 0)) return 1;
     return 0;
 }
 
@@ -2629,7 +2632,7 @@ static int col_has_enum(ray_t* c) {
 static int rows_typed(ray_t* const* dom, ray_t* const* probe, int64_t k) {
     for (int64_t t = 0; t < k; t++) {
         if (dom[t]->type == RAY_LIST && probe[t]->type == RAY_LIST) {
-            if (col_has_enum(dom[t]) || (probe[t] != dom[t] && col_has_enum(probe[t]))) return 0;
+            if (ray_items_have_enum(dom[t], 0) || (probe[t] != dom[t] && ray_items_have_enum(probe[t], 0))) return 0;
         } else if (!ray_is_vec(dom[t]) || !ray_is_vec(probe[t])) return 0;
     }
     return 1;
