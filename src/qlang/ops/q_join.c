@@ -1503,14 +1503,16 @@ ray_t* q_join_wrap(ray_t* x, ray_t* y) {
     return same ? q_enum_stamp(r, q_enum_domain(x)) : r;
 }
 
-/* The vector half of q_join_grow: a vector at rc 1 takes a same-type atom or vector in the slack its buddy block
- * already holds.  A STR vector is storage for a general list of strings, so it is the list half's.  NULL = not
- * growable here; on error *px is x at its old length. */
-static ray_t* join_vec_grow(ray_t** px, ray_t* y) {
+/* A vector or general list at rc 1 takes y in the slack its buddy block already holds, through the index home.
+ * What is Join's own stays here: an atom is one item, and `()` is Join's identity (`x:(); x,:1` is 7h).  A STR
+ * vector is storage for a general list of strings, never grown here.  NULL = not growable here; on error *px is x
+ * at its old length. */
+static ray_t* join_grow_inplace(ray_t** px, ray_t* y) {
     ray_t* x = *px;
-    if (!x || !y || !ray_is_vec(x) || x->type == RAY_STR || x->rc != 1) return NULL;
-    if (y->type != x->type && y->type != -x->type) return NULL;
-    ray_t* pv = y->type < 0 ? ray_enlist_fn(&y, 1) : y;
+    if (!x || !y || x->rc != 1 || (x->type == RAY_LIST && q_count(x) == 0)) return NULL;
+    ray_t* pv = y;
+    if (x->type == RAY_LIST && ray_is_atom(y) && !q_type_is_str_atom(y)) pv = ray_list_append(ray_list_new(1), y);
+    else if (ray_is_vec(x) && y->type == -x->type) pv = ray_enlist_fn(&y, 1);
     if (!pv || RAY_IS_ERR(pv)) return pv;
     ray_t* r = NULL;
     if (q_index_growable(x, pv)) {
@@ -1525,42 +1527,11 @@ static ray_t* join_vec_grow(ray_t** px, ray_t* y) {
     return r;
 }
 
-/* The general-list half: a RAY_LIST at rc 1 takes each item of y through ray_list_append, in the slack its buddy
- * block already holds, exactly as a typed vector does through ray_vec_append — a general list IS a pointer vector
- * and pays the same amortised cost.  No collapse: an append is additive, so a list that could not collapse before
- * cannot after (owner ruling 2026-09-14).  `()` is Join's identity (`x:(); x,:1` is 7h) and a dict, table or STR
- * payload keeps join_core's law: NULL for both; on error *px is x at its old length.  ray_list_append drops the
- * letter it finds, so the retention law re-derives it over the grown list, as q_index_grow does for a vector. */
-static ray_t* join_list_grow(ray_t** px, ray_t* y) {
-    ray_t* x = *px;
-    if (!x || !y || x->type != RAY_LIST || q_count(x) == 0 || x->rc != 1 || (x->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA)))
-        return NULL;
-    int one = ray_is_atom(y) && !q_type_is_str_atom(y);
-    if (!one && y->type != RAY_LIST && (!ray_is_vec(y) || y->type == RAY_STR)) return NULL;
-    int64_t nx = q_count(x), n = one ? 1 : q_count(y);
-    char lx = q_attr_letter(x);
-    ray_t* held = q_attr_index_clone(x);
-    for (int64_t i = 0; i < n; i++) {
-        ray_t* e = one ? (ray_retain(y), y) : q_index_elem_at(y, i);
-        ray_t* nl = e && !RAY_IS_ERR(e) ? ray_list_append(x, e) : e;
-        if (e) ray_release(e);
-        if (!nl || RAY_IS_ERR(nl)) {
-            if (held) ray_release(held);
-            q_index_ungrow(x, nx, x->attrs);
-            *px = x;
-            return nl ? nl : q_err(QE_OOM);
-        }
-        x = nl;
-    }
-    return *px = q_attr_append_keep(lx, nx, held, x);
-}
-
 /* Plain `,` on a value the caller owns outright — `x[i],:y` is `x[i]: x[i],y` (ref/assign.md:113), the base form,
  * so no Append law here: a vector or general list grows where it stands, everything else is q_join_wrap's answer.
  * Consumes *px on success; on error *px is the caller's, unchanged in length. */
 ray_t* q_join_grow(ray_t** px, ray_t* y) {
-    ray_t* r = join_vec_grow(px, y);
-    if (!r) r = join_list_grow(px, y);
+    ray_t* r = join_grow_inplace(px, y);
     if (r) return r;
     r = q_join_wrap(*px, y);
     if (r && !RAY_IS_ERR(r)) ray_release(*px);
@@ -1652,8 +1623,7 @@ ray_t* q_join_amend(ray_t** px, ray_t* y, int exclusive) {
         py = ray_enlist_fn(&y, 1);
         if (!py || RAY_IS_ERR(py)) return py ? py : q_err(QE_OOM);
     }
-    ray_t* r = exclusive ? join_vec_grow(px, py) : NULL;
-    if (!r && exclusive) r = join_list_grow(px, py);
+    ray_t* r = exclusive ? join_grow_inplace(px, py) : NULL;
     if (!r) {
         r = join_core(*px, py, exclusive, 1);
         if (exclusive && r && !RAY_IS_ERR(r)) ray_release(*px);

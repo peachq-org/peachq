@@ -1573,18 +1573,20 @@ ray_t* q_index_assign_wrap(ray_t* x, ray_t* y) {
     return y;
 }
 
-/* Amend Entire with `,` on a vector the writer owns outright: the cells go in
- * through ray_vec_append, inside the slack the buddy block already holds, where
- * base concat allocates na+nb and copies.  What base concat does and append
- * does NOT is why the guard exists: a sym id is translated to the column's
- * domain and widened (append memcpy's esz bytes — so the domain must match and
- * every id fit); HAS_NULLS is derived from the result (so it is OR'd in here);
- * a STR column merges pools.  An index-backed letter is admitted: its block is
+/* Amend Entire with `,` on a vector or general list the writer owns outright: the cells go in through
+ * ray_vec_append / ray_list_append, inside the slack the buddy block already holds, where base concat allocates
+ * na+nb and copies.  What base concat does and append does NOT is why the guard exists: a sym id is translated to
+ * the column's domain and widened (append memcpy's esz bytes — so the domain must match and every id fit);
+ * HAS_NULLS is derived from the result (so it is OR'd in here); a STR column merges pools.  A general list takes
+ * each item of a list or typed vector as one cell and never collapses (an append is additive: owner 2026-09-14);
+ * a table, dict or STR payload keeps the copying join's law.  An index-backed letter is admitted: its block is
  * lifted off before the first write and the retention law extends or drops it. */
 int q_index_growable(ray_t* x, ray_t* y) {
-    if (!x || !y || !ray_is_vec(x) || x->type == RAY_STR || y->type != x->type || x->mmod ||
-        (x->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_LINK)) || (y->attrs & RAY_ATTR_SLICE))
+    if (!x || !y || x->mmod || (x->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_LINK)) ||
+        (y->attrs & RAY_ATTR_SLICE))
         return 0;
+    if (x->type == RAY_LIST) return y->type == RAY_LIST || (ray_is_vec(y) && y->type != RAY_STR);
+    if (!ray_is_vec(x) || x->type == RAY_STR || y->type != x->type) return 0;
     if (x->type == RAY_SYM) {
         if (ray_sym_vec_domain(x) != ray_sym_vec_domain(y)) return 0;
         for (int64_t i = 0, n = q_count(y); i < n; i++)
@@ -1594,8 +1596,9 @@ int q_index_growable(ray_t* x, ray_t* y) {
     return 1;
 }
 
-/* ray_vec_append drops any index it finds, so a u/g/p block is lifted off x and held across the appends; the
- * retention law extends it onto the grown vector or lets it go.  Failure anywhere leaves x bare. */
+/* The appends drop any index they find, so a u/g/p block is lifted off x and held across them; the retention law
+ * extends it onto the grown x or lets it go.  A cell is shared with y, never copied: nothing writes through a
+ * list to its cells.  Failure anywhere leaves x bare. */
 ray_t* q_index_grow(ray_t** px, ray_t* y) {
     ray_t* x = *px;
     int64_t nx = q_count(x);
@@ -1606,14 +1609,21 @@ ray_t* q_index_grow(ray_t** px, ray_t* y) {
     int nulls = 0;
     x->attrs &= (uint8_t)~RAY_ATTR_SORTED;               /* append keeps attrs; the law re-derives s */
     for (int64_t i = 0, n = q_count(y); i < n; i++) {
-        const void* elem = (const char*)ray_data(y) + i * esz;
-        int64_t id = 0;
-        if (esz != xesz) {
-            ray_write_sym(&id, 0, (uint64_t)ray_read_sym(ray_data(y), i, RAY_SYM, y->attrs), RAY_SYM, x->attrs);
-            elem = &id;
+        ray_t* nv;
+        if (x->type == RAY_LIST) {
+            ray_t* cell = q_index_elem_at(y, i);
+            nv = cell && !RAY_IS_ERR(cell) ? ray_list_append(x, cell) : cell;
+            if (cell && !RAY_IS_ERR(cell)) ray_release(cell);
+        } else {
+            const void* elem = (const char*)ray_data(y) + i * esz;
+            int64_t id = 0;
+            if (esz != xesz) {
+                ray_write_sym(&id, 0, (uint64_t)ray_read_sym(ray_data(y), i, RAY_SYM, y->attrs), RAY_SYM, x->attrs);
+                elem = &id;
+            }
+            nulls |= ray_vec_is_null(y, i);
+            nv = ray_vec_append(x, elem);
         }
-        nulls |= ray_vec_is_null(y, i);
-        ray_t* nv = ray_vec_append(x, elem);
         if (!nv || RAY_IS_ERR(nv)) { if (held) ray_release(held); *px = x; return nv ? nv : q_err(QE_OOM); }
         x = nv;
     }
@@ -1624,12 +1634,9 @@ ray_t* q_index_grow(ray_t** px, ray_t* y) {
 
 /* A block extended over rows the rollback removes goes with them: the letter is lost, never held at a stale length. */
 void q_index_ungrow(ray_t* x, int64_t nx, uint8_t was) {
-    if (x->type == RAY_LIST) {
-        ray_t** slots = (ray_t**)ray_data(x);
-        while (q_count(x) > nx) ray_release(slots[--x->len]);
-        return;
-    }
     if (ray_index_has(x)) ray_index_drop(&x);
+    if (x->type == RAY_LIST)
+        for (ray_t** slots = (ray_t**)ray_data(x); q_count(x) > nx;) ray_release(slots[--x->len]);
     x->len = nx;
     x->attrs = (x->attrs & (uint8_t)~(RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS)) | (was & (RAY_ATTR_SORTED | RAY_ATTR_HAS_NULLS));
 }
