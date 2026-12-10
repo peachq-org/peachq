@@ -714,12 +714,12 @@ static ray_t* where_attr(ray_t* tree, ray_t* t, ray_t** current) {
 }
 
 /* Law 6: SUCCESSIVE refinement — each constraint sees only the rows the
- * previous ones kept; idx:=idx[where result].  A symbol vector (a collapsed
- * enlist) is that many bare-column constraints. NULL idx is the whole
+ * previous ones kept; idx:=idx[where result].  A typed vector (a collapsed
+ * enlist: `enlist 0b`, `` enlist`c ``) is that many atom constraints. NULL idx is the whole
  * source, materialized only if a predicate or the result needs it. */
 static ray_t* where_fold(ray_t* c, ray_t* t) {
     if (no_where(c)) return til_count(t);
-    if (c->type != RAY_LIST && c->type != RAY_SYM) return q_err(QE_TYPE);
+    if (!q_type_is_iter(c) || c->type == RAY_TABLE) return q_err(QE_TYPE);
     ray_t* idx = NULL;
     int64_t n = q_count(c);
     for (int64_t j = 0; j < n; j++) {
