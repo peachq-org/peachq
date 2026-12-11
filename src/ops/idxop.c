@@ -3055,11 +3055,11 @@ ray_t* ray_attr_drop_fn(ray_t* v) {
     ray_retain(w);
     if (w->attrs & RAY_ATTR_HAS_INDEX) {
         ray_t* r = ray_index_drop(&w);
-        if (RAY_IS_ERR(r)) { ray_release(w); return r; }
+        if (RAY_IS_ERR(r)) { ray_release(v); return r; }   /* a failed copy left v with our ref */
     }
     if (w->attrs & RAY_ATTR_SORTED) {
         ray_t* c = ray_cow(w);
-        if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
+        if (!c || RAY_IS_ERR(c)) { ray_release(w); return c ? c : ray_error("oom", NULL); }
         c->attrs &= ~RAY_ATTR_SORTED;
         w = c;
     }

@@ -23,6 +23,7 @@
 #include "qlang/ops/q_dollar.h"
 #include "qlang/ops/q_vecop.h"  /* q_vecop_is_not — `~:` over symbols goes item by item */
 #include "table/dict.h"
+#include "ops/idxop.h"     /* ray_attr_drop_fn — Join Each sheds a shared column's letter on a copy */
 #include "core/pardbg.h"   /* ray_pardbg_env: temporary scaffolding */
 #include "qlang/q_env.h"   /* q_env_secondary_enter — Each Parallel's items as secondary tasks */
 #include <string.h>
@@ -391,10 +392,12 @@ static ray_t* map_zip_pair(void* c, ray_t* x, ray_t* y) {
     return map_zip(((map_zip_t*)c)->fv, ((map_zip_t*)c)->frow, av, 2, 3);
 }
 
-/* A column as the row-by-row Join Each rebuilt it: cells collapsed, no attribute */
+/* A column as the row-by-row Join Each rebuilt it: cells collapsed, no attribute.  A vector column is shared with
+ * the operands, so its letter is dropped on a copy (`` `# `` clears s in place); an enum's letter rides its domain
+ * slot and a dict column's sits on its key, which the attribute verb's own arms clear. */
 static ray_t* join_each_col(void* ctx, ray_t* col) {
     if (col->type == RAY_LIST) return q_list_collapse_atoms(col);
-    if (col->type != RAY_STR) return q_attr_set_letter(0, col);
+    if (col->type != RAY_STR) return ray_is_vec(col) ? ray_attr_drop_fn(col) : q_attr_set_letter(0, col);
     ray_t* l = q_list_uncollapse(col);
     if (!l || RAY_IS_ERR(l)) return l ? l : q_err(QE_OOM);
     ray_t* c = q_list_collapse_atoms(l);
