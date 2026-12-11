@@ -266,34 +266,23 @@ static ray_t* ord_dense_rank(ray_t* col) {
 }
 
 /* One table column as a key the single-key grade can order: an enum by its resolved values (or position, for a
- * reference domain), a general list by its dense rank — the one type the kernel ignores.  Owned. */
+ * reference domain), a list of strings as a string column, any other general list by its dense rank — the one
+ * type the kernel ignores.  Owned. */
 static ray_t* grade_key(ray_t* col) {
     if (!col) return q_err(QE_TYPE);
     if (col->type == RAY_ENUM) return q_enum_val_image(col);
-    if (col->type == RAY_LIST) return ord_dense_rank(col);
+    if (col->type == RAY_LIST) {
+        ray_t* s = q_str_col_of_charvs(col);
+        return s ? s : ord_dense_rank(col);
+    }
     ray_retain(col);
     return col;
 }
 
-/* The single-key grade, stable for every key type.  A physical string column's MSD radix swaps equals in place and
- * reverses them for idesc (src/ops/sort.c sort_str_msd_inplace), so position breaks its ties as an ascending key. */
-static ray_t* stable_grade(ray_t* key, uint8_t d, int64_t nr) {
-    if (key->type != RAY_STR) return ray_sort_indices(&key, &d, NULL, 1, nr);
-    ray_t* n = ray_i64(nr);
-    ray_t* pos = ray_til_fn(n);
-    ray_release(n);
-    if (!pos || RAY_IS_ERR(pos)) return pos ? pos : q_err(QE_OOM);
-    ray_t* ks[2] = { key, pos };
-    uint8_t ds[2] = { d, 0 };
-    ray_t* g = ray_sort_indices(ks, ds, NULL, 2, nr);
-    ray_release(pos);
-    return g;
-}
-
 /* q `iasc`/`idesc` on a TABLE — the lexicographic row grade, as an LSD composition of single-key grades: grade the
  * last column, then each column to its left in the running order, folding perm = perm[g].  Correct because each
- * grade is stable (stable_grade): ties keep the running order, which is the minor columns' order and, under it all,
- * row position, so idesc keeps equal rows in input order too. */
+ * grade is stable (ray_sort_indices is, for every key type): ties keep the running order, which is the minor
+ * columns' order and, under it all, row position, so idesc keeps equal rows in input order too. */
 static ray_t* grade_table(ray_t* t, int desc) {
     int64_t nc = ray_table_ncols(t);
     int64_t nr = q_count(t);
@@ -313,7 +302,7 @@ static ray_t* grade_table(ray_t* t, int desc) {
             ray_release(key);
             key = k2;
         }
-        ray_t* g = !key || RAY_IS_ERR(key) ? key : stable_grade(key, d, nr);
+        ray_t* g = !key || RAY_IS_ERR(key) ? key : ray_sort_indices(&key, &d, NULL, 1, nr);
         if (key && !RAY_IS_ERR(key)) ray_release(key);
         if (g && !RAY_IS_ERR(g) && perm) g = reindex_collapse(perm, g);
         if (perm) ray_release(perm);
@@ -324,17 +313,22 @@ static ray_t* grade_table(ray_t* t, int desc) {
 }
 
 /* Grade a general (boxed) list.  Collapse first, so a list that IS one datatype
- * keeps the radix kernel's answer and its speed; only a genuinely mixed or
- * nested list reaches the comparison grade.  A run of like row-dicts collapses
- * to a TABLE, which grades by its rows. */
+ * keeps the radix kernel's answer and its speed, and a list of strings sorts as a
+ * string column, whose sort keys each item once where the comparison grade reads
+ * two per comparison; only a genuinely mixed or nested list reaches the comparison
+ * grade.  A run of like row-dicts collapses to a TABLE, which grades by its rows. */
 static ray_t* grade_general(ray_t* x, int desc) {
     ray_t* c = q_list_collapse(x);
     if (!c) return ord_grade(x, desc);
     if (RAY_IS_ERR(c)) return c;
+    ray_t* s = c->type == RAY_LIST ? q_str_col_of_charvs(c) : NULL;
+    uint8_t d = (uint8_t)desc;
     ray_t* g;
-    if (c->type == RAY_LIST)     g = ord_grade(x, desc);
-    else if (q_type_is_table(c)) g = grade_table(c, desc);
-    else                         g = desc ? ray_idesc_fn(c) : ray_iasc_fn(c);
+    if (s)                        g = ray_sort_indices(&s, &d, NULL, 1, q_count(s));
+    else if (c->type == RAY_LIST) g = ord_grade(x, desc);
+    else if (q_type_is_table(c))  g = grade_table(c, desc);
+    else                          g = desc ? ray_idesc_fn(c) : ray_iasc_fn(c);
+    if (s) ray_release(s);
     ray_release(c);
     return g;
 }

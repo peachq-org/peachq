@@ -42,6 +42,26 @@ ray_t* q_str_of_charv(ray_t* x) {
     return ray_str((const char*)ray_data(x), (size_t) q_count(x));
 }
 
+ray_t* q_str_col_of_charvs(ray_t* x) {
+    int64_t n = q_count(x);
+    ray_t** e = (ray_t**)ray_data(x);
+    for (int64_t i = 0; i < n; i++)
+        if (!e[i] || e[i]->type != RAY_CHARV) return NULL;
+    ray_t* col = ray_vec_new(RAY_STR, n);
+    for (int64_t i = 0; i < n && col && !RAY_IS_ERR(col); i++) {
+        ray_t* next = ray_str_vec_append(col, (const char*)ray_data(e[i]), (size_t)q_count(e[i]));
+        if (!next || RAY_IS_ERR(next)) {   /* a failed append leaves col as it was, still ours */
+            if (next) ray_release(next);
+            ray_release(col);
+            return NULL;
+        }
+        col = next;
+    }
+    if (col && !RAY_IS_ERR(col)) return col;
+    if (col) ray_release(col);
+    return NULL;
+}
+
 bool q_str_text_bytes(ray_t* x, const char** p, int64_t* n) {
     if (!x || RAY_IS_ERR(x)) return false;
     if (x->type == -RAY_STR)  { *p = ray_str_ptr(x); *n = (int64_t)ray_str_len(x); return true; }

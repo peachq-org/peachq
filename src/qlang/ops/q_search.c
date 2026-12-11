@@ -24,8 +24,7 @@
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — bin's int side widens to long */
 #include "qlang/ops/q_bang.h"   /* q_bang — a dict left of `in` rebuilt through the `!` home */
 #include "qlang/ops/q_table.h"  /* q_table_is_cell — the per-column rank rule a record probe is read under */
-#include "lang/eval.h"     /* ray_in_fn, ray_find_fn */
-#include "lang/internal.h" /* atom_eq, ray_sorted_bound */
+#include "lang/internal.h" /* atom_eq, ray_sorted_bound, ray_find_fn, ray_at_fn */
 #include "ops/idxop.h"     /* ray_index_item_row — Find through a general list's index */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS — ? find miss remap */
 #include <stdint.h>
@@ -86,17 +85,30 @@ static int seq_has_item(ray_t* y, ray_t* v) {
     return 0;
 }
 
-/* q `x in y` — membership (ref/in.md).  Where y is a TYPED vector the test is
- * left-atomic (delegates to base ray_in_fn).  Where y is a general LIST or a
- * TABLE, "in uses Find" (in.md:63) is the whole law: the flag is
- * `(y?x) < count y`, so the rank Find reads off y's first item, the whole-x
- * match, the row search and the empty-y miss all come from the one home.  A
+/* "Find is implicit in in" (ref/find.md:118): the flag is `(y?x) < count y`, so in inherits Find's type law, enum
+ * meeting, attribute indexes and speed. */
+static ray_t* in_find(ray_t* x, ray_t* y) {
+    ray_t* i = q_search_find(y, x);
+    if (!i || RAY_IS_ERR(i)) return i ? i : q_err(QE_TYPE);
+    ray_t* n = ray_i64(q_count(y));
+    ray_t* f = q_registry_lookup_name("<", 1, Q_DYADIC);  /* borrowed */
+    ray_t* av[2] = { i, n };
+    ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
+    ray_release(i);
+    ray_release(n);
+    return r ? r : q_err(QE_TYPE);
+}
+
+/* q `x in y` — membership (ref/in.md).  "in uses Find" (in.md:63) is the whole
+ * law for a typed vector, a general LIST or a TABLE y (in_find): the rank Find
+ * reads off y's first item, the whole-x match, the row search, the empty-y miss
+ * and an empty x's boolean empty all come from the one home; a STR list of
+ * strings is sought whole, item by item (seq_has_item).  A
  * dict's membership is its RANGE's (`x in value y`, owner ruling 2026-09-17;
  * `y?x` would answer a KEY, which a null key could not distinguish from a
  * miss).  A dict LEFT of an atom or vector y is left-atomic (in.md:22):
  * `(key x)!(value x) in y`; of a list y it is one item sought whole (in.md:34).  An atom or 1-item y Find refuses is
- * compared with `=`, the wider type mix; any longer or empty vector is Find's domain, of x's type.  A 1-char string x
- * against string y unwraps the base char row to an ATOM bool. */
+ * compared with `=`, the wider type mix; any longer or empty vector is Find's domain, of x's type. */
 ray_t* q_in_wrap(ray_t* x, ray_t* y) {
     if (!x || !y) return q_err(QE_TYPE);
     if (q_type_is_plain_dict(y)) {
@@ -118,17 +130,7 @@ ray_t* q_in_wrap(ray_t* x, ray_t* y) {
         ray_release(v);
         return r;
     }
-    if (q_type_is_table(y) || y->type == RAY_LIST) {
-        ray_t* i = q_search_find(y, x);
-        if (!i || RAY_IS_ERR(i)) return i ? i : q_err(QE_TYPE);
-        ray_t* n = ray_i64(q_count(y));
-        ray_t* f = q_registry_lookup_name("<", 1, Q_DYADIC);  /* borrowed */
-        ray_t* av[2] = { i, n };
-        ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
-        ray_release(i);
-        ray_release(n);
-        return r ? r : q_err(QE_TYPE);
-    }
+    if (q_type_is_table(y) || y->type == RAY_LIST) return in_find(x, y);
     /* an atom or 1-item y takes the wider type mix of a comparison, `x=first y` (in.md "Mixed argument types"):
      * the pairs `=` refuses are 'type, the rest compare, a numeric null meeting a numeric null, `()` answering
      * `()`.  A pair Find admits stays Find's, exact (basics/precision.md:217-221); byte against another type falls
@@ -147,24 +149,15 @@ ray_t* q_in_wrap(ray_t* x, ray_t* y) {
     /* STR-vector y (peachq list-of-strings): whole-item membership -> atom */
     if (y->type == RAY_STR && x->type == -RAY_STR)
         return ray_bool(seq_has_item(y, x) != 0);
-    /* any other typed domain is Find's (ref/find.md:102 "Find is implicit in ... in"), so its type law rules */
+    /* any other typed domain is Find's (ref/find.md:118 "Find is implicit in ... in"), so its type law rules */
     if ((y->type < 0 || (ray_is_vec(y) && y->type != RAY_STR)) && !q_search_admits(y, x))
         return q_err(QE_TYPE);
-    /* Against a non-list y the comparison is left-atomic (ref/in.md) — one
-     * boolean per item of x, and NONE is still boolean, where the base kernel
-     * answers the untyped `()` that no downstream `where` survives.  A STR y
-     * is excluded: it is a LIST of strings, seeking whole-x above. */
-    if (y->type != RAY_STR && !ray_is_atom(x) && q_count(x) == 0)
-        return q_type_empty(RAY_BOOL);
-    ray_t* r = ray_in_fn(x, y);
-    /* 1-char string x: base char membership returns a 1-vec; kdb wants an
-     * ATOM (`"x" in "a"` -> 0b). */
-    if (r && !RAY_IS_ERR(r) && x->type == -RAY_STR && ray_str_len(x) == 1 &&
-        r->type == RAY_BOOL && q_count(r) == 1) {
-        int b = ((const bool*)ray_data(r))[0] != 0;
-        ray_release(r);
-        return ray_bool(b != 0);
-    }
+    if (ray_is_vec(y) || q_enum_is(y)) return in_find(x, y);
+    if (!ray_is_atom(y)) return q_err(QE_TYPE);      /* a keyed table's Find answers keys, not positions */
+    ray_t* ey = q_enlist_wrap(&y, 1);                /* an atom y is its one-item domain */
+    if (!ey || RAY_IS_ERR(ey)) return ey ? ey : q_err(QE_OOM);
+    ray_t* r = in_find(x, ey);
+    ray_release(ey);
     return r;
 }
 

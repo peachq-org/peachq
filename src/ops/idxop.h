@@ -434,8 +434,8 @@ ray_t* ray_index_in_rowsel(ray_t* col, ray_t* set_vec, int64_t limit);
  * Returns the minimum row id where the column value equals `key`, or
  * -1 when the index proves the key is absent (provably-no-match).
  * Returns -2 when the column is not eligible: no hash index, stale,
- * or out-of-eligibility condition — caller must fall back to the
- * linear scan.
+ * out-of-eligibility condition, or a chain so long that the scan meets
+ * the key sooner — caller must fall back to the linear scan.
  *
  * Contract:
  *   >= 0  → key found; this is the FIRST (minimum) row id match.

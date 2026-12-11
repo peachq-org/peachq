@@ -27,6 +27,7 @@
 #include "ops/idxop.h"
 #include "mem/sys.h"
 #include "core/pardbg.h"
+#include <stdlib.h>
 
 /* --------------------------------------------------------------------------
  * Sort comparator: compare two row indices across all sort keys.
@@ -1311,8 +1312,9 @@ void radix_encode_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
  *      original bytes via ray_str_t_cmp — the only place cold
  *      pool memory is touched during the sort proper.
  *   6. Scatter row indices back to sorted_idx.
- *   7. DESC reverses the non-null range; nulls-first rotates nulls
- *      to the front.
+ *   7. DESC reverses the non-null range; each run of equal strings
+ *      goes back to row order (the grade is stable, ref/asc.md);
+ *      nulls-first rotates nulls to the front.
  *
  * Every threshold and resource allocation here is driven by runtime
  * numbers (n, max_len, worker count) or machine geometry (cache line,
@@ -1473,15 +1475,14 @@ static void strsort_emit_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
     for (int64_t i = s; i < e; i++) c->out[i] = (int64_t)c->keys[i].row;
 }
 
-/* Packed-key lexicographic compare.  Fast path for run-detection and
- * insertion sort at the radix base case.  No pool access. */
+/* Packed-key lexicographic compare of the window alone, for run detection.  No pool access. */
 static inline int strkey_cmp_packed(const ray_strkey_t* a,
                                     const ray_strkey_t* b, int parts) {
     for (int p = 0; p < parts; p++) {
         if (a->parts[p] < b->parts[p]) return -1;
         if (a->parts[p] > b->parts[p]) return  1;
     }
-    return (int)a->len - (int)b->len;
+    return 0;
 }
 
 /* Sequential run detection over packed keys, with early abort.
@@ -1511,10 +1512,13 @@ static int strsort_detect_runs(const ray_strkey_t* keys, int64_t n,
                 /* Tail bytes unresolved — fall through to the real sort. */
                 return 0;
             }
+            /* Both fit the window, so the zero-padded tie leaves the
+             * shorter first; equal lengths are equal strings, which suit
+             * both directions. */
+            r = (keys[i - 1].len > keys[i].len) - (keys[i - 1].len < keys[i].len);
+        }
+        if (r == 0) {
             *ties = true;
-            /* Both fully fit in the packed prefix and their parts tie
-             * → the strings are equal in the sorted order, which is
-             * compatible with both ascending and descending runs. */
         } else if (r > 0) {
             asc = false;
         } else {
@@ -1816,6 +1820,26 @@ static void strsort_aflag(ray_strkey_t* keys, int64_t n, int bp,
     }
 }
 
+static int strsort_row_cmp(const void* a, const void* b) {
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return (x > y) - (x < y);
+}
+
+/* The radix moves records in place, so equal strings leave it in no particular order. */
+static void strsort_stabilise(int64_t* idx, int64_t n, const ray_str_t* elems, const char* pool) {
+    for (int64_t i = 0, j; i < n; i = j) {
+        for (j = i + 1; j < n && !ray_str_t_cmp(&elems[idx[i]], pool, &elems[idx[j]], pool); j++) {}
+        if (j - i > RAY_STRSORT_BASE_CASE) {
+            qsort(idx + i, (size_t)(j - i), sizeof(int64_t), strsort_row_cmp);
+        } else {
+            for (int64_t k = i + 1; k < j; k++)
+                for (int64_t m = k; m > i && idx[m - 1] > idx[m]; m--) {
+                    int64_t t = idx[m]; idx[m] = idx[m - 1]; idx[m - 1] = t;
+                }
+        }
+    }
+}
+
 /* Top-level adaptive string sort.  Nulls partitioned first, then the
  * non-null range runs through probe → single-run short-circuit →
  * key materialization → American-Flag MSD → scatter row indices back.
@@ -2009,6 +2033,7 @@ static bool sort_str_msd_inplace(int64_t* sorted_idx, int64_t nrows,
                     sorted_idx[j] = t;
                 }
             }
+            strsort_stabilise(sorted_idx, n_live, elems, pool);
         }
 
         scratch_free(keys_hdr);

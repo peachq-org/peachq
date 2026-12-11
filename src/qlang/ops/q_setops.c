@@ -12,7 +12,6 @@
 #include "qlang/ops/q_table.h"
 #include "qlang/ops/q_index.h" /* q_index_at — the gather */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — `not` through the registry */
-#include "lang/internal.h"   /* ray_group_fn */
 #include "ops/idxop.h"       /* the key-set fronts: distinct/group read the attribute index */
 #include "table/sym.h"       /* ray_read_sym */
 #include <stdlib.h>
@@ -88,21 +87,11 @@ static int sorted_same(ray_t* x, int64_t i) {
     }
 }
 
-/* An exactly sorted vector keeps each value in one run, so its uniques are each run's first item, still sorted (owner
- * ruling 2026-11-06).  The keys are written as ray_group_fn writes them: null slots hold the width's sentinel and a
- * float -0 is 0, by bits since -fno-signed-zeros folds `f==0`.  NULL = the pass does not apply. */
-static ray_t* sorted_distinct(ray_t* x) {
-    int64_t n = q_count(x), m = 0;
-    ray_t* ix = ray_vec_new(RAY_I64, n > 0 ? n : 1);
-    if (RAY_IS_ERR(ix)) return ix;
-    int64_t* p = (int64_t*)ray_data(ix);
-    for (int64_t i = 0; i < n; i++) {
-        int same = i == 0 ? 0 : sorted_same(x, i);
-        if (same < 0) { ray_release(ix); return NULL; }
-        if (!same) p[m++] = i;
-    }
-    ix->len = m;
-    ray_t* r = q_index_at(x, &ix, 1);
+/* The items of x at its first-occurrence rows ix (consumed), written as ray_group_fn writes its keys: null slots
+ * hold the width's sentinel and a float -0 is 0, by bits since -fno-signed-zeros folds `f==0`. */
+static ray_t* uniques_at(ray_t* x, ray_t* ix) {
+    int64_t m = q_count(ix);
+    ray_t* r = q_typed_empty_like(q_index_at(x, &ix, 1), x);
     ray_release(ix);
     if (!r || RAY_IS_ERR(r)) return r ? r : q_err(QE_TYPE);
     void* d = ray_data(r);
@@ -123,7 +112,39 @@ static ray_t* sorted_distinct(ray_t* x) {
             default: break;
         }
     }
-    return q_attr_stamp_trusted(r, 's');
+    return r;
+}
+
+/* An exactly sorted vector keeps each value in one run, so its uniques are each run's first item, still sorted (owner
+ * ruling 2026-11-06).  NULL = the pass does not apply. */
+static ray_t* sorted_distinct(ray_t* x) {
+    int64_t n = q_count(x), m = 0;
+    ray_t* ix = ray_vec_new(RAY_I64, n > 0 ? n : 1);
+    if (RAY_IS_ERR(ix)) return ix;
+    int64_t* p = (int64_t*)ray_data(ix);
+    for (int64_t i = 0; i < n; i++) {
+        int same = i == 0 ? 0 : sorted_same(x, i);
+        if (same < 0) { ray_release(ix); return NULL; }
+        if (!same) p[m++] = i;
+    }
+    ix->len = m;
+    ray_t* r = uniques_at(x, ix);
+    return RAY_IS_ERR(r) ? r : q_attr_stamp_trusted(r, 's');
+}
+
+/* A typed vector's uniques are the items Find answers with their own row, `x where (x?x)>=til count x`: one hashed
+ * pass and no index lists.  A miss, Find's count, is a non-null NaN, which equals nothing and is its own key. */
+static ray_t* vec_distinct(ray_t* x) {
+    ray_t* f = q_search_find(x, x);
+    if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_TYPE);
+    f = ray_cow(f);
+    if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_WSFULL);
+    int64_t n = q_count(x), m = 0;
+    int64_t* p = (int64_t*)ray_data(f);
+    for (int64_t i = 0; i < n; i++)
+        if (p[i] >= i) p[m++] = i;
+    f->len = m;
+    return uniques_at(x, f);
 }
 
 /* The uniques are the items a self-Find answers with their own index, one hashed pass, under q_match_item, whose
@@ -151,9 +172,9 @@ ray_t* q_setops_uniques(ray_t* x, int64_t* gid) {
 
 /* q `distinct x` / monadic `?` — unique items in FIRST-OCCURRENCE order
  * (kdb), item equality being `~` without its tolerance (distinct.md:32): type-strict, nulls equal.
- * A TYPED VECTOR's items share one type, so `~` and the group kernel's atom
- * equality cannot disagree: its uniques are the KEYS OF ITS GROUPING, one hash
- * pass.  A LIST is not safe there — the base kernel equates `1` with `1f`,
+ * A TYPED VECTOR's items share one type, so `~` and Find's atom equality
+ * cannot disagree: its uniques are vec_distinct's, the keys of its grouping.
+ * A LIST is not safe there — the base kernel equates `1` with `1f`,
  * `0n` with `0N`; `~` does not — so its uniques are q_setops_uniques'.  rayfall's own
  * ray_distinct_fn is no use either: it SORTS.  String operands are a deferred
  * cell (string model); atoms are kdb 'type.
@@ -176,12 +197,13 @@ ray_t* q_distinct_wrap(ray_t* x) {
         }
         ray_t* ik = q_attr_index_keys(x, NULL);
         if (ik) return ik;
-        ray_t* g = q_group_wrap(x);
-        if (!g || RAY_IS_ERR(g)) return g ? g : q_err(QE_TYPE);
-        ray_t* k = ray_dict_keys(g);
-        ray_retain(k);
-        ray_release(g);
-        return sorted ? q_attr_stamp_trusted(k, 's') : k;   /* first occurrences of an `s` list keep its order */
+        /* sorted_distinct declined, so the s may have outlived an inexact order (a float append's tolerance),
+         * which a sorted search would trust: Find reads the list without the letter */
+        ray_t* plain = sorted ? ray_attr_drop_fn(x) : x;
+        if (!plain || RAY_IS_ERR(plain)) return plain ? plain : q_err(QE_WSFULL);
+        ray_t* k = vec_distinct(plain);
+        if (sorted) ray_release(plain);
+        return sorted && !RAY_IS_ERR(k) ? q_attr_stamp_trusted(k, 's') : k;   /* first occurrences of an `s` list keep its order */
     }
     if (x->type != RAY_LIST)
         return q_err(QE_TYPE);

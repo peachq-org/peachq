@@ -11,7 +11,7 @@
 #include "qlang/q_env.h"
 #include "qlang/io/q_splay.h"     /* q_splay_deferred_col — a deferred foreign-key target */
 #include "mem/heap.h"   /* RAY_ATTR_SORTED / HAS_INDEX / HAS_NULLS */
-#include "ops/idxop.h"  /* ray_index_drop — a re-stamp sheds the positions' index; _find_row/_has_key — asked by position */
+#include "ops/idxop.h"  /* ray_index_drop — a re-stamp sheds the positions' index; _find_row — asked by position */
 #include "lang/internal.h" /* ray_concat_fn — the col-append seam's one concat */
 #include "lang/eval.h"     /* ray_take_fn */
 #include "qlang/ops/q_index.h" /* q_index_at — the one TOTAL gather (resolve, deref) */
@@ -477,6 +477,23 @@ static void enum_cmp_rows(void* ctx, uint32_t task, int64_t start, int64_t end) 
         r->o[i] = (uint8_t)((r->p[i] == enum_pos_of_id(r->d, ray_vec_get_sym_id(r->y, i))) ^ r->ne);
 }
 
+/* y's symbols (an atom or a vector) as positions in the domain d, by Find's own batch lookup: -1 for a symbol the
+ * domain lacks, which no row holds.  The null symbol the domain lacks is the null position (d[0N] is `) where
+ * null_pos, else NULL: its rows are the verb's to answer.  NULL also for an error.  Owned. */
+static ray_t* enum_keys(ray_t* d, ray_t* y, int null_pos) {
+    ray_t* out = ray_cow(q_search_find(d, y));          /* a miss is the count */
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    int64_t dn = q_count(d), n = ray_is_atom(out) ? 1 : q_count(out);
+    int64_t* p = ray_is_atom(out) ? &out->i64 : (int64_t*)ray_data(out);
+    for (int64_t j = 0; j < n; j++) {
+        if (p[j] < dn) continue;
+        int null_sym = (ray_is_atom(y) ? y->i64 : ray_vec_get_sym_id(y, j)) == 0;
+        if (null_sym && !null_pos) { ray_release(out); return NULL; }
+        p[j] = null_sym ? NULL_I64 : -1;
+    }
+    return out;
+}
+
 /* Position-space comparison (owner amendment 2026-08-22): the sym CONSTANT
  * translates into the enum's position space — one domain lookup — and the
  * raw stored positions are scanned IN PLACE: no gather, no column-length
@@ -528,39 +545,36 @@ ray_t* q_enum_cmp(ray_t* e, ray_t* y, int op) {
         if (eatom) { int64_t b = o[0]; ray_release(out); return ray_bool((int32_t)b); }
         return out;
     }
-    /* y in e: each constant against the position scan; result shaped like y */
-    ray_t* out = ray_vec_new(RAY_BOOL, yn > 0 ? yn : 1);
-    if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
-    out->len = yn;
-    uint8_t* o = (uint8_t*)ray_data(out);
-    for (int64_t j = 0; j < yn; j++) {
-        int64_t c = enum_pos_of_id(d, yatom ? y->i64 : ray_vec_get_sym_id(y, j));
-        int has = c != NULL_I64 && !eatom && ray_index_has(e) ? ray_index_has_key(e, c) : -2;
-        uint8_t hit = has > 0;
-        for (int64_t i = 0; has < 0 && i < n && !hit; i++) hit = p[i] == c;
-        o[j] = hit;
+    /* y in e: y's positions meet e's stored ones by one Find, and nothing of e is gathered.  A null key is asked
+     * of the raw positions: Find's null test through a positions view reads the 20h parent, which flags none */
+    ray_t* c = enum_keys(d, y, 1);
+    if (!c) return NULL;
+    ray_t* pv = eatom ? q_enum_positions(e) : q_enum_positions_view(e);
+    if (!pv || RAY_IS_ERR(pv)) { ray_release(c); return pv ? pv : q_err(QE_OOM); }
+    ray_t* r = q_in_wrap(c, pv);
+    ray_release(pv);
+    const int64_t* k = yatom ? &c->i64 : (const int64_t*)ray_data(c);
+    int held = -1;                                    /* e holds the null position: asked once, on need */
+    for (int64_t j = 0; j < yn && r && !RAY_IS_ERR(r); j++) {
+        if (k[j] != NULL_I64) continue;
+        if (held < 0) {
+            held = 0;
+            for (int64_t i = 0; i < n && !held; i++) held = p[i] == NULL_I64;
+            r = ray_cow(r);
+            if (!r || RAY_IS_ERR(r)) break;
+        }
+        (yatom ? (uint8_t*)&r->b8 : (uint8_t*)ray_data(r))[j] = (uint8_t)held;
     }
-    if (yatom) { int64_t b = o[0]; ray_release(out); return ray_bool((int32_t)b); }
-    return out;
+    ray_release(c);
+    return r;
 }
 
-/* The keys an index over e's positions is asked with: the position each symbol of y (an atom or a vector) holds
- * in e's domain, as plain longs; -1 for a symbol the domain lacks, which no row holds.  NULL = not that shape —
- * y not sym-shaped, the domain unbound, or a symbol at the null position, whose rows are the verb's to answer. */
+/* The keys an index over e's positions is asked with.  NULL = not that shape: y not sym-shaped, the domain
+ * unbound, or a symbol at the null position. */
 ray_t* q_enum_keys(ray_t* e, ray_t* y) {
     if (!y || (y->type != -RAY_SYM && y->type != RAY_SYM)) return NULL;
     ray_t* d = enum_domain_syms(q_enum_domain(e));
-    if (!d) return NULL;
-    ray_t* out = ray_cow(q_search_find(d, y));          /* Find's own batch lookup: a miss is the count */
-    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
-    int64_t dn = q_count(d), n = ray_is_atom(out) ? 1 : q_count(out);
-    int64_t* p = ray_is_atom(out) ? &out->i64 : (int64_t*)ray_data(out);
-    for (int64_t j = 0; j < n; j++) {
-        if (p[j] < dn) continue;
-        if ((ray_is_atom(y) ? y->i64 : ray_vec_get_sym_id(y, j)) == 0) { ray_release(out); return NULL; }
-        p[j] = -1;
-    }
-    return out;
+    return d ? enum_keys(d, y, 0) : NULL;
 }
 
 /* `e?y` off e's index: each symbol's first row, a miss the count — the positions are never decayed.  NULL when

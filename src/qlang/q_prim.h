@@ -83,6 +83,10 @@ ray_t* q_str_charv_of_str(ray_t* s);
  * need pooled/NUL-terminated physical form).  Borrows x. */
 ray_t* q_str_of_charv(ray_t* x);
 
+/* A general list of char vectors -> owned physical RAY_STR column, the same strings in the same order (engine
+ * kernels that key strings: the string sort).  Borrows x; NULL = an item is not a char vector, or no memory. */
+ray_t* q_str_col_of_charvs(ray_t* x);
+
 /* Text-bytes accessor over all q text forms: -RAY_STR atom, charv vector,
  * char atom.  Borrowed pointer valid while x lives; false = not text. */
 bool q_str_text_bytes(ray_t* x, const char** p, int64_t* n);

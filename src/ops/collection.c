@@ -1104,6 +1104,35 @@ static int sym_in_dense(ray_t* val, ray_t* vec, bool* out) {
     return 1;
 }
 
+/* Find's twin of sym_in_dense: a table of each id's first row answers each needle with one load.  0 declines, as
+ * there; the table is 64 times the bitmap, so the domain must be narrower. */
+#define SYM_DENSE_SHARE 8
+static int sym_find_dense(ray_t* vec, ray_t* val, ray_t* result) {
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(vec);
+    if (ray_sym_vec_domain(val) != dom) return 0;
+    int64_t nd = ray_sym_domain_count(dom), n = val->len;
+    if (nd <= 0 || nd > n + vec->len) return 0;
+    ray_t* hdr = NULL;
+    int64_t* first = (int64_t*)scratch_alloc(&hdr, (size_t)nd * 8);
+    if (!first) return 0;
+    for (int64_t id = 0; id < nd; id++) first[id] = NULL_I64;
+    const void* xd = ray_data(vec);
+    for (int64_t j = vec->len - 1; j >= 0; j--) {
+        uint64_t id = (uint64_t)ray_read_sym(xd, j, RAY_SYM, vec->attrs);
+        if (id < (uint64_t)nd) first[id] = j;
+    }
+    const void* yd = ray_data(val);
+    int64_t* out = (int64_t*)ray_data(result);
+    bool any_null = false;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t id = (uint64_t)ray_read_sym(yd, i, RAY_SYM, val->attrs);
+        any_null |= (out[i] = id < (uint64_t)nd ? first[id] : NULL_I64) == NULL_I64;
+    }
+    if (any_null) result->attrs |= RAY_ATTR_HAS_NULLS;
+    scratch_free(hdr);
+    return 1;
+}
+
 /* Comparing short symbol columns by stored id is cheaper than resolving
  * strings for each midpoint of a lexical search. */
 static bool use_sorted_lookup(ray_t* col) {
@@ -2516,7 +2545,7 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
         return ray_typed_null(-RAY_I64);
     }
     /* Vector val: (find vec [v1 v2]) → dense I64 [idx1 idx2] — a few same-type needles scan (O(n·m), m small),
-     * the rest hash (O(n+m)). */
+     * the rest read a first-row table (sym, byte) or hash (O(n+m)). */
     if (is_collection(val) && !ray_is_atom(val)) {
         int64_t vlen = ray_len(val);
         ray_t* result = ray_vec_new(RAY_I64, vlen);
@@ -2525,7 +2554,13 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
         int64_t* out = (int64_t*)ray_data(result);
         bool any_null = false;
 
+        if (vlen == 0) return result;                /* no needles: nothing to index the domain for */
         if (ray_is_vec(val) && ray_is_vec(vec)) {
+            /* The first-row table reads each item and each needle once, so past a share of the list in needles
+             * no index beats it: a g# sym list of 1M crosses near n/9 (100k needles 1.1 ms each way). */
+            bool sym = val->type == RAY_SYM && vec->type == RAY_SYM;
+            bool dense_first = sym && vlen > vec->len / SYM_DENSE_SHARE;
+            if (dense_first && sym_find_dense(vec, val, result)) return result;
             if (attr_probe_vec(vec, val, result)) return result;
             if (val->type == vec->type && vlen <= FIND_SCAN_NEEDLES) {
                 /* Hash setup is cheap in small domains. For larger ones,
@@ -2535,6 +2570,7 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
                     !plain_probe_pair(vec, val))
                     return scan_probe_vec(vec, val, result);
             }
+            if (sym && !dense_first && sym_find_dense(vec, val, result)) return result;
             if (val->type == vec->type && (vec->type == RAY_BOOL || ray_is_bytelike(vec->type)) &&
                 !((vec->attrs | val->attrs) & RAY_ATTR_HAS_NULLS)) {
                 int64_t first[256];

@@ -3098,6 +3098,7 @@ static int64_t hash_keyset_find(const ray_index_t* ix, const uint8_t* base, int8
     return -1;
 }
 
+#define HASH_ATOM_WALK_SHARE 32   /* join.c's ASOF_IDX_SHARE: a key the asof index route asks for stays answered */
 int64_t ray_index_find_row(ray_t* col, int64_t key) {
     if (!col || RAY_IS_ERR(col)) return -2;
     ray_index_t* px = part_block(col);
@@ -3128,9 +3129,12 @@ int64_t ray_index_find_row(ray_t* col, int64_t key) {
     const uint8_t* g = probe_key_guid(t, key);
     if (start_rid >= 0 && hash_small_keyset(ix)) return hash_keyset_find(ix, base, t, kw, g);
 
-    int64_t min_rid = -1;
+    /* A chain this long holds a key of that share of the rows, whose first row the caller's scan meets within as
+     * many items: 30 finds of a key filling 1M rows took 2 ms each down the chain. */
+    int64_t min_rid = -1, left = col->len / HASH_ATOM_WALK_SHARE + 64;
     int64_t rid = start_rid;
     while (rid >= 0) {
+        if (--left < 0) return -2;
         if (key_match(base, t, rid, kw, g)) {
             if (min_rid < 0 || rid < min_rid)
                 min_rid = rid;
@@ -3221,6 +3225,17 @@ int64_t ray_index_key_count(ray_t* col, int64_t key) {
     return idx_fresh_nonull(col, RAY_IDX_CODES) ? codes_copy_rows(ray_index_payload(col->index), key, NULL) : -2;
 }
 
+/* Find walks a key's whole chain to its first row, n/k rows a probe beyond the one a temporary hash reads, or the
+ * key set where that is short; the hash costs one pass over the list.  The index answers while that walk, over all
+ * the probes, stays under a share of the list.  A twelfth: on 1M longs of 10k keys the index wins to 900 random
+ * probes; of 100k keys to 40k; of 630k keys to 330k (10M: past 1M); 60 keys to n/8, 8 keys to 0.4n. */
+#define HASH_WALK_SHARE 12
+static bool hash_walk_pays(const ray_index_t* ix, int64_t n, int64_t m) {
+    int64_t k = ix->u.hash.first ? ix->u.hash.first->len : n;
+    double walk = hash_small_keyset(ix) ? (double)(k + 8) / 64 : k ? (double)(n - k) / (double)k : 0;
+    return walk * (double)m * HASH_WALK_SHARE <= (double)n;
+}
+
 /* Typed batch probes share the attached index. Cap collision/duplicate work
  * so a grouped column with a hot key can fall back to a single build. */
 bool ray_index_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
@@ -3240,13 +3255,14 @@ bool ray_index_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
         if (result->type == RAY_I64 && col->len <= 512 &&
             keys->len > FIND_SCAN_NEEDLES && keys->len > col->len)
             return false;
+        if (result->type == RAY_I64 && !hash_walk_pays(ix, col->len, keys->len)) return false;
     }
 
     int64_t* out = result->type == RAY_I64 ? (int64_t*)ray_data(result) : NULL;
     bool* members = out ? NULL : (bool*)ray_data(result);
     const uint8_t* kb = (const uint8_t*)ray_data(keys);
     int8_t t = col->type;
-    int64_t budget = 2 * keys->len + col->len / 64;
+    int64_t budget = 2 * keys->len + col->len / HASH_WALK_SHARE;
     bool small_keyset = out && ix->kind == RAY_IDX_HASH && hash_small_keyset(ix);
     bool missing = false;
     for (int64_t i = 0; i < keys->len; i++) {
@@ -3268,8 +3284,6 @@ bool ray_index_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
             const uint8_t* g = guid_at(kb, t, i);
             int64_t row = table[mix64(word) & ray_index_hash_mask(ix)] - 1;
             if (row >= 0 && small_keyset) {
-                budget -= ix->u.hash.first->len;
-                if (budget < 0) return false;
                 first = hash_keyset_find(ix, data, t, word, g);
             } else {
                 for (; row >= 0; row = chain[row] - 1) {

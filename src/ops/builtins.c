@@ -42,6 +42,7 @@ static inline double clear_neg_zero(double v) {
     return v;
 }
 #include "ops/hash.h"
+#include "ops/idxop.h"   /* ray_attr_is_sorted, ray_attr_drop_fn */
 #include "table/sym.h"
 #include "core/profile.h"
 #include "mem/sys.h"
@@ -2148,13 +2149,11 @@ ray_t* ray_where_fn(ray_t* x) {
 
 /* (group vec) -> dict mapping each unique value to its indices */
 /* ---------------------------------------------------------------------------
- * Open-address hash set for ray_group_fn's scalar / GUID fast paths.
+ * Open-address hash set for ray_group_fn's LIST path.
  *
  * Each slot holds either GHT_EMPTY or an already-allocated group index.
  * Lookups compare keys by calling back into the caller with the stored
- * group index — the caller already knows whether the key shape is a
- * plain int64 (scalar) or 16 bytes of guid material in the source
- * column.  Load factor is capped at 0.5; grow on overflow.
+ * group index.  Load factor is capped at 0.5; grow on overflow.
  *
  * The table is ref-counted via ray_alloc so the main bookkeeping code
  * can free it in one place on every exit path.
@@ -2217,43 +2216,6 @@ static bool group_ht_grow(group_ht_t* h, group_ht_gi_hash_fn hash_gi, void* ctx)
     h->cap   = new_cap;
     h->mask  = new_mask;
     return true;
-}
-
-static inline uint64_t mix64(uint64_t h) {
-    /* Murmur3 fmix64 */
-    h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL;
-    h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53ULL;
-    h ^= h >> 33;
-    return h;
-}
-
-static inline uint64_t hash_guid(const uint8_t* g) {
-    uint64_t a, b;
-    memcpy(&a, g,     8);
-    memcpy(&b, g + 8, 8);
-    return mix64(a ^ (b * 0x9E3779B97F4A7C15ULL));
-}
-
-static inline uint64_t hash_i64(int64_t v) {
-    return mix64((uint64_t)v);
-}
-
-/* Context for GUID rehash: the 16-byte source base and, indirectly,
- * gvals — which stores the row_idx of the first occurrence per group. */
-typedef struct {
-    const uint8_t* base;
-    const int64_t* gvals;
-} ght_guid_ctx_t;
-
-static uint64_t ght_guid_hash_gi(uint32_t gi, void* ctx) {
-    ght_guid_ctx_t* c = (ght_guid_ctx_t*)ctx;
-    return hash_guid(c->base + c->gvals[gi] * 16);
-}
-
-typedef struct { const int64_t* gvals; } ght_i64_ctx_t;
-static uint64_t ght_i64_hash_gi(uint32_t gi, void* ctx) {
-    ght_i64_ctx_t* c = (ght_i64_ctx_t*)ctx;
-    return hash_i64(c->gvals[gi]);
 }
 
 /* Context for the LIST-path rehash: gkeys holds atom pointers for each
@@ -2332,7 +2294,7 @@ ray_t* ray_group_fn(ray_t* x) {
         return ray_dict_new(keys, vals);
     }
 
-    /* Collect unique values; the scalar / RAY_GUID / RAY_LIST paths
+    /* Collect unique values; the typed-vector and RAY_LIST paths
      * grow these arrays on demand (group_grow / group_grow_listkeys).
      * The RAY_STR path below still caps at this initial size — its
      * side buffer isn't yet wired into a grow helper, but the cap is
@@ -2428,96 +2390,6 @@ ray_t* ray_group_fn(ray_t* x) {
         return ray_dict_new(keys_lst, vals_lst);
     }
 
-    /* RAY_GUID: 16-byte fixed-width grouping via open-address hash set
-     * keyed on the guid bytes.  Previously this was an O(N²) linear
-     * scan against every existing group, which made (group guid_col)
-     * and (select ... by: OrderId) on a 10M row table effectively
-     * infinite. */
-    if (x->type == RAY_GUID) {
-        const uint8_t* base = (const uint8_t*)ray_data(x);
-        group_ht_t ht;
-        uint32_t seed_cap = (uint32_t)(n < 64 ? 64 : (n < 1048576 ? (n * 2) : 2097152));
-        if (!group_ht_init(&ht, seed_cap)) {
-            ray_free(val_block); ray_free(ivblock);
-            return ray_error("oom", NULL);
-        }
-        ght_guid_ctx_t gctx = { .base = base, .gvals = gvals };
-        ray_progress_update("group", "guid-scan", 0, (uint64_t)n);
-        for (int64_t i = 0; i < n; i++) {
-            if (((i) & 65535) == 0) {
-                if (ray_interrupted()) {
-                    for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                    group_ht_free(&ht);
-                    ray_free(val_block); ray_free(ivblock);
-                    return ray_error("cancel", "interrupted");
-                }
-                ray_progress_update(NULL, NULL, (uint64_t)i, (uint64_t)n);
-            }
-            const uint8_t* cur = base + i * 16;
-            uint64_t h = hash_guid(cur);
-            uint32_t slot = (uint32_t)(h & ht.mask);
-            uint32_t gi_found = GHT_EMPTY;
-            while (ht.slots[slot] != GHT_EMPTY) {
-                uint32_t gi = ht.slots[slot];
-                if (memcmp(base + gvals[gi] * 16, cur, 16) == 0) {
-                    gi_found = gi;
-                    break;
-                }
-                slot = (slot + 1) & ht.mask;
-            }
-            int64_t gi;
-            if (gi_found != GHT_EMPTY) {
-                gi = gi_found;
-            } else {
-                if (ngroups >= max_groups) {
-                    if (!group_grow(&val_block, &ivblock, &gvals, &idx_vecs,
-                                    ngroups, &max_groups)) {
-                        for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                        group_ht_free(&ht);
-                        ray_free(val_block); ray_free(ivblock);
-                        return ray_error("oom", NULL);
-                    }
-                    gctx.gvals = gvals;
-                }
-                gi = ngroups++;
-                gvals[gi] = i;  /* store row index of first occurrence */
-                idx_vecs[gi] = ray_vec_new(RAY_I64, 0);
-                ht.slots[slot] = (uint32_t)gi;
-                ht.count++;
-                /* Grow at load factor 0.5 */
-                if (ht.count * 2 > ht.cap) {
-                    if (!group_ht_grow(&ht, ght_guid_hash_gi, &gctx)) {
-                        for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                        group_ht_free(&ht);
-                        ray_free(val_block); ray_free(ivblock);
-                        return ray_error("oom", NULL);
-                    }
-                }
-            }
-            idx_vecs[gi] = ray_vec_append(idx_vecs[gi], &i);
-        }
-        group_ht_free(&ht);
-        /* Keys: dense GUID vector built from collected gvals; vals: LIST of idx vecs. */
-        ray_t* keys_vec = ray_vec_new(RAY_GUID, ngroups);
-        if (RAY_IS_ERR(keys_vec)) goto gfail;
-        static const uint8_t zero_guid[16];
-        for (int64_t g = 0; g < ngroups; g++) {
-            keys_vec = ray_vec_append(keys_vec, base + gvals[g] * 16);
-            if (RAY_IS_ERR(keys_vec)) goto gfail;
-            if (ray_guid_eq(base + gvals[g] * 16, zero_guid)) ray_vec_set_null(keys_vec, g, true);
-        }
-        ray_t* vals_lst = ray_list_new(ngroups);
-        if (RAY_IS_ERR(vals_lst)) { ray_release(keys_vec); goto gfail; }
-        for (int64_t g = 0; g < ngroups; g++) {
-            vals_lst = ray_list_append(vals_lst, idx_vecs[g]);
-            ray_release(idx_vecs[g]);
-            idx_vecs[g] = NULL;
-            if (RAY_IS_ERR(vals_lst)) { ray_release(keys_vec); goto gfail; }
-        }
-        ray_free(val_block); ray_free(ivblock);
-        return ray_dict_new(keys_vec, vals_lst);
-    }
-
     /* RAY_STR: string-based grouping using ray_str_vec_get */
     if (x->type == RAY_STR) {
         /* Store group keys as (ptr, len) pairs -- use a scratch block for strings */
@@ -2581,167 +2453,65 @@ ray_t* ray_group_fn(ray_t* x) {
         return ray_dict_new(keys_vec, vals_lst);
     }
 
-    /* An integer-backed or SYM vector of small value range: the group core numbers the rows by direct index and
-     * one count pass sizes each index list. */
-    agg_groups_t dg;
-    ray_t* key = x;                 /* x's own address stays private: the hash loop below keeps it in a register */
+    /* The rows are numbered by key in first-occurrence order.  An integer-backed or SYM vector of small value
+     * range is numbered by the group core's direct index; any other by Find, whose x?x gives each row its key's
+     * first row (itself for a non-null NaN, which equals nothing): a first row opens a group, a later row reads
+     * the number its first row was given.  One count pass then sizes each index list. */
+    agg_groups_t dg = { 0 };
+    ray_t* key = x;
     int direct = agg_group_keys_direct(&key, 1, n, &dg);
     if (direct < 0) goto gfail;
-    if (direct) {
-        const uint32_t* gids = dg.gids;
-        while (max_groups < dg.ngroups)
-            if (!group_grow(&val_block, &ivblock, &gvals, &idx_vecs, 0, &max_groups)) { agg_groups_free(&dg); goto gfail; }
-        memset(gvals, 0, (size_t)dg.ngroups * sizeof(int64_t));
-        for (int64_t i = 0; i < n; i++) gvals[gids[i]]++;
-        for (; ngroups < dg.ngroups; ngroups++) {
-            idx_vecs[ngroups] = ray_vec_new(RAY_I64, gvals[ngroups]);
-            if (RAY_IS_ERR(idx_vecs[ngroups])) { agg_groups_free(&dg); goto gfail; }
-            idx_vecs[ngroups]->len = gvals[ngroups];
-            gvals[ngroups] = 0;
-        }
-        /* gvals is each list's write offset here: a length bumped in the list's own header stalls the fill */
-        for (int64_t i = 0; i < n; i++) {
-            uint32_t g = gids[i];
-            ((int64_t*)ray_data(idx_vecs[g]))[gvals[g]++] = i;
-        }
-        const void* xd = ray_data(x);
-        for (int64_t g = 0; g < ngroups; g++) gvals[g] = agg_read_key_i64(x, xd, dg.first_row[g]);
-        agg_groups_free(&dg);
-        goto build_keys;
+    /* a float list keeps its s across a tolerance-sized inversion, which a sorted search would trust: Find reads a
+     * copy without the letter */
+    bool floats = x->type == RAY_F64 || x->type == RAY_F32 || RAY_IS_TEMPORALF(x->type);
+    bool inexact = floats && ray_attr_is_sorted(x);
+    ray_t* found = NULL;
+    if (!direct) {
+        ray_t* plain = inexact ? ray_attr_drop_fn(x) : x;
+        if (RAY_IS_ERR(plain)) { ray_free(val_block); ray_free(ivblock); return plain; }
+        found = ray_find_fn(plain, plain);
+        if (inexact) ray_release(plain);
+        if (RAY_IS_ERR(found)) { ray_free(val_block); ray_free(ivblock); return found; }
     }
+    const uint32_t* g32 = dg.gids;
+    int64_t* g64 = found ? (int64_t*)ray_data(found) : NULL;
+    int64_t nkeys = dg.ngroups;
+    for (int64_t i = 0; g64 && i < n; i++) {
+        int64_t r = g64[i];
+        g64[i] = r < 0 || r >= i ? nkeys++ : g64[r];
+    }
+    bool ok = true;
+    while (ok && max_groups < nkeys) ok = group_grow(&val_block, &ivblock, &gvals, &idx_vecs, 0, &max_groups);
+    if (ok) memset(gvals, 0, (size_t)nkeys * sizeof(int64_t));
+    for (int64_t i = 0; ok && i < n; i++) gvals[g32 ? g32[i] : g64[i]]++;
+    for (; ok && ngroups < nkeys; ngroups++) {
+        idx_vecs[ngroups] = ray_vec_new(RAY_I64, gvals[ngroups]);
+        ok = !RAY_IS_ERR(idx_vecs[ngroups]);
+        if (!ok) { idx_vecs[ngroups] = NULL; break; }
+        idx_vecs[ngroups]->len = gvals[ngroups];
+        gvals[ngroups] = 0;
+    }
+    /* gvals is each list's write offset here: a length bumped in the list's own header stalls the fill */
+    for (int64_t i = 0; ok && i < n; i++) {
+        int64_t g = g32 ? g32[i] : g64[i];
+        ((int64_t*)ray_data(idx_vecs[g]))[gvals[g]++] = i;
+    }
+    agg_groups_free(&dg);
+    if (found) ray_release(found);
+    if (!ok) goto gfail;
 
-    /* Scalar fast path: every primitive-typed vector packs its group
-     * key into an int64 (sym id, raw integer, date/time/timestamp, bool).
-     * Use an open-address hash set so high-cardinality group-by stays
-     * linear in n rather than the historical O(N²) per-row linear scan. */
-    group_ht_t ht;
-    uint32_t seed_cap = (uint32_t)(n < 64 ? 64 : (n < 1048576 ? (n * 2) : 2097152));
-    if (!group_ht_init(&ht, seed_cap)) {
-        ray_free(val_block); ray_free(ivblock);
-        return ray_error("oom", NULL);
-    }
-    ght_i64_ctx_t sctx = { .gvals = gvals };
-    /* Null routing: null inputs share the same storage value as a legitimate
-     * zero/sentinel (e.g. NULL_I64's atom stores i64=0, NULL_I32 stores
-     * i32=0).  Without a separate null bucket the hash table would conflate
-     * `0Nl` with a real `0`, silently merging two semantically distinct
-     * groups.  Track a single `null_gi` and route every null row there;
-     * non-null rows continue to use the value-keyed hash table. */
-    int64_t null_gi = -1;
-    for (int64_t i = 0; i < n; i++) {
-        if (ray_vec_is_null(x, i)) {
-            if (null_gi < 0) {
-                if (ngroups >= max_groups) {
-                    if (!group_grow(&val_block, &ivblock, &gvals, &idx_vecs,
-                                    ngroups, &max_groups)) {
-                        for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                        group_ht_free(&ht);
-                        ray_free(val_block); ray_free(ivblock);
-                        return ray_error("oom", NULL);
-                    }
-                    sctx.gvals = gvals;
-                }
-                null_gi = ngroups++;
-                gvals[null_gi] = 0;          /* placeholder; key value set later */
-                idx_vecs[null_gi] = ray_vec_new(RAY_I64, 0);
-            }
-            idx_vecs[null_gi] = ray_vec_append(idx_vecs[null_gi], &i);
-            continue;
-        }
-        int64_t v;
-        /* SYM columns have an adaptive dictionary-index width (W8/W16/W32/W64
-         * in attrs); read through ray_read_sym rather than assuming W64, or a
-         * narrow-width column (e.g. a few distinct exchanges => W8) is read at
-         * an 8-byte stride and walks off the end of the buffer. */
-        if (x->type == RAY_SYM)
-            v = ray_read_sym(ray_data(x), i, x->type, x->attrs);
-        else if (x->type == RAY_I64 || RAY_IS_TEMPORAL64(x->type))
-            v = ((int64_t*)ray_data(x))[i];
-        else if (x->type == RAY_I32 || RAY_IS_TEMPORAL32(x->type))
-            v = ((int32_t*)ray_data(x))[i];
-        else if (x->type == RAY_I16)
-            v = ((int16_t*)ray_data(x))[i];
-        else if (x->type == RAY_BOOL || ray_is_bytelike(x->type))
-            v = ((uint8_t*)ray_data(x))[i];
-        else if (x->type == RAY_F64 || x->type == RAY_F32 ||
-                 RAY_IS_TEMPORALF(x->type)) {
-            /* Hash by IEEE-754 bit pattern, not row index — the previous
-             * `v = i` fallback put every float row in its own group and
-             * the keys_vec build path then reinterpreted those row
-             * indices as floats.  Two adjustments keep the bit-pattern
-             * approach consistent with atom_eq's IEEE semantics
-             * (`a->f64 == b->f64`):
-             *   - +0.0 and -0.0 hash equal: canonicalise -0.0 to 0.0.
-             *   - Each NaN is its own group (NaN != NaN under IEEE).
-             *     Route NaN rows through the dedicated nan-group path
-             *     below so the hash table never matches them. */
-            double f = (x->type == RAY_F32)
-                ? (double)((float*)ray_data(x))[i]
-                : ((double*)ray_data(x))[i];
-            if (f != f) {
-                /* NaN — own bucket per row, just like the null routing. */
-                if (ngroups >= max_groups) {
-                    if (!group_grow(&val_block, &ivblock, &gvals, &idx_vecs,
-                                    ngroups, &max_groups)) {
-                        for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                        group_ht_free(&ht);
-                        ray_free(val_block); ray_free(ivblock);
-                        return ray_error("oom", NULL);
-                    }
-                    sctx.gvals = gvals;
-                }
-                int64_t gi_nan = ngroups++;
-                memcpy(&gvals[gi_nan], &f, sizeof(f));
-                idx_vecs[gi_nan] = ray_vec_new(RAY_I64, 0);
-                idx_vecs[gi_nan] = ray_vec_append(idx_vecs[gi_nan], &i);
-                continue;
-            }
-            f = clear_neg_zero(f);
-            memcpy(&v, &f, sizeof(v));
+    /* Each key is its first row's value packed in an int64: an integer or sym id as itself, a float by its bits
+     * with -0 as 0 (the keys Find met are equal under ==).  A guid key is read from the row below. */
+    const void* xd = ray_data(x);
+    for (int64_t g = 0; g < ngroups; g++) {
+        int64_t row = ((int64_t*)ray_data(idx_vecs[g]))[0];
+        if (floats) {
+            double f = clear_neg_zero(x->type == RAY_F32 ? (double)((const float*)xd)[row] : ((const double*)xd)[row]);
+            memcpy(&gvals[g], &f, sizeof(f));
         } else
-            v = i;
-
-        uint64_t h = hash_i64(v);
-        uint32_t slot = (uint32_t)(h & ht.mask);
-        uint32_t gi_found = GHT_EMPTY;
-        while (ht.slots[slot] != GHT_EMPTY) {
-            uint32_t gi = ht.slots[slot];
-            if (gvals[gi] == v) { gi_found = gi; break; }
-            slot = (slot + 1) & ht.mask;
-        }
-        int64_t gi;
-        if (gi_found != GHT_EMPTY) {
-            gi = gi_found;
-        } else {
-            if (ngroups >= max_groups) {
-                if (!group_grow(&val_block, &ivblock, &gvals, &idx_vecs,
-                                ngroups, &max_groups)) {
-                    for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                    group_ht_free(&ht);
-                    ray_free(val_block); ray_free(ivblock);
-                    return ray_error("oom", NULL);
-                }
-                sctx.gvals = gvals;
-            }
-            gi = ngroups++;
-            gvals[gi] = v;
-            idx_vecs[gi] = ray_vec_new(RAY_I64, 0);
-            ht.slots[slot] = (uint32_t)gi;
-            ht.count++;
-            if (ht.count * 2 > ht.cap) {
-                if (!group_ht_grow(&ht, ght_i64_hash_gi, &sctx)) {
-                    for (int64_t g = 0; g < ngroups; g++) ray_release(idx_vecs[g]);
-                    group_ht_free(&ht);
-                    ray_free(val_block); ray_free(ivblock);
-                    return ray_error("oom", NULL);
-                }
-            }
-        }
-        idx_vecs[gi] = ray_vec_append(idx_vecs[gi], &i);
+            gvals[g] = agg_read_key_i64(x, xd, row);
     }
-    group_ht_free(&ht);
 
-build_keys:;
     /* Build dict: keys vec mirrors x's element type; vals LIST of idx vecs. */
     int8_t key_type = x->type;
     ray_t* keys_vec;
@@ -2768,7 +2538,7 @@ build_keys:;
             RAY_BYTE_CASES: { uint8_t v = (uint8_t)gvals[g]; keys_vec = ray_vec_append(keys_vec, &v); break; }
             case RAY_F64: RAY_TEMPORALF_CASES: {
                 /* gvals[g] holds the IEEE-754 bit pattern packed by the
-                 * row-loop above; reinterpret rather than int->double
+                 * key pass above; reinterpret rather than int->double
                  * cast (which would produce 0.0/1.0/2.0… instead of the
                  * actual float values). */
                 double v;
@@ -2781,6 +2551,13 @@ build_keys:;
                 memcpy(&f, &gvals[g], sizeof(f));
                 float  v = (float)f;
                 keys_vec = ray_vec_append(keys_vec, &v);
+                break;
+            }
+            case RAY_GUID: {
+                static const uint8_t zero_guid[16];
+                const uint8_t* id = (const uint8_t*)xd + ((int64_t*)ray_data(idx_vecs[g]))[0] * 16;
+                keys_vec = ray_vec_append(keys_vec, id);
+                if (!RAY_IS_ERR(keys_vec) && ray_guid_eq(id, zero_guid)) ray_vec_set_null(keys_vec, g, true);
                 break;
             }
             default:      keys_vec = ray_vec_append(keys_vec, &gvals[g]); break;
