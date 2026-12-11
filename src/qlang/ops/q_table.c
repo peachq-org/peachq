@@ -559,7 +559,7 @@ ray_t* q_table_rows_normalize(ray_t* flat, ray_t* y, int law) {
             ray_t* it = q_join_item(y, c);
             if (!it || RAY_IS_ERR(it)) return it ? it : q_err(QE_OOM);
             int atom = ray_is_atom(it);
-            int64_t l = (it->type == RAY_LIST || ray_is_vec(it)) ? q_count(it) : -1;
+            int64_t l = (it->type == RAY_LIST || ray_is_vec(it) || it->type == RAY_ENUM) ? q_count(it) : -1;
             ray_release(it);
             if (atom) continue;
             if (l < 0) { L = -1; break; }
@@ -603,7 +603,7 @@ ray_t* q_table_rows_normalize(ray_t* flat, ray_t* y, int law) {
         for (int64_t r = 0; r < nrec && !err; r++) {
             ray_t* rec = single ? (ray_retain(y), y) : q_join_item(y, r);
             if (!rec || RAY_IS_ERR(rec) ||
-                !(ray_is_vec(rec) || rec->type == RAY_LIST) || q_count(rec) != nc) {
+                !(ray_is_vec(rec) || rec->type == RAY_LIST || rec->type == RAY_ENUM) || q_count(rec) != nc) {
                 if (rec && RAY_IS_ERR(rec)) err = rec;
                 else { if (rec) ray_release(rec); err = q_err(QE_LENGTH); }
                 break;
@@ -689,8 +689,10 @@ ray_t* q_table_rows_typed(ray_t* flat, ray_t* rows) {
     for (int64_t c = 0; c < nc && !RAY_IS_ERR(typed); c++) {
         ray_t* oc = ray_table_get_col_idx(flat, c);
         ray_t* col = ray_table_get_col_idx(rows, c);
-        /* ref/join.md:229: into unenumerated symbols an enum is de-enumerated as part of the append */
-        ray_t* vals = oc && col && checked && col->type == RAY_ENUM && ray_is_vec(oc) ? q_enum_val_image(col) : NULL;
+        /* ref/join.md:229: into unenumerated symbols an enum is de-enumerated as part of the append; an empty
+         * payload passes unchecked, so only into symbols */
+        ray_t* vals = oc && col && col->type == RAY_ENUM && ray_is_vec(oc) && (checked || oc->type == RAY_SYM)
+            ? q_enum_val_image(col) : NULL;
         if (vals && RAY_IS_ERR(vals)) { ray_release(typed); return vals; }
         if (vals) col = vals;
         if (oc && col && checked && oc->type == RAY_ENUM)
