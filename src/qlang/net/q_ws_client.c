@@ -3,7 +3,7 @@
 /* q_ws_client — WebSocket CLIENT open (kb/websockets.md lines 111-185).
  * Surface: (`$":ws://[user:pass@]host:port")"<raw HTTP request>" — a raw HTTP
  * request string applied to a `ws://` file-symbol hsym.  Rides the #223 blocking
- * HTTP-client seams (connect/send) + the #220 accept primitives (.Q.sha1/.Q.btoa)
+ * HTTP-client seams (connect/send) + .Q.btoa (Basic auth)
  * and q_ws.c's client-role codec.  wss:// -> 'nyi (TLS tier).  Returns the 2-list
  * (handle;response) on 101, (0Ni;response) on a clean non-101 upgrade failure, or
  * a signalled 'conn/'nyi/'type error.  Doc-unpinned choices: PR Decisions. */
@@ -16,7 +16,7 @@
 #include "qlang/q_prim.h"
 #include "qlang/net/q_ws.h"
 #include "qlang/net/q_http_client.h"   /* q_http_url_t + connect/send seams (#223) */
-#include "qlang/q_builtins.h"      /* q_dotq_sha1_fn / q_dotq_btoa_fn */
+#include "qlang/q_builtins.h"      /* q_dotq_btoa_fn */
 #include "lang/eval.h"             /* ray_eval_get_restricted */
 #include "core/ipc.h"              /* ray_ws_client_register / _fd_of_handle / _close */
 #include "core/sock.h"
@@ -29,9 +29,6 @@
 #ifdef RAY_OS_WINDOWS
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
-#else
-  #include <fcntl.h>     /* open — /dev/urandom Sec-WebSocket-Key nonce */
-  #include <unistd.h>    /* read, close */
 #endif
 
 #define Q_WS_CONNECT_MS 30000
@@ -212,42 +209,9 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     q_http_url_t u;
     if (q_http_client_url_parse(urlbuf, (size_t)m, &u) != 0) return q_err(QE_DOMAIN);
 
-    /* 16 random key bytes -> base64 Sec-WebSocket-Key (a fresh nonce, RFC §4.1).
-     * From /dev/urandom on POSIX; xorshift(clock+addr) fallback.  The expected
-     * accept is base64(sha1(key + GUID)) via the SAME .Q primitives the server
-     * uses, so the round-trip is self-consistent. */
-    uint8_t rawkey[16];
-    int have_rand = 0;
-#ifndef RAY_OS_WINDOWS
-    { int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-      if (rfd >= 0) { have_rand = read(rfd, rawkey, 16) == 16; close(rfd); } }
-#endif
-    if (!have_rand) {                     /* fallback (Windows / urandom absent) */
-        uint64_t x = (uint64_t)ws_now_ms()
-                   ^ ((uint64_t)(uintptr_t)&u << 16) ^ 0x9E3779B97F4A7C15ULL;
-        for (int i = 0; i < 16; i++) { x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-            rawkey[i] = (uint8_t)((x * 0x2545F4914F6CDD1DULL) >> 56); }
-    }
-    ray_t* keyin = ray_str((const char*)rawkey, 16);
-    if (!keyin || RAY_IS_ERR(keyin)) return keyin ? keyin : q_err(QE_OOM);
-    ray_t* keyb64 = q_dotq_btoa_fn(keyin);
-    ray_release(keyin);
-    if (!keyb64 || RAY_IS_ERR(keyb64)) return keyb64 ? keyb64 : q_err(QE_OOM);
-
-    static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    size_t kl = (size_t)q_count(keyb64);
-    if (kl > 64) { ray_release(keyb64); return q_err(QE_LIMIT); }
-    char cat[64 + sizeof guid];
-    memcpy(cat, ray_data(keyb64), kl);
-    memcpy(cat + kl, guid, sizeof guid - 1);
-    ray_t* catin = ray_str(cat, kl + sizeof guid - 1);
-    if (!catin || RAY_IS_ERR(catin)) { ray_release(keyb64); return catin ? catin : q_err(QE_OOM); }
-    ray_t* dig = q_dotq_sha1_fn(catin);
-    ray_release(catin);
-    if (!dig || RAY_IS_ERR(dig)) { ray_release(keyb64); return dig ? dig : q_err(QE_OOM); }
-    ray_t* accept = q_dotq_btoa_fn(dig);
-    ray_release(dig);
-    if (!accept || RAY_IS_ERR(accept)) { ray_release(keyb64); return accept ? accept : q_err(QE_OOM); }
+    /* kdb's fixed key: KX pages print only its accept (kb/websockets.md:130,165). */
+    static const char key[] = "x3JJHMbDL1EzLkh9GBhXDw==";
+    static const char accept[] = "HSmrc0sMlYUkAGmm5OPpG2HaGWk=";
 
     /* Optional Basic-auth header from user:pass@ (in-tree base64 via .Q.btoa). */
     char authhdr[512]; authhdr[0] = '\0';
@@ -255,7 +219,7 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
         ray_t* uin = ray_str(u.userinfo, strlen(u.userinfo));
         ray_t* enc = (uin && !RAY_IS_ERR(uin)) ? q_dotq_btoa_fn(uin) : uin;
         if (uin && !RAY_IS_ERR(uin)) ray_release(uin);
-        if (!enc || RAY_IS_ERR(enc)) { ray_release(keyb64); ray_release(accept); return enc ? enc : q_err(QE_OOM); }
+        if (!enc || RAY_IS_ERR(enc)) return enc ? enc : q_err(QE_OOM);
         snprintf(authhdr, sizeof authhdr, "Authorization: Basic %.*s\r\n",
                  (int)q_count(enc), (const char*)ray_data(enc));
         ray_release(enc);
@@ -269,43 +233,41 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     size_t head = uqn;
     if (uqn >= 4 && memcmp(uq + uqn - 4, "\r\n\r\n", 4) == 0) head = uqn - 2;
     else if (uqn >= 2 && memcmp(uq + uqn - 2, "\r\n", 2) == 0) head = uqn;
-    size_t reqcap = head + 640 + kl;
+    size_t reqcap = head + 640 + sizeof key;
     char* req = (char*)malloc(reqcap);
-    if (!req) { ray_release(keyb64); ray_release(accept); return q_err(QE_OOM); }
+    if (!req) return q_err(QE_OOM);
     memcpy(req, uq, head);
     int extra = snprintf(req + head, reqcap - head,
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-        "Sec-WebSocket-Key: %.*s\r\nSec-WebSocket-Version: 13\r\n%s\r\n",
-        (int)kl, (const char*)ray_data(keyb64), authhdr);
-    ray_release(keyb64);
+        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n%s\r\n",
+        key, authhdr);
     if (extra <= 0 || (size_t)(head + extra) >= reqcap) {
-        free(req); ray_release(accept); return q_err(QE_LIMIT);
+        free(req); return q_err(QE_LIMIT);
     }
     size_t reqlen = head + (size_t)extra;
 
     /* Connect + send + read the handshake response (blocking, pre-poll). */
     const char* err = "conn";
     ray_sock_t fd = q_http_client_connect(u.host, u.port, Q_WS_CONNECT_MS, &err);
-    if (fd == RAY_INVALID_SOCK) { free(req); ray_release(accept); return ray_error(err, NULL); }
+    if (fd == RAY_INVALID_SOCK) { free(req); return ray_error(err, NULL); }
     int64_t deadline = ws_now_ms() + Q_WS_HS_MS;
     if (q_http_client_send_all(fd, req, reqlen, Q_WS_HS_MS) != 0) {
-        free(req); ray_release(accept); ray_sock_close(fd); return q_err(QE_CONN);
+        free(req); ray_sock_close(fd); return q_err(QE_CONN);
     }
     free(req);
     size_t rlen = 0;
     char* resp = ws_read_response(fd, deadline, &rlen, &err);
-    if (!resp) { ray_release(accept); ray_sock_close(fd); return ray_error(err, NULL); }
+    if (!resp) { ray_sock_close(fd); return ray_error(err, NULL); }
 
     /* Parse status + validate the upgrade. */
     int minor, status; const char* msg; size_t mlen, nh = 32;
     struct phr_header h[32];
     int pr = phr_parse_response(resp, rlen, &minor, &status, &msg, &mlen, h, &nh, 0);
-    if (pr <= 0) { ray_release(accept); free(resp); ray_sock_close(fd); return q_err(QE_CONN); }
+    if (pr <= 0) { free(resp); ray_sock_close(fd); return q_err(QE_CONN); }
 
     if (status != 101) {                                  /* clean upgrade failure */
         int64_t cl = ws_content_length(h, nh);            /* -1 = close-framed */
         resp = ws_drain_body(fd, resp, &rlen, deadline, cl);  /* complete the body */
-        ray_release(accept);
         ray_sock_close(fd);
         ray_t* r = ws_pair(ray_typed_null(-RAY_I32), resp, rlen);   /* (0Ni;resp) */
         free(resp);
@@ -320,9 +282,8 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     const struct phr_header* ah = ws_hdr(h, nh, "sec-websocket-accept");
     int ok = up && ws_tok_ieq(up->value, up->value_len, "websocket") &&
              co && ws_list_has(co->value, co->value_len, "upgrade") &&
-             ah && ah->value_len == (size_t)q_count(accept) &&
-             memcmp(ah->value, ray_data(accept), ah->value_len) == 0;
-    ray_release(accept);
+             ah && ah->value_len == sizeof accept - 1 &&
+             memcmp(ah->value, accept, ah->value_len) == 0;
     if (!ok) { free(resp); ray_sock_close(fd); return q_err(QE_CONN); }
 
     /* Success: register the fd as a client WS poll handle. */
