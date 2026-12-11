@@ -20,8 +20,10 @@
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
 #include "store/serde.h"        /* fn-serde hook getters (serde mode ext 200) */
 #include "qlang/q_env.h"        /* q_env_resolve + the native table — wire fn names resolve in q, never rayfall */
+#include "qlang/io/q_io.h"       /* q_io_pread_all — a file source refills the window */
 #include "lang/env.h"           /* ray_fn_name */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Nesting ceiling shared by writer and reader — mirrors serde.c's
@@ -707,9 +709,54 @@ typedef struct {
     int    serde;       /* serde mode: ext band on, list collapse off */
     int    disk;        /* an image off disk: its attribute bytes are trusted, as kdb trusts them */
     ray_t* verr;        /* the first error that is a value's own, not the structure's (D0731b) */
+    int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
+    int64_t foff;
+    size_t  frem;
+    uint8_t* buf;
+    size_t  cap;
 } rcur_t;
 
-static int r_need(rcur_t* c, size_t n) { return c->rem >= n; }
+#define Q_WIRE_FILE_WINDOW ((size_t)1 << 20)
+
+static size_t r_left(const rcur_t* c) { return c->rem + c->frem; }
+
+/* p/rem move to the window's start and hold at least n bytes; a byte a caller still points at before p is gone */
+static __attribute__((noinline, cold)) int r_fill(rcur_t* c, size_t n) {
+    if (n > r_left(c)) return 0;
+    memmove(c->buf, c->p, c->rem);
+    if (n > c->cap) {
+        size_t cap = n > 2 * c->cap ? n : 2 * c->cap;
+        uint8_t* b = (uint8_t*)realloc(c->buf, cap);
+        if (!b) return 0;
+        c->buf = b;
+        c->cap = cap;
+    }
+    size_t want = c->cap - c->rem < c->frem ? c->cap - c->rem : c->frem;
+    if (q_io_pread_all(c->fd, c->buf + c->rem, want, c->foff)) return 0;
+    c->p = c->buf;
+    c->rem += want;
+    c->foff += (int64_t)want;
+    c->frem -= want;
+    return 1;
+}
+
+RAY_INLINE int r_need(rcur_t* c, size_t n) {
+    if (RAY_LIKELY(c->rem >= n)) return 1;
+    return c->frem && r_fill(c, n);
+}
+
+/* n bytes into dst: what the window holds, then the rest straight from the file; the caller checked r_left */
+RAY_INLINE int r_take(rcur_t* c, uint8_t* dst, size_t n) {
+    size_t k = n < c->rem ? n : c->rem;
+    memcpy(dst, c->p, k);
+    c->p += k;
+    c->rem -= k;
+    if (RAY_LIKELY(k == n)) return 0;
+    if (q_io_pread_all(c->fd, dst + k, n - k, c->foff)) return -1;
+    c->foff += (int64_t)(n - k);
+    c->frem -= n - k;
+    return 0;
+}
 
 static ray_t* rd_attr(rcur_t* c, ray_t* v, uint8_t byte) {
     return c->disk ? q_attr_stamp_disk(v, byte) : q_attr_stamp_byte(v, byte);
@@ -744,15 +791,32 @@ static double r_f64(rcur_t* c) {
     int64_t v = r_i64(c); double f; memcpy(&f, &v, 8); return f;
 }
 
-/* NUL-terminated string; returns length via *n, advances past the NUL.
- * -1 when no NUL inside the remaining bytes. */
-static int r_cstr(rcur_t* c, const char** s, size_t* n) {
-    const uint8_t* nul = (const uint8_t*)memchr(c->p, 0, c->rem);
-    if (!nul) return -1;
+RAY_INLINE void r_skip_cstr(rcur_t* c, const char** s, size_t* n, const uint8_t* nul) {
     *s = (const char*)c->p;
     *n = (size_t)(nul - c->p);
     c->rem -= *n + 1;
     c->p = nul + 1;
+}
+
+static __attribute__((noinline, cold)) int r_cstr_fill(rcur_t* c, const char** s, size_t* n, size_t after) {
+    size_t seen = 0;
+    const uint8_t* nul;
+    while (!(nul = (const uint8_t*)memchr(c->p + seen, 0, c->rem - seen))) {
+        seen = c->rem;
+        if (!r_need(c, seen + 1)) return -1;
+    }
+    size_t k = (size_t)(nul - c->p);
+    if (!r_need(c, k + 1 + after)) return -1;
+    r_skip_cstr(c, s, n, c->p + k);
+    return 0;
+}
+
+/* NUL-terminated string; returns length via *n, advances past the NUL, and holds the `after` bytes that follow the
+ * NUL in the window.  -1 when no NUL inside the remaining bytes. */
+RAY_INLINE int r_cstr(rcur_t* c, const char** s, size_t* n, size_t after) {
+    const uint8_t* nul = (const uint8_t*)memchr(c->p, 0, c->rem);
+    if (RAY_UNLIKELY(!nul || after)) return r_cstr_fill(c, s, n, after);
+    r_skip_cstr(c, s, n, nul);
     return 0;
 }
 
@@ -780,14 +844,20 @@ static ray_t* rd_finish(rcur_t* c, ray_t* r) {
     return c->verr;
 }
 
-ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap) {
-    uint8_t esz = ray_type_sizes[(uint8_t)t];
-    if (count < 0 || esz == 0) return q_err(QE_DOMAIN);
+RAY_INLINE ray_t* wire_fixed_new(int8_t t, int64_t count) {
+    if (count < 0 || ray_type_sizes[(uint8_t)t] == 0) return q_err(QE_DOMAIN);
     ray_t* v = ray_vec_new(t, count);
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
     v->len = count;
+    return v;
+}
+
+/* the payload is in place: byte order, then the sentinel-null flag */
+static ray_t* wire_fixed_finish(ray_t* v, int swap) {
+    int8_t t = v->type;
+    int64_t count = v->len;
+    uint8_t esz = ray_type_sizes[(uint8_t)t];
     uint8_t* d = (uint8_t*)ray_data(v);
-    memcpy(d, p, (size_t)count * esz);
     if (swap && esz > 1 && t != RAY_GUID) {
         for (int64_t i = 0; i < count; i++) {
             uint8_t* e = d + (size_t)i * esz;
@@ -825,6 +895,13 @@ ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap) {
     return v;
 }
 
+ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap) {
+    ray_t* v = wire_fixed_new(t, count);
+    if (!v || RAY_IS_ERR(v)) return v;
+    memcpy(ray_data(v), p, (size_t)count * ray_type_sizes[(uint8_t)t]);
+    return wire_fixed_finish(v, swap);
+}
+
 /* Fixed-width vector body: attrs count payload — the byte means the kdb attribute on the wire and
  * peachq's HAS_NULLS in serde mode, so the two modes read it apart. */
 static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
@@ -832,12 +909,12 @@ static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
     uint8_t wattrs = r_u8(c);
     int32_t count = r_i32(c);
     uint8_t esz = ray_type_sizes[(uint8_t)t];
-    if (count < 0 || (uint64_t)count * esz > c->rem)
+    if (count < 0 || (uint64_t)count * esz > r_left(c))
         return q_err(QE_DOMAIN);
-    ray_t* v = q_wire_fixed_vec(t, c->p, count, c->swap);
-    if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
-    c->p += (size_t)count * esz;
-    c->rem -= (size_t)count * esz;
+    ray_t* v = wire_fixed_new(t, count);
+    if (!v || RAY_IS_ERR(v)) return v;
+    if (r_take(c, (uint8_t*)ray_data(v), (size_t)count * esz)) { ray_release(v); return trunc_err("vector payload"); }
+    v = wire_fixed_finish(v, c->swap);
     /* serde mode: the flag also covers nulls the scan can't see (GUID
      * all-zero sentinel) — restore it from the frame. */
     if (c->serde) {
@@ -856,7 +933,7 @@ static ray_t* rd_ext(rcur_t* c, uint8_t tag) {
         if (valence != RAY_UNARY && valence != RAY_BINARY && valence != RAY_VARY)
             return q_err(QE_DOMAIN);
         const char* name; size_t n;       /* r_cstr found the NUL, so name is a C string in place */
-        if (r_cstr(c, &name, &n)) return trunc_err("builtin name");
+        if (r_cstr(c, &name, &n, 0)) return trunc_err("builtin name");
         ray_serde_fn_reader_t rh = ray_serde_fn_reader_hook();
         if (rh) {
             ray_t* hooked = rh(name);
@@ -898,14 +975,14 @@ static ray_t* rd_ext(rcur_t* c, uint8_t tag) {
         uint8_t attrs = r_u8(c);
         int32_t count = r_i32(c);
         /* every cell needs at least its 4-byte length prefix */
-        if (count < 0 || (uint64_t)count * 4 > c->rem)
+        if (count < 0 || (uint64_t)count * 4 > r_left(c))
             return q_err(QE_DOMAIN);
         ray_t* v = ray_vec_new(RAY_STR, count);
         if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
         for (int32_t i = 0; i < count; i++) {
             if (!r_need(c, 4)) { ray_release(v); return trunc_err("str cell length"); }
             int32_t n = r_i32(c);
-            if (n < 0 || (uint64_t)n > c->rem) { ray_release(v); return q_err(QE_DOMAIN); }
+            if (n < 0 || !r_need(c, (size_t)n)) { ray_release(v); return q_err(QE_DOMAIN); }
             v = ray_str_vec_append(v, (const char*)c->p, (size_t)n);
             if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
             c->p += (size_t)n; c->rem -= (size_t)n;
@@ -915,7 +992,7 @@ static ray_t* rd_ext(rcur_t* c, uint8_t tag) {
     }
     case Q_WIRE_EXT_QSYM: {               /* quoted sym atom */
         const char* s; size_t n;
-        if (r_cstr(c, &s, &n)) return trunc_err("quoted sym");
+        if (r_cstr(c, &s, &n, 0)) return trunc_err("quoted sym");
         ray_t* v = ray_sym(ray_sym_intern(s, n));
         if (v && !RAY_IS_ERR(v)) v->attrs |= ATTR_QUOTED;
         return v;
@@ -923,7 +1000,7 @@ static ray_t* rd_ext(rcur_t* c, uint8_t tag) {
     case Q_WIRE_EXT_STRATOM: {            /* serde-internal STR atom: len + bytes */
         if (!r_need(c, 4)) return trunc_err("str atom length");
         int32_t n = r_i32(c);
-        if (n < 0 || (uint64_t)n > c->rem)
+        if (n < 0 || !r_need(c, (size_t)n))
             return q_err(QE_DOMAIN);
         ray_t* s = ray_str((const char*)c->p, (size_t)n);
         c->p += (size_t)n; c->rem -= (size_t)n;
@@ -1042,7 +1119,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
     if (t < 0) {
         if (-t == 128) {                              /* error -128h (not a value tag) */
             const char* s; size_t n;
-            if (r_cstr(c, &s, &n)) return trunc_err("error text");
+            if (r_cstr(c, &s, &n, 0)) return trunc_err("error text");
             /* mark a SUCCESSFULLY decoded top-level wire error so the frame
              * gate can still reject trailing junk (a decode FAILURE error
              * must not be masked by the trailing-bytes check). */
@@ -1080,7 +1157,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         }
         case RAY_SYM: {
             const char* s; size_t n;
-            if (r_cstr(c, &s, &n)) return trunc_err("sym");
+            if (r_cstr(c, &s, &n, 0)) return trunc_err("sym");
             return ray_sym(ray_sym_intern(s, n));
         }
         case RAY_TIMESTAMP: if (!r_need(c, 8)) return trunc_err("timestamp"); return ray_timestamp(r_i64(c));
@@ -1107,7 +1184,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             if (!r_need(c, 5)) return trunc_err("char vector header");
             (void)r_u8(c);
             int32_t count = r_i32(c);
-            if (count < 0 || (uint64_t)count > c->rem)
+            if (count < 0 || !r_need(c, (size_t)count))
                 return q_err(QE_DOMAIN);
             ray_t* sa = ray_str((const char*)c->p, (size_t)count);
             c->p += (size_t)count; c->rem -= (size_t)count;
@@ -1118,7 +1195,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             if (!r_need(c, 5)) return trunc_err("sym vector header");
             uint8_t wattrs = r_u8(c);
             int32_t count = r_i32(c);
-            if (count < 0 || (uint64_t)count > c->rem)
+            if (count < 0 || (uint64_t)count > r_left(c))
                 return q_err(QE_DOMAIN);
             ray_t* v = ray_vec_new(RAY_SYM, count);   /* W64 runtime-domain */
             if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
@@ -1126,7 +1203,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             int64_t* ids = (int64_t*)ray_data(v);
             for (int32_t i = 0; i < count; i++) {
                 const char* s; size_t n;
-                if (r_cstr(c, &s, &n)) { v->len = i; ray_release(v); return trunc_err("sym vector cell"); }
+                if (r_cstr(c, &s, &n, 0)) { v->len = i; ray_release(v); return trunc_err("sym vector cell"); }
                 ids[i] = ray_sym_intern(s, n);
             }
             return rd_attr(c, v, wattrs);
@@ -1141,12 +1218,19 @@ static ray_t* rd_obj_inner(rcur_t* c) {
     }
     if (c->disk && t >= Q_WIRE_DISK_ENUM && t <= Q_WIRE_DISK_ENUM_LAST) {
         const char* name; size_t nn;
-        if (r_cstr(c, &name, &nn) || !r_need(c, 5)) return trunc_err("enum vector header");
+        if (r_cstr(c, &name, &nn, 5)) return trunc_err("enum vector header");
         uint8_t wattrs = r_u8(c);
         int32_t count = r_i32(c);
-        if (!nn || count < 0 || (uint64_t)count > c->rem / 4) return q_err(QE_DOMAIN);
-        ray_t* v = q_enum_from_indices(ray_sym_intern_runtime(name, nn), c->p, count, 4);
-        c->p += (size_t)count * 4; c->rem -= (size_t)count * 4;
+        if (!nn || count < 0 || (uint64_t)count > r_left(c) / 4) return q_err(QE_DOMAIN);
+        size_t nb = (size_t)count * 4;
+        uint8_t* tmp = NULL;   /* indices widen 4 -> 8, so a file source's land in a staging copy of this column */
+        if (nb > c->rem && (!(tmp = (uint8_t*)malloc(nb)) || r_take(c, tmp, nb))) {
+            free(tmp);
+            return trunc_err("enum indices");
+        }
+        ray_t* v = q_enum_from_indices(ray_sym_intern_runtime(name, nn), tmp ? tmp : c->p, count, 4);
+        if (tmp) free(tmp);
+        else { c->p += nb; c->rem -= nb; }
         return rd_attr(c, v, wattrs);
     }
 
@@ -1155,7 +1239,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         if (!r_need(c, 5)) return trunc_err("list header");
         uint8_t attrs = r_u8(c);
         int32_t count = r_i32(c);
-        if (count < 0 || (uint64_t)count > c->rem)    /* every element >= 1 byte */
+        if (count < 0 || (uint64_t)count > r_left(c))    /* every element >= 1 byte */
             return q_err(QE_DOMAIN);
         ray_t* l = ray_list_new(count);
         if (!l || RAY_IS_ERR(l)) return l ? l : q_err(QE_WSFULL);
@@ -1233,7 +1317,8 @@ static ray_t* rd_obj_inner(rcur_t* c) {
     }
     case 100: {                                       /* lambda: context + source */
         const char* ctx; size_t ctxn;
-        if (r_cstr(c, &ctx, &ctxn)) return trunc_err("lambda context");
+        if (r_cstr(c, &ctx, &ctxn, 0)) return trunc_err("lambda context");
+        int qctx = ctxn == 1 && ctx[0] == 'Q';   /* ctx points into the window, which the source read moves */
         /* The sender's `\d` context is the lambda's SCOPE (dotless on the wire, empty = root).  It need not
          * exist here — a scope is a name, as after a local `\d .new` — so an unqualified global in the body
          * resolves or fails at EVALUATION against the receiver's copy, never at decode (owner 2026-09-18).
@@ -1263,7 +1348,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         const char* sp = ray_str_ptr(src);
         ray_t* known = ctxn ? NULL : dl_call_value(sp, n);
         if (!known && !ctxn) known = kw_template_value(sp, n);
-        for (size_t i = 0; !known && ctxn == 1 && ctx[0] == 'Q' && i < KDB_LAMBDA_N; i++)
+        for (size_t i = 0; !known && qctx && i < KDB_LAMBDA_N; i++)
             if (strlen(KDB_LAMBDA_CODES[i].src) == n && memcmp(KDB_LAMBDA_CODES[i].src, sp, n) == 0) {
                 known = q_registry_kdb_op_value(KDB_LAMBDA_CODES[i].code,
                                                 KDB_LAMBDA_CODES[i].cls == 101 ? Q_MONADIC : Q_DYADIC);
@@ -1303,7 +1388,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
          * composition is the compose value folding its parts right to left. */
         if (!r_need(c, 4)) return trunc_err("carrier count");
         int32_t count = r_i32(c);
-        if (count < (t == 104 ? 1 : 2) || (uint64_t)count > c->rem)
+        if (count < (t == 104 ? 1 : 2) || (uint64_t)count > r_left(c))
             return q_err(QE_DOMAIN);
         ray_t* l = ray_list_new(count);               /* owns every element */
         if (!l || RAY_IS_ERR(l)) return l ? l : q_err(QE_WSFULL);
@@ -1355,21 +1440,39 @@ static ray_t* rd_obj(rcur_t* c) {
     return r;
 }
 
+/* public contract: `swap` = frame is big-endian (see q_wire.h) */
+static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, int mode, int* value_err) {
+    c->frame_be = (swap != 0);
+    c->swap = (swap != 0) != (Q_WIRE_HOST_BE != 0);
+    c->depth0 = g_wire_depth;
+    c->serde = (mode & Q_WIRE_READ_SERDE) != 0;
+    c->disk = (mode & Q_WIRE_READ_DISK) != 0;
+    ray_t* r = rd_obj(c);
+    if (consumed) *consumed = len - r_left(c);
+    if (value_err) *value_err = c->verr && !(r && RAY_IS_ERR(r));
+    return rd_finish(c, r);
+}
+
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
                           int swap, int mode, int* value_err) {
-    /* public contract: `swap` = frame is big-endian (see q_wire.h) */
     rcur_t c = {0};
     c.p = buf;
     c.rem = len;
-    c.frame_be = (swap != 0);
-    c.swap = (swap != 0) != (Q_WIRE_HOST_BE != 0);
-    c.depth0 = g_wire_depth;
-    c.serde = (mode & Q_WIRE_READ_SERDE) != 0;
-    c.disk = (mode & Q_WIRE_READ_DISK) != 0;
-    ray_t* r = rd_obj(&c);
-    if (consumed) *consumed = len - c.rem;
-    if (value_err) *value_err = c.verr && !(r && RAY_IS_ERR(r));
-    return rd_finish(&c, r);
+    return rd_top(&c, len, consumed, swap, mode, value_err);
+}
+
+ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode) {
+    rcur_t c = {0};
+    c.cap = len < Q_WIRE_FILE_WINDOW ? len : Q_WIRE_FILE_WINDOW;
+    c.buf = (uint8_t*)malloc(c.cap ? c.cap : 1);
+    if (!c.buf) return q_err(QE_WSFULL);
+    c.p = c.buf;
+    c.fd = fd;
+    c.foff = off;
+    c.frem = len;
+    ray_t* r = rd_top(&c, len, consumed, 0, mode, NULL);
+    free(c.buf);
+    return r;
 }
 
 ray_t* q_wire_read_obj(const uint8_t* buf, size_t len, size_t* consumed, int swap) {

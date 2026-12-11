@@ -460,22 +460,39 @@ int64_t q_io_clamp(int64_t n, int64_t* off, int64_t want) {
     return (want < 0 || want > n - *off) ? n - *off : want;
 }
 
-/* Bytes exactly as they sit on disk: the size is fstat's on the open fd, so it cannot change under the read.  The
- * open never waits, so a fifo in a directory being loaded is refused rather than blocking for a writer. */
-static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
+/* The size is fstat's on the open fd, so it cannot change under a read.  The open never waits, so a fifo in a
+ * directory being loaded is refused rather than blocking for a writer. */
+int q_io_open_local(ray_t* pathstr, int64_t* size, ray_t** err) {
     const char* p = ray_str_ptr(pathstr);
-    if (!p) return q_err(QE_DOMAIN);
-    ray_t* refused = io_guard_str(pathstr);
-    if (refused) return refused;
+    *err = p ? io_guard_str(pathstr) : q_err(QE_DOMAIN);
+    if (*err) return -1;
     int fd = open(p, O_RDONLY | O_BINARY | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
-    if (fd < 0) return q_err_os(p, ray_str_len(pathstr));
-    FILE* fp = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (fd < 0) {
+        *err = q_err_os(p, ray_str_len(pathstr));
+        return -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        *err = q_err(QE_IO);
+        return -1;
+    }
+    *size = (int64_t)st.st_size;
+    return fd;
+}
+
+/* Bytes exactly as they sit on disk. */
+static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
+    ray_t* err;
+    int64_t size;
+    int fd = q_io_open_local(pathstr, &size, &err);
+    if (fd < 0) return err;
+    FILE* fp = fdopen(fd, "rb");
     if (!fp) {
         close(fd);
         return q_err(QE_IO);
     }
-    int64_t take = q_io_clamp((int64_t)st.st_size, &off, want);
+    int64_t take = q_io_clamp(size, &off, want);
     ray_t* out = ray_vec_new(RAY_BYTE_ONLY, take);
     if (!RAY_IS_ERR(out)) {
         if (take > 0 && fseek(fp, (long)off, SEEK_SET) != 0) {

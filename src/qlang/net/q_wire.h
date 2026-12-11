@@ -179,5 +179,8 @@ int    q_wire_write_obj_ex(q_wire_wbuf_t* b, ray_t* x, int serde);
 #define Q_WIRE_READ_DISK  2
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
                           int swap, int mode, int* value_err);
+/* The same decode of a little-endian object whose `len` bytes sit at `off` in an open file: a fixed-width payload
+ * lands in its final vector (enum indices widen from a copy of their own column), never in a whole-file image. */
+ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode);
 
 #endif /* Q_WIRE_H */

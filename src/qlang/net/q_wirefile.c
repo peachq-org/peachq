@@ -657,6 +657,24 @@ static ray_t* wf_read_folder(const char* dir, size_t n) {
     return r;
 }
 
+/* A plain local shape-A file other than a sym vector, decoded from the file itself; NULL = read it as an image, which
+ * any failure also does, so its error, its log records and its trailing-byte law are the image's by construction. */
+static ray_t* wf_read_file(ray_t* path) {
+    if (!q_io_resource_chunkable(path)) return NULL;
+    ray_t* err;
+    int64_t size = 0;
+    int fd = q_io_open_local(path, &size, &err);
+    if (fd < 0) { ray_error_free(err); q_err_drop(); return NULL; }
+    uint8_t h[3];
+    size_t consumed = 0, len = (size_t)size;
+    ray_t* r = len > sizeof h && !q_io_pread_all(fd, h, sizeof h, 0) && wf_sniff(h, sizeof h) == WF_A && h[2] != RAY_SYM
+                   ? q_wire_read_fd(fd, 2, len - 2, &consumed, Q_WIRE_READ_DISK) : NULL;
+    close(fd);
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); q_err_drop(); return NULL; }
+    if (r && consumed != len - 2) { ray_release(r); return NULL; }
+    return r;
+}
+
 /* `follow` = may this read resolve REFERENCES to other files (the `#`
  * companion, nested arenas)?  A referenced file's own read says no and reaches
  * the readers with a NULL path, which is what keeps the walk flat. */
@@ -673,10 +691,12 @@ static ray_t* wf_read_path(ray_t* path, int follow) {
     /* A value spans its whole file, so the read is never partial; the byte core
      * resolves a kxzip container away and reports that it did, which is the one
      * thing the image cannot say for itself. */
+    ray_t* r = wf_read_file(path);
+    if (r) return r;
     int zipped = 0;
     ray_t* all = q_io_read_slice(path, 0, -1, &zipped);
     if (!all || RAY_IS_ERR(all)) return all ? all : q_err(QE_IO);
-    ray_t* r = wf_read_image((const uint8_t*)ray_data(all),
+    r = wf_read_image((const uint8_t*)ray_data(all),
                              (size_t) q_count(all),
                              zipped, follow ? path : NULL);
     ray_release(all);

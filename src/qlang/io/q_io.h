@@ -254,6 +254,10 @@ ssize_t q_io_pread(int fd, void* buf, size_t n, int64_t off);
 /* All n bytes at off, retrying short reads and EINTR: 0, or -1 at an error or end of file before n. */
 int q_io_pread_all(int fd, void* buf, size_t n, int64_t off);
 
+/* A local regular file the restricted-mode rule allows, opened for reading without waiting on a fifo: the fd with
+ * *size, or -1 with *err owned. */
+int q_io_open_local(ray_t* pathstr, int64_t* size, ray_t** err);
+
 /* The same block through an open fd (pread) into the caller's scratch.  The scratch MUST be q_io_zipmap_maxblock
  * bytes: room for the largest compressed block and, where a block is gzip, for zlib's inflate state after it — so
  * the read is allocation-free and async-signal-safe whatever the codec (the splay fault handler runs it).
