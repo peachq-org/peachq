@@ -486,10 +486,12 @@ ray_t* q_search_find(ray_t* x, ray_t* y) {
  * its storage (bin_lane); every other shape orders as asc does (ord_cmp).
  * Row-wise domains are below (bin_rows). */
 
-/* A general list's item is borrowed (*own 0); any other value's is read, owned. */
+/* A general list's item is borrowed (*own 0); any other value's is read, owned, and a position outside it (an
+ * enumeration's null) reads its null, as indexing does. */
 static ray_t* bin_item(ray_t* v, int64_t i, int* own) {
     *own = v->type != RAY_LIST;
-    return *own ? q_index_elem_at(v, i) : ((ray_t**)ray_data(v))[i];
+    if (!*own) return ((ray_t**)ray_data(v))[i];
+    return i >= 0 && i < q_count(v) ? q_index_elem_at(v, i) : ray_typed_null(-v->type);
 }
 
 /* Total order on two values: -1/0/1, *err on an incomparable pair.  A pair is
@@ -678,9 +680,51 @@ static ray_t* bin_lane_search(ray_t* x, ray_t* y, int right) {
     return out;
 }
 
+/* Every probe of y against the sorted run x[sel[0..n)] (sel NULL: x itself): one probe when y is an atom or an item
+ * of x, else one per item of y. */
+static ray_t* bin_each(ray_t* x, const int64_t* sel, int64_t n, ray_t* y, int right) {
+    int err = 0;
+    if (ray_is_atom(y) || q_index_is_nested(y) != q_index_is_nested(x)) {
+        int64_t r = bin_probe(x, sel, n, y, right, &err);
+        return err ? q_err(QE_TYPE) : ray_i64(r);
+    }
+    int64_t ny = q_count(y);
+    ray_t* out = ray_vec_new(RAY_I64, ny > 0 ? ny : 1);
+    if (RAY_IS_ERR(out)) return out;
+    out->len = ny;
+    int64_t* o = (int64_t*)ray_data(out);
+    for (int64_t j = 0; j < ny && !err; j++) {
+        int own;
+        ray_t* e = bin_item(y, j, &own);
+        if (!e || RAY_IS_ERR(e)) err = 1;
+        else o[j] = bin_probe(x, sel, n, e, right, &err);
+        if (own && e) ray_release(e);
+    }
+    if (err) { ray_release(out); return q_err(QE_TYPE); }
+    return out;
+}
+
+/* An enumerated x searched for the atom y through its domain's value list vals: item i is vals[position i], read as
+ * the search goes, so the probe costs log n reads, not a resolved copy of x. */
+static ray_t* bin_enum(ray_t* x, ray_t* vals, ray_t* y, int right) {
+    ray_t* yv = q_enum_is(y) ? q_enum_val_image(y) : (ray_retain(y), y);
+    if (!yv || RAY_IS_ERR(yv)) return yv ? yv : q_err(QE_OOM);
+    ray_t* pos = q_enum_positions_view(x);
+    ray_t* r = !pos || RAY_IS_ERR(pos) ? (pos ? pos : q_err(QE_OOM))
+             : bin_each(vals, (const int64_t*)ray_data(pos), q_count(x), yv, right);
+    if (pos && r != pos) ray_release(pos);
+    ray_release(yv);
+    return r;
+}
+
 static ray_t* bin_search(ray_t* x, ray_t* y, int right) {
     if (!x || !y) return q_err(QE_TYPE);
-    if (q_enum_is(x) || q_enum_is(y)) {                    /* an ordered search reads values (q_enum_meet) */
+    /* An ordered search reads values (q_enum_meet).  One probe reads x through its domain, a boxed item per step; a
+     * vector of probes resolves x once for the typed lane's batch search, which a boxed read per step cannot match. */
+    if (q_enum_is(x) || q_enum_is(y)) {
+        ray_t* vals = NULL;
+        if (x->type == RAY_ENUM && ray_is_atom(y)) (void)q_enum_domain_kind(q_enum_domain(x), &vals);   /* borrowed */
+        if (vals) return bin_enum(x, vals, y, right);
         ray_t* m[2];
         ray_t* r = q_enum_meet(x, y, 1, m);
         if (r) return r;
@@ -721,26 +765,7 @@ static ray_t* bin_search(ray_t* x, ray_t* y, int right) {
         return r;
     }
     if (bin_lane(x, y)) return bin_lane_search(x, y, right);
-    int64_t n = q_count(x);
-    int err = 0;
-    if (ray_is_atom(y) || q_index_is_nested(y) != q_index_is_nested(x)) {
-        int64_t r = bin_probe(x, NULL, n, y, right, &err);
-        return err ? q_err(QE_TYPE) : ray_i64(r);
-    }
-    int64_t ny = q_count(y);
-    ray_t* out = ray_vec_new(RAY_I64, ny > 0 ? ny : 1);
-    if (RAY_IS_ERR(out)) return out;
-    out->len = ny;
-    int64_t* o = (int64_t*)ray_data(out);
-    for (int64_t j = 0; j < ny && !err; j++) {
-        int own;
-        ray_t* e = bin_item(y, j, &own);
-        if (!e || RAY_IS_ERR(e)) err = 1;
-        else o[j] = bin_probe(x, NULL, n, e, right, &err);
-        if (own && e) ray_release(e);
-    }
-    if (err) { ray_release(out); return q_err(QE_TYPE); }
-    return out;
+    return bin_each(x, NULL, q_count(x), y, right);
 }
 
 ray_t* q_bin_wrap(ray_t* x, ray_t* y)  { return bin_search(x, y, 0); }
