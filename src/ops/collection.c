@@ -1146,8 +1146,8 @@ static bool sorted_probe_batch(ray_t* col, ray_t* keys, ray_t* result) {
  * short gallop where the keys are sorted too: it is taken while the keys are at most SORTED_BATCH_SHARE of the
  * list, and at any count when the keys carry s#.  Past that the hash's one pass over the list is cheaper, and the
  * caller takes it.  The per-key span serves what the batch does not while the keys are few.  Keep the scalar span's
- * exact eligibility rules. */
-#define SORTED_BATCH_SHARE 16
+ * exact eligibility rules.  An eighth: random keys into 10M longs cross over between n/8 and n/6 (1M, near n/2). */
+#define SORTED_BATCH_SHARE 8
 static bool sorted_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
     if (!use_sorted_lookup(col) || col->type != keys->type || (keys->attrs & RAY_ATTR_HAS_NULLS))
         return false;
