@@ -251,6 +251,8 @@ ray_t* q_join_amend(ray_t** px, ray_t* y, int exclusive);
 
 /* Plain `,` (the `x[i],:y` leaf, no Append law) on a value the caller owns outright: same contract, grows in place. */
 ray_t* q_join_grow(ray_t** px, ray_t* y);
+/* Its in-place half alone: NULL when x cannot grow where it stands (the caller's fallback decides). */
+ray_t* q_join_grow_inplace(ray_t** px, ray_t* y);
 
 /* q join family bracket forms (feat/q-joins-rebuild) — triadic/quaternary
  * prefix keywords env-bound by q_builtins_register (the ssr precedent):

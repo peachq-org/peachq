@@ -1507,12 +1507,12 @@ ray_t* q_join_wrap(ray_t* x, ray_t* y) {
  * What is Join's own stays here: an atom is one item, and `()` is Join's identity (`x:(); x,:1` is 7h).  A STR
  * vector is storage for a general list of strings, never grown here.  NULL = not growable here; on error *px is x
  * at its old length. */
-static ray_t* join_grow_inplace(ray_t** px, ray_t* y) {
+ray_t* q_join_grow_inplace(ray_t** px, ray_t* y) {
     ray_t* x = *px;
     if (!x || !y || x->rc != 1 || (x->type == RAY_LIST && q_count(x) == 0)) return NULL;
     ray_t* pv = y;
     if (x->type == RAY_LIST && ray_is_atom(y) && !q_type_is_str_atom(y)) pv = ray_list_append(ray_list_new(1), y);
-    else if (ray_is_vec(x) && y->type == -x->type) pv = ray_enlist_fn(&y, 1);
+    else if ((ray_is_vec(x) || x->type == RAY_ENUM) && y->type == -x->type) pv = q_enlist_wrap(&y, 1);
     if (!pv || RAY_IS_ERR(pv)) return pv;
     ray_t* r = NULL;
     if (q_index_growable(x, pv)) {
@@ -1531,7 +1531,7 @@ static ray_t* join_grow_inplace(ray_t** px, ray_t* y) {
  * so no Append law here: a vector or general list grows where it stands, everything else is q_join_wrap's answer.
  * Consumes *px on success; on error *px is the caller's, unchanged in length. */
 ray_t* q_join_grow(ray_t** px, ray_t* y) {
-    ray_t* r = join_grow_inplace(px, y);
+    ray_t* r = q_join_grow_inplace(px, y);
     if (r) return r;
     r = q_join_wrap(*px, y);
     if (r && !RAY_IS_ERR(r)) ray_release(*px);
@@ -1623,7 +1623,7 @@ ray_t* q_join_amend(ray_t** px, ray_t* y, int exclusive) {
         py = ray_enlist_fn(&y, 1);
         if (!py || RAY_IS_ERR(py)) return py ? py : q_err(QE_OOM);
     }
-    ray_t* r = exclusive ? join_grow_inplace(px, py) : NULL;
+    ray_t* r = exclusive ? q_join_grow_inplace(px, py) : NULL;
     if (!r) {
         r = join_core(*px, py, exclusive, 1);
         if (exclusive && r && !RAY_IS_ERR(r)) ray_release(*px);

@@ -963,7 +963,7 @@ ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null) {
         switch (vec->type) {
             case RAY_F64: RAY_TEMPORALF_CASES:     ((double*)p)[idx] = NULL_F64; break;
             case RAY_F32:                          ((float*)p)[idx]  = NULL_F32; break;
-            case RAY_I64: RAY_TEMPORAL64_CASES:      ((int64_t*)p)[idx] = NULL_I64; break;
+            case RAY_I64: case RAY_ENUM: RAY_TEMPORAL64_CASES: ((int64_t*)p)[idx] = NULL_I64; break;
             case RAY_I32: RAY_TEMPORAL32_CASES: ((int32_t*)p)[idx] = NULL_I32; break;
             case RAY_I16:                          ((int16_t*)p)[idx] = NULL_I16; break;
             case RAY_STR:

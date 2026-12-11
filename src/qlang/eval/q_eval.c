@@ -1280,9 +1280,17 @@ static ray_t* modassign_eval(ray_t* opv, const q_op_t* row, ray_t* target, ray_t
     if (join && q_enum_is(cur)) {
         /* `e,:y` ENFORCES the domain in place (R6: el,:`apple coerces,
          * el,:`zz is 'cast) where plain `,` decays — the write path is the
-         * one that guards the column's meaning */
-        int64_t dom = q_enum_domain(cur);
-        nv = q_enum_stamp(q_enum_col_concat(cur, rv), dom);
+         * one that guards the column's meaning; parked, e grows where it stands, else the null-aware copy */
+        ray_t* in = q_enum_col_ingest(cur, rv);
+        nv = in && !RAY_IS_ERR(in) ? NULL : in ? in : q_err(QE_TYPE);
+        if (!nv) {
+            stole = local ? q_env_local_take(target->i64, cur) : q_env_take(target->i64, cur);
+            nv = stole ? q_join_grow_inplace(&cur, in) : NULL;
+            if (!nv) nv = q_enum_stamp(q_enum_col_concat(cur, in), q_enum_domain(cur));
+            else if (!RAY_IS_ERR(nv)) cur = NULL;         /* consumed */
+            ray_release(in);
+            if (stole && RAY_IS_ERR(nv)) unpark(local, target->i64, cur);
+        }
     } else if (join && !q_splay_table_path(cur)) {
         /* `x,:y` on a name IS the by-name append (`x upsert y <=> x,y`), and
          * the Append home (q_join_amend) owns its type law: park the binding
