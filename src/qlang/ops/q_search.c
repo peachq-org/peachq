@@ -486,30 +486,37 @@ ray_t* q_search_find(ray_t* x, ray_t* y) {
  * errors rather than guess an order the docs do not give.  Row-wise domains
  * are below (bin_rows). */
 
+/* `a op b` through the registry verb: 1/0, *err when it answers no boolean. */
+static int ord_verb(const char* op, ray_t* a, ray_t* b, int* err) {
+    ray_t* f = q_registry_lookup_name(op, 1, Q_DYADIC);   /* borrowed */
+    ray_t* av[2] = { a, b };
+    ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
+    int ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL;
+    int v = ok && r->b8 != 0;
+    if (r) ray_release(r);
+    if (!ok) *err = 1;
+    return v;
+}
+
 /* Total order on two values: -1/0/1, *err on an incomparable pair.  Atoms
- * defer to `<`; deeper ranks compare item-by-item then break ties on length
- * (bin.md "items are lexicographically sorted").
+ * defer to `<`, and at the top (`tol`) also to `=`, so a float pair is
+ * tolerant on both sides (kdbx/ref/precision.md:183-187) and bin and binr see
+ * one order; deeper ranks compare item-by-item then break ties on length
+ * (bin.md "items are lexicographically sorted").  An item's items stay exactly
+ * equal: a tolerant tie on a leading item would let a later one reverse the
+ * order asc gave, (1 2f;1.00000000000005 0f) among them.
  *
  * Atoms carry the SAME tag, or the int/long pair: any other mix (a float y
  * with a long x) is 'type, and `<` WOULD promote it (1 2 3 bin 2.5 would
  * answer 1 rather than refuse), so the pair is rejected here instead. */
-static int ord_cmp(ray_t* a, ray_t* b, int* err) {
+static int ord_cmp(ray_t* a, ray_t* b, int tol, int* err) {
     if (!a || !b) { *err = 1; return 0; }
     if (a == b || atom_eq(a, b)) return 0;
     if (ray_is_atom(a) != ray_is_atom(b)) { *err = 1; return 0; }
     if (ray_is_atom(a)) {
         if (a->type != b->type && !q_type_widens(a->type, b->type)) { *err = 1; return 0; }
-        ray_t* f = q_registry_lookup_name("<", 1, Q_DYADIC);   /* borrowed */
-        ray_t* av[2] = { a, b };
-        ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
-        if (!r || RAY_IS_ERR(r) || r->type != -RAY_BOOL) {
-            if (r) ray_release(r);
-            *err = 1;
-            return 0;
-        }
-        int lt = r->b8 != 0;
-        ray_release(r);
-        return lt ? -1 : 1;
+        if (ord_verb("<", a, b, err)) return -1;
+        return tol && !*err && ord_verb("=", a, b, err) ? 0 : 1;
     }
     int64_t na = q_count(a), nb = q_count(b), n = na < nb ? na : nb;
     for (int64_t i = 0; i < n; i++) {
@@ -517,7 +524,7 @@ static int ord_cmp(ray_t* a, ray_t* b, int* err) {
         ray_t* eb = q_index_elem_at(b, i);
         int c = 0;
         if (!ea || !eb || RAY_IS_ERR(ea) || RAY_IS_ERR(eb)) *err = 1;
-        else c = ord_cmp(ea, eb, err);
+        else c = ord_cmp(ea, eb, 0, err);
         if (ea) ray_release(ea);
         if (eb) ray_release(eb);
         if (*err || c) return c;
@@ -537,7 +544,7 @@ static int64_t bin_probe(ray_t* x, const int64_t* sel, int64_t n, ray_t* y,
         ray_t* e = q_index_elem_at(x, sel ? sel[mid] : mid);
         int c = 0;
         if (!e || RAY_IS_ERR(e)) *err = 1;
-        else c = ord_cmp(e, y, err);
+        else c = ord_cmp(e, y, !right, err);   /* binr asks only >=, which `<` settles */
         if (e) ray_release(e);
         if (*err) break;
         if (right ? c >= 0 : c <= 0) { r = mid; if (right) hi = mid - 1; else lo = mid + 1; }
