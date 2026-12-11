@@ -56,12 +56,9 @@ static ray_t* reindex_collapse(ray_t* vec, ray_t* grade) {
  * "lexicographically" (:22).  So: TYPE NUMBER FIRST — the `type each` transcript
  * at :60-68 puts bool before long before char before date — then the published
  * intra-type order.  ONE comparison: every q door (iasc/idesc, asc/desc, xasc,
- * a By key) inherits it by being a derivation, and `bin` (ops/q_search.c) asks
- * it for a same-type pair `<` calls not less.  bin itself REFUSES a cross-type
- * pair where this law must ORDER it (bin.md: "an atom of exactly the same type"),
- * and admits through a registry lookup + a full apply of `<` per atom —
- * affordable for a binary search's O(log n) probes, not for a grade's
- * O(n log n). */
+ * a By key) inherits it by being a derivation, and `bin` (ops/q_search.c) orders
+ * every same-type pair with it.  bin itself REFUSES a cross-type pair where this
+ * law must ORDER it (bin.md: "an atom of exactly the same type"). */
 
 /* Groups run in ascending |type number| — `test/q/sort/asc.qcmd`'s mixed-list
  * row is the anchor (`-1 -7 -7 -10 -10 -14h`), so this half is published, not
@@ -92,6 +89,18 @@ static int ord_unordered(int8_t t) {
 
 static int ord_cmp_i64(int64_t x, int64_t y) { return x < y ? -1 : x > y; }
 
+/* NaN, the float null, sorts first; every other pair compares exactly. */
+static int ord_cmp_f64(double x, double y) {
+    if (isnan(x) || isnan(y)) return isnan(x) ? (isnan(y) ? 0 : -1) : 1;
+    return x < y ? -1 : x > y;
+}
+
+static int ord_cmp_str(ray_t* sa, ray_t* sb) {
+    if (!sa || !sb) return 0;
+    int c = ray_str_cmp(sa, sb);
+    return c < 0 ? -1 : c > 0;
+}
+
 /* Within one function type: primitives compare by their manifest kdb_op
  * identity number (`::` IS unary primitive 0), iterators by adverb id,
  * lambdas by VERBATIM SOURCE (a recorded peachq choice — kdb recurses the
@@ -106,33 +115,45 @@ static int64_t ord_fn_id(ray_t* x, int8_t qt) {
 
 static int ord_cmp_fn(ray_t* a, ray_t* b, int8_t qt) {
     if (qt == 100) {
-        ray_t* sa = q_eval_apply_lambda_src(a);   /* borrowed; NULL on engine lambdas */
-        ray_t* sb = q_eval_apply_lambda_src(b);
-        if (!sa || !sb) return 0;
-        int c = ray_str_cmp(sa, sb);
-        return c < 0 ? -1 : c > 0;
+        return ord_cmp_str(q_eval_apply_lambda_src(a), q_eval_apply_lambda_src(b));   /* borrowed; NULL on engine lambdas */
     }
     return ord_cmp_i64(ord_fn_id(a, qt), ord_fn_id(b, qt));
 }
 
-/* Lexicographic over items, shorter-prefix-first.  Same-datatype byte vectors —
- * the string case — settle in one memcmp rather than n element reads. */
+/* Lexicographic over items, shorter-prefix-first.  Two vectors of one datatype compare straight off their storage,
+ * by the lane q_sort_cmp reads their atoms in: bytes, booleans and guids in one memcmp, then the int, float and
+ * symbol lanes; any other pair reads its items. */
 static int ord_cmp_items(ray_t* a, ray_t* b) {
     int64_t la = q_count(a), lb = q_count(b), n = la < lb ? la : lb;
-    if (ray_is_bytelike(a->type)) {
-        int c = n ? memcmp(ray_data(a), ray_data(b), (size_t)n) : 0;
-        if (c) return c < 0 ? -1 : 1;
+    int8_t t = a->type;
+    int w = q_type_int_index_width(t);
+    const void* pa = ray_data(a);
+    const void* pb = ray_data(b);
+    int c = 0;
+    if (ray_is_bytelike(t) || t == RAY_BOOL || t == RAY_GUID) {
+        c = n ? memcmp(pa, pb, (size_t)n * ray_type_sizes[t]) : 0;
+        c = c < 0 ? -1 : c > 0;
+    } else if (w > 1) {
+        for (int64_t i = 0; i < n && !c; i++)
+            c = w == 8 ? ord_cmp_i64(((const int64_t*)pa)[i], ((const int64_t*)pb)[i])
+              : w == 4 ? ord_cmp_i64(((const int32_t*)pa)[i], ((const int32_t*)pb)[i])
+                       : ord_cmp_i64(((const int16_t*)pa)[i], ((const int16_t*)pb)[i]);
+    } else if (t == RAY_F32) {
+        for (int64_t i = 0; i < n && !c; i++) c = ord_cmp_f64(((const float*)pa)[i], ((const float*)pb)[i]);
+    } else if (q_type_is_float_tag(t) || RAY_IS_TEMPORALF(t)) {
+        for (int64_t i = 0; i < n && !c; i++) c = ord_cmp_f64(((const double*)pa)[i], ((const double*)pb)[i]);
+    } else if (t == RAY_SYM) {
+        for (int64_t i = 0; i < n && !c; i++) c = ord_cmp_str(ray_sym_vec_cell(a, i), ray_sym_vec_cell(b, i));
     } else {
-        for (int64_t i = 0; i < n; i++) {
+        for (int64_t i = 0; i < n && !c; i++) {
             ray_t* ea = q_index_elem_at(a, i);
             ray_t* eb = q_index_elem_at(b, i);
-            int c = (ea && eb && !RAY_IS_ERR(ea) && !RAY_IS_ERR(eb)) ? q_sort_cmp(ea, eb) : 0;
+            c = (ea && eb && !RAY_IS_ERR(ea) && !RAY_IS_ERR(eb)) ? q_sort_cmp(ea, eb) : 0;
             if (ea) ray_release(ea);
             if (eb) ray_release(eb);
-            if (c) return c;
         }
     }
-    return ord_cmp_i64(la, lb);
+    return c ? c : ord_cmp_i64(la, lb);
 }
 
 /* THE comparison: ascending |type number|, then the lane's own order (the key
@@ -142,9 +163,11 @@ static int ord_cmp_items(ray_t* a, ray_t* b) {
 int q_sort_cmp(ray_t* a, ray_t* b) {
     if (a == b) return 0;
     if (!a || !b) return a ? 1 : -1;
-    int64_t ka = ord_type_key(a), kb = ord_type_key(b);
-    if (ka != kb) return ka < kb ? -1 : 1;
-    if (ka >= 200) return ord_cmp_fn(a, b, (int8_t)(ka / 2));
+    if (a->type != b->type || !(a->type < 0 || ray_is_vec(a))) {   /* a data atom's or vector's type is its tag */
+        int64_t ka = ord_type_key(a), kb = ord_type_key(b);
+        if (ka != kb) return ka < kb ? -1 : 1;
+        if (ka >= 200) return ord_cmp_fn(a, b, (int8_t)(ka / 2));
+    }
     if (a->type < 0) {
         switch (-a->type) {
         case RAY_BOOL:   /* the one lane as_i64 has no explicit read for */
@@ -152,18 +175,12 @@ int q_sort_cmp(ray_t* a, ray_t* b) {
         RAY_BYTE_CASES: case RAY_I16: case RAY_I32: case RAY_I64:
         RAY_TEMPORAL32_CASES: RAY_TEMPORAL64_CASES:
             return ord_cmp_i64(q_type_as_i64(a), q_type_as_i64(b));
-        case RAY_F32: case RAY_F64: RAY_TEMPORALF_CASES: {
-            double x = as_f64(a), y = as_f64(b);
-            if (isnan(x) || isnan(y)) return isnan(x) ? (isnan(y) ? 0 : -1) : 1;
-            return x < y ? -1 : x > y;
-        }
-        case RAY_SYM: {
-            ray_t* sa = ray_sym_str(a->i64);   /* symbols order by their STRING */
-            ray_t* sb = ray_sym_str(b->i64);
-            if (sa && sb) { int c = ray_str_cmp(sa, sb); return c < 0 ? -1 : c > 0; }
-            return 0;
-        }
-        case RAY_STR: { int c = ray_str_cmp(a, b); return c < 0 ? -1 : c > 0; }
+        case RAY_F32: case RAY_F64: RAY_TEMPORALF_CASES:
+            return ord_cmp_f64(as_f64(a), as_f64(b));
+        case RAY_SYM:   /* symbols order by their STRING */
+            return ord_cmp_str(ray_sym_str(a->i64), ray_sym_str(b->i64));
+        case RAY_STR:
+            return ord_cmp_str(a, b);
         case RAY_GUID: { int c = memcmp(ray_guid_bytes(a), ray_guid_bytes(b), 16); return c < 0 ? -1 : c > 0; }
         default: break;
         }

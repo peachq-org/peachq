@@ -483,45 +483,52 @@ ray_t* q_search_find(ray_t* x, ray_t* y) {
  * kdbx/ref/bin.md:14: x sorted, y the same type, int and long mixed freely.
  * `bin` -> index of the LAST item <= y (-1 below the domain); `binr` -> the
  * FIRST item >= y (count x past the end).  A simple same-type vector searches
- * its storage (bin_lane); every other shape is admitted by the `<` VERB, which
- * errors rather than guess an order the docs do not give, and ordered exactly
- * (ord_cmp).  Row-wise domains are below (bin_rows). */
+ * its storage (bin_lane); every other shape orders as asc does (ord_cmp).
+ * Row-wise domains are below (bin_rows). */
 
-/* Total order on two values: -1/0/1, *err on an incomparable pair.  Atoms
- * are admitted by `<`, whose less is an exact less too; a pair it calls not
- * less is ordered as asc orders it (q_sort_cmp), so a float pair compares
- * exactly (kdbx/ref/precision.md:189-195 keeps tolerance from the sort
- * keywords); deeper ranks compare item-by-item then break ties on length
- * (bin.md "items are lexicographically sorted").
- *
- * Atoms carry the SAME tag, or the int/long pair: any other mix (a float y
- * with a long x) is 'type, and `<` WOULD promote it (1 2 3 bin 2.5 would
- * answer 1 rather than refuse), so the pair is rejected here instead. */
+/* A general list's item is borrowed (*own 0); any other value's is read, owned. */
+static ray_t* bin_item(ray_t* v, int64_t i, int* own) {
+    *own = v->type != RAY_LIST;
+    return *own ? q_index_elem_at(v, i) : ((ray_t**)ray_data(v))[i];
+}
+
+/* Total order on two values: -1/0/1, *err on an incomparable pair.  A pair is
+ * admitted by its types alone: one type is ordered as asc orders it
+ * (q_sort_cmp), so a float pair compares exactly (kdbx/ref/precision.md:189-195
+ * keeps tolerance from the sort keywords) and deeper ranks compare
+ * item-by-item then break ties on length (bin.md "items are lexicographically
+ * sorted").  Of two atom types only int and long are admitted, by value with
+ * the int null as long's: any other mix (a float y with a long x) is 'type,
+ * where comparison WOULD promote it. */
 static int ord_cmp(ray_t* a, ray_t* b, int* err) {
-    if (!a || !b) { *err = 1; return 0; }
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b)) { *err = 1; return 0; }
+    if (a->type == b->type && q_enum_is(a)) {              /* an enumeration orders by its values */
+        ray_t* m[2];
+        ray_t* r = q_enum_meet(a, b, 1, m);
+        if (r) { ray_release(r); *err = 1; return 0; }
+        int c = ord_cmp(m[0], m[1], err);
+        ray_release(m[0]);
+        ray_release(m[1]);
+        return c;
+    }
+    if (a->type == b->type && (a->type < 0 || ray_is_vec(a))) return q_sort_cmp(a, b);
     if (a == b || atom_eq(a, b)) return 0;
-    if (ray_is_atom(a) != ray_is_atom(b)) { *err = 1; return 0; }
-    if (ray_is_atom(a)) {
-        if (a->type != b->type && !q_type_widens(a->type, b->type)) { *err = 1; return 0; }
-        ray_t* r = item_cmp(a, b, 0, "<");
-        int lt = r->type == -RAY_BOOL && r->b8;
-        if (r->type != -RAY_BOOL) *err = 1;
-        ray_release(r);
-        if (lt || *err) return -lt;
-        return a->type == b->type ? q_sort_cmp(a, b) : 1;
+    if (ray_is_atom(a) || ray_is_atom(b)) {
+        if (!ray_is_atom(a) || !ray_is_atom(b) || !q_type_widens(a->type, b->type)) { *err = 1; return 0; }
+        if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return RAY_ATOM_IS_NULL(a) ? -1 : 1;
+        return q_type_as_i64(a) < q_type_as_i64(b) ? -1 : 1;
     }
     int64_t na = q_count(a), nb = q_count(b), n = na < nb ? na : nb;
-    for (int64_t i = 0; i < n; i++) {
-        ray_t* ea = q_index_elem_at(a, i);
-        ray_t* eb = q_index_elem_at(b, i);
-        int c = 0;
-        if (!ea || !eb || RAY_IS_ERR(ea) || RAY_IS_ERR(eb)) *err = 1;
-        else c = ord_cmp(ea, eb, err);
-        if (ea) ray_release(ea);
-        if (eb) ray_release(eb);
-        if (*err || c) return c;
+    int c = 0;
+    for (int64_t i = 0; i < n && !*err && !c; i++) {
+        int oa, ob;
+        ray_t* ea = bin_item(a, i, &oa);
+        ray_t* eb = bin_item(b, i, &ob);
+        c = ord_cmp(ea, eb, err);
+        if (oa && ea) ray_release(ea);
+        if (ob && eb) ray_release(eb);
     }
-    return na < nb ? -1 : na > nb ? 1 : 0;
+    return *err || c ? c : na < nb ? -1 : na > nb;
 }
 
 /* One probe against the sorted run x[sel[0..n)] — sel NULL reads x straight,
@@ -533,11 +540,10 @@ static int64_t bin_probe(ray_t* x, const int64_t* sel, int64_t n, ray_t* y,
     int64_t lo = 0, hi = n - 1, r = right ? n : -1;
     while (lo <= hi && !*err) {
         int64_t mid = lo + (hi - lo) / 2;
-        ray_t* e = q_index_elem_at(x, sel ? sel[mid] : mid);
-        int c = 0;
-        if (!e || RAY_IS_ERR(e)) *err = 1;
-        else c = ord_cmp(e, y, err);
-        if (e) ray_release(e);
+        int own;
+        ray_t* e = bin_item(x, sel ? sel[mid] : mid, &own);
+        int c = ord_cmp(e, y, err);
+        if (own && e) ray_release(e);
         if (*err) break;
         if (right ? c >= 0 : c <= 0) { r = mid; if (right) hi = mid - 1; else lo = mid + 1; }
         else { if (right) lo = mid + 1; else hi = mid - 1; }
@@ -727,10 +733,11 @@ static ray_t* bin_search(ray_t* x, ray_t* y, int right) {
     out->len = ny;
     int64_t* o = (int64_t*)ray_data(out);
     for (int64_t j = 0; j < ny && !err; j++) {
-        ray_t* e = q_index_elem_at(y, j);
+        int own;
+        ray_t* e = bin_item(y, j, &own);
         if (!e || RAY_IS_ERR(e)) err = 1;
         else o[j] = bin_probe(x, NULL, n, e, right, &err);
-        if (e) ray_release(e);
+        if (own && e) ray_release(e);
     }
     if (err) { ray_release(out); return q_err(QE_TYPE); }
     return out;
