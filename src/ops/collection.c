@@ -1144,7 +1144,8 @@ static bool sorted_probe_batch(ray_t* col, ray_t* keys, ray_t* result) {
 
 /* The cost rule of a search in a sorted list.  The batch (sorted_probe_batch) costs a binary search a key, or a
  * short gallop where the keys are sorted too: it is taken while the keys are at most SORTED_BATCH_SHARE of the
- * list, and at any count when the keys carry s#.  Past that the hash's one pass over the list is cheaper, and the
+ * list, and at any count when the keys carry s# or, on a lane the batch serves, ascend (a scan that random keys
+ * leave at their first descent).  Past that the hash's one pass over the list is cheaper, and the
  * caller takes it.  The per-key span serves what the batch does not while the keys are few.  Keep the scalar span's
  * exact eligibility rules.  An eighth: random keys into 10M longs cross over between n/8 and n/6 (1M, near n/2). */
 #define SORTED_BATCH_SHARE 8
@@ -1160,7 +1161,8 @@ static bool sorted_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
     /* Find's 256-entry table answers a one-byte lane in one pass: nothing beats it */
     bool table = result->type == RAY_I64 && (col->type == RAY_BOOL || ray_is_bytelike(col->type));
     if (!floats && !table && col->len >= 64 && keys->len >= 1024 &&
-        (keys->len <= col->len / SORTED_BATCH_SHARE || ray_attr_is_sorted(keys)) &&
+        (keys->len <= col->len / SORTED_BATCH_SHARE || ray_attr_is_sorted(keys) ||
+         (sorted_bounds_run(col, keys, 0, 0, 0, 0, NULL) && ray_attr_verify_ascending(keys))) &&
         sorted_probe_batch(col, keys, result))
         return true;
     if (keys->len > col->len / 32) return false;
@@ -2360,8 +2362,10 @@ static int sorted_bounds_run(ray_t* vec, ray_t* keys, int64_t j0, int64_t m, int
                     stride *= 2;                                                        \
                     if (stride > 1024) break;                                           \
                 }                                                                       \
-                if (stride > 1024) break;                                               \
-                int64_t hi = lo + (stride < n - lo ? stride : n - lo);                  \
+                /* one wide jump bisects the rest, two in a row are sparse keys: the batch below.  A \
+                 * float s# may hold a tolerant inversion (Dkwqvn): it leaves at the first. */   \
+                if (stride > 1024 && (FLOAT || (j > 1 && out[j - 1] - out[j - 2] > 1024))) break;\
+                int64_t hi = stride > 1024 ? n : lo + (stride < n - lo ? stride : n - lo);\
                 lo++;                                                                   \
                 while (lo < hi) {                                                       \
                     int64_t mid = lo + (hi - lo) / 2;                                   \
