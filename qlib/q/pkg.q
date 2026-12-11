@@ -110,12 +110,14 @@ startMs:60000;
 / writes its port before loading the script, so the parent's hopen waits, up to startMs, until it serves; the last line
 / marks the port file whole, as plain q has no rename.  The script's .z.po/.z.pc are wrapped once it has loaded:
 / the first connection is the parent's, and only its close ends the child, so a server's clients come and go.
-i.boot:("{[dir;script;cwd] f:{hsym `$x,\"/\",y}[dir];";
+i.boot:("{[dir;script;cwd;idle] f:{hsym `$x,\"/\",y}[dir];";
     " h:system \"cd\"; system \"cd \",dir; system \"1 out.txt\"; system \"2 err.txt\"; system \"cd \",h;";
     " if[0=system \"p\"; system \"p 0W\"];";
     " f[\"port.txt\"] 0: (string system \"p\"; string .z.i; \"ready\");";
     " if[count cwd; system \"cd \",cwd];";
     " if[count script; @[system; \"l \",script; {-2 \"'\",x; exit 1}]];";
+    " if[idle; system \"t \",string idle; .z.ts:{[f;d;t] if[0=count .z.W; n:$[\"w\"=first string .z.o; \"NUL\"; \"/dev/null\"];";
+    "   system \"1 \",n; system \"2 \",n; @[hdel; ; ::] each (f each (\"out.txt\";\"err.txt\";\"port.txt\";\"boot.q\")),hsym `$d; exit 0]}[f;dir]];";
     " g:{@[value; x; {[e] {[h]}}]};";
     " .z.po:{[po;pc;p] .z.po:po; .z.pc:{[pc;p;h] if[h=p; exit 0]; pc h}[pc;p]; po p}[g`.z.po; g`.z.pc];}");
 
@@ -160,22 +162,29 @@ i.withEnv:{[env;f;x] k:key env; old:getenv each k;
 /   bare server, set up by what its handle is sent
 / @param args (string list) the child's .z.x and flags, one string each and none holding a space; or a dict of
 /   args, env and cwd: env a dict of environment variable to string, set for the child only; cwd the directory the
-/   child changes to before loading the script, relative to this q's working directory or absolute, else this q's
-/ @return the handle, a key of .pkg.i.handles: port, pid, the temp dir and the out and err files
+/   child changes to before loading the script, relative to this q's working directory or absolute, else this q's;
+/   dangerousDontCheckHandle 1b for a child that refuses plain IPC (-E 2): no hopen, the port is answered, and the
+/   child takes over .z.ts to exit once it has no connection at a startMs tick
+/ @return the handle, a key of .pkg.i.handles: port, pid, the temp dir and the out and err files; with
+/   dangerousDontCheckHandle the port, which also keys the child's row
 / @throws start: <error> when the script fails to load, the error the child wrote to its err file; else that the child
 /   exited, or did not answer within startMs, with its last 3 stderr and stdout lines and its temp dir, kept
-start:{[script;args] o:(`args`env`cwd!(();()!();"")),$[99h=type args; args; enlist[`args]!enlist args];
+start:{[script;args] o:(`args`env`cwd`dangerousDontCheckHandle!(();()!();"";0b)),$[99h=type args; args; enlist[`args]!enlist args];
     dir:hsym `$.fs.mkdtemp[];
     / `\1` and `\2` take one token, so the boot names its files from inside its dir; cmd expands % even inside quotes
     boot:@[.fs.quote; 1_string .pkg.i.file[dir;"boot.q"];
         {[d;e] .pkg.i.rm d; '"start: the temp dir cannot be named on a command line: ",1_string d}[dir]];
     .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
         .pkg.i.lit[$[(::)~script; ""; .pkg.i.abs .pkg.i.text script]],";",
-        .pkg.i.lit[$[count o`cwd; .pkg.i.abs .pkg.i.text o`cwd; ""]],"];";
+        .pkg.i.lit[$[count o`cwd; .pkg.i.abs .pkg.i.text o`cwd; ""]],";",string[o[`dangerousDontCheckHandle]*.pkg.startMs],"];";
     @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; boot),o`args;
         {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
+    if[o`dangerousDontCheckHandle;
+        `.pkg.i.handles upsert (`int$port; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
+        .pkg.lg "start: unchecked port ",string[port]," pid ",r 1;
+        :`int$port];
     t:.z.p; h:@[hopen; (hsym `$"::",string port; .pkg.startMs); 0Ni];
     if[null h; late:.pkg.startMs<=(`long$.z.p-t)%1e6; if[not late; .pkg.i.ended port];
         o:{read0 .pkg.i.file[x;y]}[dir] each ("err.txt";"out.txt"); e:{x where "'"=first each x} o 0;
@@ -191,13 +200,15 @@ start:{[script;args] o:(`args`env`cwd!(();()!();"")),$[99h=type args; args; enli
 / Stop a child: send it exit, close its handle and remove its temp dir, without waiting (test tooling).  Closing the
 / handle is what ends a Windows child reliably.  A handle closed by hand and reused by another connection before the
 / stop would be closed too: accepted, as tests do not do that.  Logs one line per child: handle and pid.
-/ @param h (int or ::) a handle .pkg.start answered, or :: for every child still running
+/ @param h (int or ::) a handle .pkg.start answered (an unchecked child's port), or :: for every child still running
 / @return the handles stopped
 stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     if[not h in exec handle from .pkg.i.handles; '"stop: not a child: ",string h];
     c:.pkg.i.handles h;
     .pkg.lg "stop: handle ",string[h]," pid ",string c`pid;
     delete from `.pkg.i.handles where handle=h;
+    / an unchecked child (keyed by its port) has no handle here: it exits when idle, removing what Windows kept open
+    if[h=c`port; @[.fs.rmtree; c`dir; ::]; :h];
     @[{[h;p] neg[h]({if[.z.i=x; exit 0]}; p); neg[h][]}[;c`pid]; h; ::];
     @[hclose; h; ::];
     .pkg.i.rm c`dir;
