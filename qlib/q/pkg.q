@@ -101,10 +101,12 @@ qunit:{[opts] o:.pkg.qunitDefaults,opts; .pkg.bin:.pkg.i.bin first .z.X;
 process:{[r] sum not r[`status] in `pass`kfail`skip};
 
 / Child q processes, plain q over kx's `\q`: .pkg.start runs a script in a child of this q, .pkg.stop ends it.
-waitMs:10000; / the budget, in milliseconds, for a child to write its port, and for one that failed to start to exit
-/ the budget, in milliseconds, for a started child to load its script and answer its parent's hopen: a load can take
-/ seconds (a TorQ boot), and a hopen given no timeout gives up after 5s
-startMs:60000;
+/ The budgets, in milliseconds, for test children (measured 2026-12-11, slowest ordinary child: port 124ms, answer
+/ 51ms, on Windows).  waitMs: a child writing its port, a failed one exiting, its files coming free on Windows.
+/ startMs: a child loading its script and answering hopen, longer than hopen's own 5s.  A namespace whose children
+/ need more sets them in its beforeNamespace and puts them back in its afterNamespace.
+waitMs:2000;
+startMs:10000;
 
 / The child's bootstrap, written into its temp dir by start: a file under q/ would run in every project load.  It
 / writes its port before loading the script, so the parent's hopen waits, up to startMs, until it serves; the last line
@@ -153,7 +155,7 @@ i.withEnv:{[env;f;x] k:key env; old:getenv each k;
 
 / Start a q script in a child of this q, listening on a port the OS picks unless args name one.  Its stdout and
 / stderr go to the out and err files of its temp dir, and it exits when the handle answered here closes.
-/ Logs one line: script, port, handle and pid.
+/ Logs the command line it launches the child with, before it runs.
 /   h:.pkg.start[`:server.q; ("-s";"2")]; h "1+1"; .pkg.stop h
 /   h:.pkg.start[`:server.q; `args`env!(("-s";"2"); enlist[`TZ]!enlist "UTC")]
 /   h:.pkg.start[::; ()]; h (.fooTest.serve; ::)
@@ -177,13 +179,12 @@ start:{[script;args] o:(`args`env`cwd`dangerousDontCheckHandle!(();()!();"";0b))
     .pkg.i.file[dir;"boot.q"] 0: (-1_.pkg.i.boot),enlist last[.pkg.i.boot],"[",.pkg.i.lit[1_string dir],";",
         .pkg.i.lit[$[(::)~script; ""; .pkg.i.abs .pkg.i.text script]],";",
         .pkg.i.lit[$[count o`cwd; .pkg.i.abs .pkg.i.text o`cwd; ""]],";",string[o[`dangerousDontCheckHandle]*.pkg.startMs],"];";
-    @[.pkg.i.withEnv[o`env; system]; " " sv (enlist "q"; boot),o`args;
-        {[d;e] .pkg.i.rm d; 'e}[dir]];
+    .pkg.lg ".pkg.start: ",c:" " sv (enlist "q"; boot),o`args;
+    @[.pkg.i.withEnv[o`env; system]; c; {[d;e] .pkg.i.rm d; 'e}[dir]];
     r:.pkg.i.waitFor[{r:read0 x; $["ready"~last r; r; ()]}; enlist .pkg.i.file[dir;"port.txt"]];
     port:"J"$r 0;
     if[o`dangerousDontCheckHandle;
         `.pkg.i.handles upsert (`int$port; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
-        .pkg.lg "start: unchecked port ",string[port]," pid ",r 1;
         :`int$port];
     t:.z.p; h:@[hopen; (hsym `$"::",string port; .pkg.startMs); 0Ni];
     if[null h; late:.pkg.startMs<=(`long$.z.p-t)%1e6; if[not late; .pkg.i.ended port];
@@ -194,7 +195,6 @@ start:{[script;args] o:(`args`env`cwd`dangerousDontCheckHandle!(();()!();"";0b))
     / a row holding this handle is a child whose handle was closed by hand, so it has exited
     if[h in exec handle from .pkg.i.handles; .pkg.i.rm .pkg.i.handles[h;`dir]];
     `.pkg.i.handles upsert (h; port; "I"$r 1; dir; .pkg.i.file[dir;"out.txt"]; .pkg.i.file[dir;"err.txt"]);
-    .pkg.lg "start: ",$[(::)~script; "q"; .pkg.i.text script]," port ",string[port]," handle ",string[h]," pid ",r 1;
     h};
 
 / Stop a child: send it exit, close its handle and remove its temp dir, without waiting (test tooling).  Closing the
@@ -205,7 +205,7 @@ start:{[script;args] o:(`args`env`cwd`dangerousDontCheckHandle!(();()!();"";0b))
 stop:{[h] if[(::)~h; :.pkg.stop each exec handle from .pkg.i.handles];
     if[not h in exec handle from .pkg.i.handles; '"stop: not a child: ",string h];
     c:.pkg.i.handles h;
-    .pkg.lg "stop: handle ",string[h]," pid ",string c`pid;
+    .pkg.lg ".pkg.stop: handle ",string[h]," pid ",string c`pid;
     delete from `.pkg.i.handles where handle=h;
     / an unchecked child (keyed by its port) has no handle here: it exits when idle, removing what Windows kept open
     if[h=c`port; @[.fs.rmtree; c`dir; ::]; :h];
@@ -242,7 +242,23 @@ i.run:{[x;args;o;dir] f:.pkg.i.file dir;
         f["boot.q"] 0: enlist .pkg.i.runBoot,.pkg.i.lit 1_string f"call"];
     / a script or a bare q runs the caller's command line as given, as its .z.X is what such a test reads
     cmd:$[pair; (1_string f"boot.q"; "-q"); (x~(::)) or 0=count x; args; (enlist .pkg.i.abs .pkg.i.text x),args];
-    q:$[`bin in key `.pkg; .pkg.bin; .pkg.i.bin first .z.X];
-    env:$[count o`env; .os.env[],o`env; ()!()];
-    r:.os.proc.start[enlist[q],cmd; `stdin`stdout`stderr`env!(o`stdin;`text;`text;env)];
-    `rc`out`err!("j"$r`status; r`stdout; r`stderr)};
+    .pkg.i.prog[".pkg.run"; enlist[$[`bin in key `.pkg; .pkg.bin; .pkg.i.bin first .z.X]],cmd; o]};
+
+/ Run a program to completion through the shell, the one place a child's exit code is read.  Its stdin, stdout and
+/ stderr go through files in a temp dir, removed after; cmd.exe reads %errorlevel% before a line runs, so call reads it.
+/ Logs the command line before it runs.
+/   r:.pkg.prog[("python3";"-V"); ::]
+/ @param words (string list) the program and its arguments, each quoted so the shell reads none of them
+/ @param opts (dict or ::) stdin (string list, else empty) and env (dict of environment variable to string)
+/ @return `rc`out`err!(exit code; stdout lines; stderr lines)
+prog:{[words;opts] .pkg.i.prog[".pkg.prog"; words; opts]};
+
+i.prog:{[name;words;opts] o:(`stdin`env!(();()!())),$[99h=type opts; opts; ()!()];
+    d:hsym `$.fs.mkdtemp[]; f:.pkg.i.file d; f["in"] 0: o`stdin; w:.pkg.i.win[];
+    c:" " sv (enlist .fs.quote first words),($[w; {"\"",x,"\""}; .fs.quote] each 1_words),
+        {x,.fs.quote 1_string y}'[("<";">";"2>"); f each ("in";"out";"err")];
+    .pkg.lg name,": ",c;
+    rc:last .pkg.i.withEnv[o`env; system] $[w; "call ",c," & call echo %^errorlevel%"; c,"; echo $?"];
+    r:`rc`out`err!("J"$trim rc; read0 f"out"; read0 f"err");
+    .pkg.i.rm d;
+    r};
