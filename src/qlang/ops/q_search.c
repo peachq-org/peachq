@@ -30,6 +30,7 @@
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS — ? find miss remap */
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* ===== q `x within y` — inclusive bounds =================================== */
 
@@ -39,7 +40,7 @@
 static ray_t* item_cmp(ray_t* x, ray_t* y, int64_t k, const char* op) {
     ray_t* b = ray_is_atom(y) ? (ray_retain(y), y) : q_index_elem_at(y, k);
     if (!b || RAY_IS_ERR(b)) return b ? b : q_err(QE_TYPE);
-    ray_t* f = q_registry_lookup_name(op, 2, Q_DYADIC);       /* borrowed */
+    ray_t* f = q_registry_lookup_name(op, strlen(op), Q_DYADIC);   /* borrowed */
     ray_t* av[2] = { x, b };
     ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
     ray_release(b);
@@ -482,41 +483,32 @@ ray_t* q_search_find(ray_t* x, ray_t* y) {
  * kdbx/ref/bin.md:14: x sorted, y the same type, int and long mixed freely.
  * `bin` -> index of the LAST item <= y (-1 below the domain); `binr` -> the
  * FIRST item >= y (count x past the end).  A simple same-type vector searches
- * its storage (bin_lane); every other shape orders through the `<` VERB, which
- * errors rather than guess an order the docs do not give.  Row-wise domains
- * are below (bin_rows). */
-
-/* `a op b` through the registry verb: 1/0, *err when it answers no boolean. */
-static int ord_verb(const char* op, ray_t* a, ray_t* b, int* err) {
-    ray_t* f = q_registry_lookup_name(op, 1, Q_DYADIC);   /* borrowed */
-    ray_t* av[2] = { a, b };
-    ray_t* r = f ? q_eval_apply_value(f, av, 2) : NULL;
-    int ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL;
-    int v = ok && r->b8 != 0;
-    if (r) ray_release(r);
-    if (!ok) *err = 1;
-    return v;
-}
+ * its storage (bin_lane); every other shape is admitted by the `<` VERB, which
+ * errors rather than guess an order the docs do not give, and ordered exactly
+ * (ord_cmp).  Row-wise domains are below (bin_rows). */
 
 /* Total order on two values: -1/0/1, *err on an incomparable pair.  Atoms
- * defer to `<`, and at the top (`tol`) also to `=`, so a float pair is
- * tolerant on both sides (kdbx/ref/precision.md:183-187) and bin and binr see
- * one order; deeper ranks compare item-by-item then break ties on length
- * (bin.md "items are lexicographically sorted").  An item's items stay exactly
- * equal: a tolerant tie on a leading item would let a later one reverse the
- * order asc gave, (1 2f;1.00000000000005 0f) among them.
+ * are admitted by `<`, whose less is an exact less too; a pair it calls not
+ * less is ordered as asc orders it (q_sort_cmp), so a float pair compares
+ * exactly (kdbx/ref/precision.md:189-195 keeps tolerance from the sort
+ * keywords); deeper ranks compare item-by-item then break ties on length
+ * (bin.md "items are lexicographically sorted").
  *
  * Atoms carry the SAME tag, or the int/long pair: any other mix (a float y
  * with a long x) is 'type, and `<` WOULD promote it (1 2 3 bin 2.5 would
  * answer 1 rather than refuse), so the pair is rejected here instead. */
-static int ord_cmp(ray_t* a, ray_t* b, int tol, int* err) {
+static int ord_cmp(ray_t* a, ray_t* b, int* err) {
     if (!a || !b) { *err = 1; return 0; }
     if (a == b || atom_eq(a, b)) return 0;
     if (ray_is_atom(a) != ray_is_atom(b)) { *err = 1; return 0; }
     if (ray_is_atom(a)) {
         if (a->type != b->type && !q_type_widens(a->type, b->type)) { *err = 1; return 0; }
-        if (ord_verb("<", a, b, err)) return -1;
-        return tol && !*err && ord_verb("=", a, b, err) ? 0 : 1;
+        ray_t* r = item_cmp(a, b, 0, "<");
+        int lt = r->type == -RAY_BOOL && r->b8;
+        if (r->type != -RAY_BOOL) *err = 1;
+        ray_release(r);
+        if (lt || *err) return -lt;
+        return a->type == b->type ? q_sort_cmp(a, b) : 1;
     }
     int64_t na = q_count(a), nb = q_count(b), n = na < nb ? na : nb;
     for (int64_t i = 0; i < n; i++) {
@@ -524,7 +516,7 @@ static int ord_cmp(ray_t* a, ray_t* b, int tol, int* err) {
         ray_t* eb = q_index_elem_at(b, i);
         int c = 0;
         if (!ea || !eb || RAY_IS_ERR(ea) || RAY_IS_ERR(eb)) *err = 1;
-        else c = ord_cmp(ea, eb, 0, err);
+        else c = ord_cmp(ea, eb, err);
         if (ea) ray_release(ea);
         if (eb) ray_release(eb);
         if (*err || c) return c;
@@ -544,7 +536,7 @@ static int64_t bin_probe(ray_t* x, const int64_t* sel, int64_t n, ray_t* y,
         ray_t* e = q_index_elem_at(x, sel ? sel[mid] : mid);
         int c = 0;
         if (!e || RAY_IS_ERR(e)) *err = 1;
-        else c = ord_cmp(e, y, !right, err);   /* binr asks only >=, which `<` settles */
+        else c = ord_cmp(e, y, err);
         if (e) ray_release(e);
         if (*err) break;
         if (right ? c >= 0 : c <= 0) { r = mid; if (right) hi = mid - 1; else lo = mid + 1; }
@@ -566,21 +558,21 @@ static int bin_lane(ray_t* x, ray_t* y) {
     }
 }
 
-/* A lane of floats: its nulls are NaNs, and `<` orders it within tolerance. */
+/* A lane of floats: its nulls are NaNs. */
 static int bin_float_lane(int8_t t) { return q_type_is_float_tag(t) || RAY_IS_TEMPORALF(t); }
 
 /* Table bin and aj share one grouped search (docs/types-architecture.md).  The engine's serves a table whose every
  * column is a simple vector under a probe vector of its own type, one item a probe row (bin_lane), with no null in
  * a leading column (the engine matches no null key, bin_rows matches them), and whose last is no guid, which the
- * engine cannot order, nor a float lane, which it orders exactly where bin_rows' `<` is tolerant.  A column name
- * held twice cannot be asked for by name; a lone column has no classes to find, and a few probe rows stay with the
- * row Find's scan: both cost bin_rows a probe where the engine's search costs a pass over x. */
+ * engine cannot order.  A column name held twice cannot be asked for by name; a lone column has no classes to find,
+ * and a few probe rows stay with the row Find's scan: both cost bin_rows a probe where the engine's search costs a
+ * pass over x. */
 static int bin_asof_serves(ray_t* x, ray_t* const* pc, int64_t k, int64_t m) {
     int ok = m > FIND_SCAN_NEEDLES && k > 1 && k <= 256;
     for (int64_t j = 0; ok && j < k; j++) {
         ray_t* c = ray_table_get_col_idx(x, j);
         ok = q_table_col_index(x, ray_table_col_name(x, j)) == j && bin_lane(c, pc[j]) && pc[j]->len == m
-          && (j < k - 1 ? !((c->attrs | pc[j]->attrs) & RAY_ATTR_HAS_NULLS) : c->type != RAY_GUID && !bin_float_lane(c->type));
+          && (j < k - 1 ? !((c->attrs | pc[j]->attrs) & RAY_ATTR_HAS_NULLS) : c->type != RAY_GUID);
     }
     return ok;
 }

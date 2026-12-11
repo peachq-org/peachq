@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 /* ops/q_sort.c — the q grade family: iasc/idesc over vectors, general lists,
  * dicts, tables and keyed tables, plus xbar bucketing.  Holds THE ordering law
- * (ord_cmp) for the values the radix kernel has no key for.
+ * (q_sort_cmp) for the values the radix kernel has no key for.
  *
  * Split from q_list.c (2026-07-27) — pure function moves, no behaviour change.
  * asc/desc/rank/xrank/xasc/xdesc are q.q derivations over these (QR_QSRC), not
@@ -55,14 +55,13 @@ static ray_t* reindex_collapse(ray_t* vec, ray_t* grade) {
  * ref/asc.md: a mixed list sorts "within datatype" (:21), a nested list
  * "lexicographically" (:22).  So: TYPE NUMBER FIRST — the `type each` transcript
  * at :60-68 puts bool before long before char before date — then the published
- * intra-type order.  ONE comparison, reached only from the grade; every q door
- * (iasc/idesc, asc/desc, xasc, a By key) inherits it by being a derivation.
- *
- * NOT `bin`'s comparison (ops/q_search.c): bin.md's domain is "an atom of
- * exactly the same type (no type promotion)", so that one REFUSES a cross-type
- * pair where this law must ORDER it, and it spends a registry lookup + a full
- * apply of `<` per atom — affordable for a binary search's O(log n) probes, not
- * for a grade's O(n log n). */
+ * intra-type order.  ONE comparison: every q door (iasc/idesc, asc/desc, xasc,
+ * a By key) inherits it by being a derivation, and `bin` (ops/q_search.c) asks
+ * it for a same-type pair `<` calls not less.  bin itself REFUSES a cross-type
+ * pair where this law must ORDER it (bin.md: "an atom of exactly the same type"),
+ * and admits through a registry lookup + a full apply of `<` per atom —
+ * affordable for a binary search's O(log n) probes, not for a grade's
+ * O(n log n). */
 
 /* Groups run in ascending |type number| — `test/q/sort/asc.qcmd`'s mixed-list
  * row is the anchor (`-1 -7 -7 -10 -10 -14h`), so this half is published, not
@@ -90,8 +89,6 @@ static int ord_unordered(int8_t t) {
         return 0;
     }
 }
-
-static int ord_cmp(ray_t* a, ray_t* b);
 
 static int ord_cmp_i64(int64_t x, int64_t y) { return x < y ? -1 : x > y; }
 
@@ -129,7 +126,7 @@ static int ord_cmp_items(ray_t* a, ray_t* b) {
         for (int64_t i = 0; i < n; i++) {
             ray_t* ea = q_index_elem_at(a, i);
             ray_t* eb = q_index_elem_at(b, i);
-            int c = (ea && eb && !RAY_IS_ERR(ea) && !RAY_IS_ERR(eb)) ? ord_cmp(ea, eb) : 0;
+            int c = (ea && eb && !RAY_IS_ERR(ea) && !RAY_IS_ERR(eb)) ? q_sort_cmp(ea, eb) : 0;
             if (ea) ray_release(ea);
             if (eb) ray_release(eb);
             if (c) return c;
@@ -142,7 +139,7 @@ static int ord_cmp_items(ray_t* a, ray_t* b) {
  * is ord_type_key, NOT the signed tag).  Nulls sort FIRST —
  * NaN by the explicit test, the int sentinels by being their lane's minimum,
  * which is also the radix kernel's ascending convention. */
-static int ord_cmp(ray_t* a, ray_t* b) {
+int q_sort_cmp(ray_t* a, ray_t* b) {
     if (a == b) return 0;
     if (!a || !b) return a ? 1 : -1;
     int64_t ka = ord_type_key(a), kb = ord_type_key(b);
@@ -181,7 +178,7 @@ static int ord_cmp(ray_t* a, ray_t* b) {
 static int ord_cmp_at(ray_t* v, int64_t i, int64_t j) {
     ray_t* a = q_index_elem_at(v, i);
     ray_t* b = q_index_elem_at(v, j);
-    int c = (a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b)) ? ord_cmp(a, b) : 0;
+    int c = (a && b && !RAY_IS_ERR(a) && !RAY_IS_ERR(b)) ? q_sort_cmp(a, b) : 0;
     if (a) ray_release(a);
     if (b) ray_release(b);
     return c;
@@ -194,7 +191,7 @@ bool q_sort_non_descending(ray_t* x, int64_t from, int64_t n) {
 }
 
 /* THE comparison grade: a stable bottom-up merge sort of `til count x` under
- * ord_cmp.  Ties take the left run, so equals keep input order for idesc too. */
+ * q_sort_cmp.  Ties take the left run, so equals keep input order for idesc too. */
 static ray_t* ord_grade(ray_t* x, int desc) {
     int64_t n = q_count(x);
     ray_t* g = ray_vec_new(RAY_I64, n);
