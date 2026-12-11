@@ -2011,7 +2011,7 @@ ray_t* ray_enlist_fn(ray_t** args, int64_t n) {
             if (RAY_IS_ERR(svec)) { ray_free(vec); return svec; }
             for (int64_t i = 0; i < n; i++) {
                 svec = ray_str_vec_append(svec, ray_str_ptr(args[i]), ray_str_len(args[i]));
-                if (RAY_IS_ERR(svec)) return svec;
+                if (RAY_IS_ERR(svec)) { ray_free(vec); return svec; }
             }
             ray_free(vec);
             return svec;
@@ -2023,7 +2023,7 @@ ray_t* ray_enlist_fn(ray_t** args, int64_t n) {
             }
             break;
         }
-        default: goto as_list;
+        default: ray_free(vec); goto as_list;
         }
         vec->len = n;
         for (int64_t i = 0; i < n; i++) {
