@@ -232,13 +232,14 @@ ray_t* q_dotq_asks_fn(ray_t** args, int64_t nargs) {
 }
 
 /* (.Q.gc[]) — run garbage collection, return the bytes of heap handed back to the OS (ref/dotq.md#gc-garbage-collect;
- * its own example returns 0 when nothing was): the fall in the caller heap's size across ray_heap_gc(), whose pass 4
- * unmaps empty oversized pools.  Worker heaps are not read: an undercount, never a fabrication. */
+ * its own example returns 0 when nothing was): the fall in the caller heap's size across ray_heap_gc_trim(), which
+ * unmaps every wholly free pool but the heap's first.  Worker heaps are not read: an undercount, never a
+ * fabrication. */
 ray_t* q_dotq_gc_fn(ray_t** args, int64_t nargs) {
     (void)args; (void)nargs;
     ray_mem_stats_t before, after;
     ray_mem_stats(&before);
-    ray_heap_gc();
+    ray_heap_gc_trim();
     ray_mem_stats(&after);
     return ray_i64(before.pool_bytes > after.pool_bytes ? (int64_t)(before.pool_bytes - after.pool_bytes) : 0);
 }

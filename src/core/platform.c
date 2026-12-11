@@ -261,7 +261,11 @@ void* ray_vm_alloc(size_t size) {
 
 void ray_vm_free(void* ptr, size_t size) {
     (void)size;
-    if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
+    if (!ptr) return;
+    /* MEM_RELEASE wants the reservation's own base; an aligned pool is an interior pointer of its reservation */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(ptr, &mbi, sizeof mbi)) ptr = mbi.AllocationBase;
+    VirtualFree(ptr, 0, MEM_RELEASE);
 }
 
 void ray_vm_release(void* ptr, size_t size) {
@@ -276,8 +280,8 @@ void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
 }
 
 void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
-    /* Over-allocate, find aligned offset. Can't trim on Windows, so the
-     * pool header's vm_base field stores the original base for VirtualFree. */
+    /* Over-allocate, find aligned offset. Can't trim on Windows; ray_vm_free
+     * finds the reservation's base from the aligned pointer. */
     void* mem = VirtualAlloc(NULL, size + alignment,
                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!mem) return NULL;
@@ -459,7 +463,7 @@ void* ray_vm_alloc(size_t size) {
 
 void ray_vm_free(void* ptr, size_t size) {
     if (!ptr) return;
-    if (munmap(ptr, size) != 0) ray_free_raw(ptr);
+    if (munmap(ptr, size) != 0) free(ptr);   /* not mapped: the aligned_alloc fallback's, a libc block */
 }
 
 /* madvise hints are advisory and have no analog on WASM — no-op. */

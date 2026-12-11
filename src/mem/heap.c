@@ -336,7 +336,7 @@ uint8_t ray_order_for_size(size_t data_size) {
  * -------------------------------------------------------------------------- */
 
 static bool heap_add_pool(ray_heap_t* h, uint8_t order);
-static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p);
+static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p, bool standard);
 
 /* --------------------------------------------------------------------------
  * Freelist operations (circular sentinel via fl_prev/fl_next)
@@ -1207,7 +1207,7 @@ void ray_free(ray_t* v) {
         if (RAY_UNLIKELY(order >= RAY_HEAP_OS_ORDER) &&
             atomic_load_explicit(&heap_gc_immediate, memory_order_relaxed) &&
             (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0 ||
-             !heap_reclaim_pool(h, (uint32_t)pidx)))
+             !heap_reclaim_pool(h, (uint32_t)pidx, false)))
             ray_vm_release_block(v, BSIZEOF(order), h->pools[pidx].hugepage != 0);
         return;
     }
@@ -1673,22 +1673,36 @@ static void dfd_validate_freelists(void) {
 }
 #endif
 
+/* A standard pool is wholly free exactly when it has coalesced into its header's buddies: one free block of every
+ * order from RAY_ORDER_MIN to po - 1, each at offset BSIZEOF(order).  Read off ~20 headers, never a freelist; valid
+ * only after gc has flushed the slab caches, whose blocks are free but on no freelist. */
+static bool heap_pool_chain_free(uintptr_t pb, uint8_t po) {
+    for (uint8_t o = RAY_ORDER_MIN; o < po; o++) {
+        ray_t* blk = (ray_t*)(pb + BSIZEOF(o));
+        if (ray_atomic_load(&blk->rc) != 0 || blk->order != o) return false;
+    }
+    return true;
+}
+
 /* One oversized pool (a large allocation's own) goes back to the OS once every byte of it is free: gc's pass 4 for
- * each pool, and a free of a block of RAY_HEAP_OS_ORDER or more in immediate mode for its own.  True when pool p of
- * gh was unmapped (the last pool then sits in slot p).  The caller holds the workers idle. */
-static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p) {
+ * each pool, and a free of a block of RAY_HEAP_OS_ORDER or more in immediate mode for its own.  `standard` admits a
+ * standard pool too (ray_heap_gc_trim).  True when pool p of gh was unmapped (the last pool then sits in slot p).
+ * The caller holds the workers idle. */
+static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p, bool standard) {
     ray_pool_hdr_t* phdr = (ray_pool_hdr_t*)gh->pools[p].base;
 
-    if (phdr->pool_order <= RAY_HEAP_POOL_ORDER || gh->pool_count <= 1) return false;
+    if ((phdr->pool_order <= RAY_HEAP_POOL_ORDER && !standard) || gh->pool_count <= 1) return false;
 
     uint8_t po = phdr->pool_order;
     uintptr_t pb = (uintptr_t)phdr;
     uintptr_t pe = pb + BSIZEOF(po);
-    size_t pool_capacity = BSIZEOF(po - 1);          /* the half an oversized pool hands out */
+    /* what the pool hands out: an oversized pool its top half, a standard one all but its header block */
+    size_t pool_capacity = po > RAY_HEAP_POOL_ORDER ? BSIZEOF(po - 1) : BSIZEOF(po) - BSIZEOF(RAY_ORDER_MIN);
 
-    /* (a) Sum free bytes from owning heap's freelist + slabs */
-    size_t free_bytes = 0;
-    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+    /* (a) Sum free bytes from owning heap's freelist + slabs; a standard pool reads its buddy chain instead */
+    bool chain = po == RAY_HEAP_POOL_ORDER;
+    size_t free_bytes = chain && heap_pool_chain_free(pb, po) ? pool_capacity : 0;
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE && !chain; ord++) {
         ray_fl_head_t* fh = &gh->freelist[ord];
         ray_t* blk = fh->fl_next;
         while (blk != (ray_t*)fh) {
@@ -1704,6 +1718,8 @@ static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p) {
                 free_bytes += BSIZEOF(RAY_SLAB_MIN + si);
         }
     }
+
+    if (free_bytes < pool_capacity) return false;     /* live blocks: no registry walk */
 
     /* (b) Check if ANY blocks from this pool are still in other
      *     heaps' foreign lists.  If so, we cannot munmap —
@@ -1736,7 +1752,13 @@ static bool heap_reclaim_pool(ray_heap_t* gh, uint32_t p) {
 
     /* Pool is empty and no foreign-list refs — safe to munmap.
      * Remove blocks from owning heap's freelists and slab caches. */
-    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+    for (uint8_t o = RAY_ORDER_MIN; chain && o < po; o++) {
+        ray_t* blk = (ray_t*)(pb + BSIZEOF(o));
+        fl_remove(blk);
+        dfd_remove(blk);
+        if (fl_empty(&gh->freelist[o])) gh->avail &= ~(1ULL << o);
+    }
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE && !chain; ord++) {
         ray_fl_head_t* fh = &gh->freelist[ord];
         ray_t* blk = fh->fl_next;
         while (blk != (ray_t*)fh) {
@@ -1860,7 +1882,7 @@ void ray_heap_gc(void) {
             if (!gh) continue;
 
             for (uint32_t p = 0; p < gh->pool_count; )
-                if (!heap_reclaim_pool(gh, p)) p++;
+                if (!heap_reclaim_pool(gh, p, false)) p++;
         }
 
         /* Pass 5: Release physical pages from free blocks in every
@@ -1894,6 +1916,18 @@ void ray_heap_gc(void) {
         }
     }
 
+}
+
+/* `.Q.gc[]` (kdbx/ref/syscmds.md:386-396: freed small objects are "coalesced and freed" only when .Q.gc[] runs): gc,
+ * then every wholly free standard pool of this heap but its first goes back to the OS.  The automatic collects keep
+ * standard pools mapped, as neither mode returns a freed small object at the free. */
+void ray_heap_gc_trim(void) {
+    ray_heap_gc();
+    ray_heap_t* h = ray_tl_heap;
+    if (!h || atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) != 0) return;
+    /* slot 0 stays: the heap keeps its first pool (a reclaim refills a freed slot from the end) */
+    for (uint32_t p = 1; p < h->pool_count; )
+        if (h->pools[p].pool_order != RAY_HEAP_POOL_ORDER || !heap_reclaim_pool(h, p, true)) p++;
 }
 
 void ray_heap_release_pages(void) {

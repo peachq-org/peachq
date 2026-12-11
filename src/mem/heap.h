@@ -185,6 +185,7 @@ uint8_t  ray_order_for_size(size_t data_size);
 void     ray_mem_stats(ray_mem_stats_t* out);
 
 void ray_heap_gc(void);
+void ray_heap_gc_trim(void);   /* ray_heap_gc, then every wholly free standard pool but the first back to the OS */
 void ray_heap_release_pages(void);
 /* q's `\g` mode, process-wide: immediate returns a freed block of RAY_HEAP_OS_ORDER or more to the OS at the free
  * (kdbx/ref/syscmds.md:301-303); deferred, the default, leaves every free to the next ray_heap_gc. */
