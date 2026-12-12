@@ -39,6 +39,7 @@
 #include <errno.h>           /* EINTR; a failed connect's OS clause */
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>           /* isalpha — a drive letter in a hopen path */
 #include <fcntl.h>           /* open — file/fifo transport handles */
 #include <unistd.h>          /* close — raw handle IO */
 #ifdef RAY_OS_WINDOWS
@@ -725,7 +726,7 @@ ray_t* q_handles_read1(int64_t fd, ray_t* count) {
  * (feat/q-ipc-client Phase D; hsym Bundle 2b; moved off ops/q_io.c 2026-07-31.)
  * hopen connects through ray_ipc_connect_desc_over, which takes a
  * "host:port[:user:password]" string + optional connect-timeout.  q `hopen`
- * accepts an int PORT (localhost), a "host:port[:user:pass]" STRING or the
+ * accepts a long PORT (localhost), a "host:port[:user:pass]" STRING or the
  * equivalent hsym SYMBOL (both with the kdb "::PORT"/":host:port" leading-colon
  * conventions — the leading-`:` scanner lexes `` `::5000 ``/`` `:host:port `` as
  * one colon-bearing symbol, so both surfaces reach hopen_norm_descriptor and
@@ -770,12 +771,12 @@ static ray_t* hopen_norm_descriptor(const char* s, size_t n, bool* tls) {
     return ray_str(rest, rn);   /* "host:port[:user:pass]" (host omitted = as-is) */
 }
 
-/* Normalize a connection descriptor (int atom, string atom, or hsym symbol)
+/* Normalize a connection descriptor (long atom, string atom, or hsym symbol)
  * into the "host:port[:user:password]" form .ipc.open expects.  Owned RAY_STR
  * or error. */
 static ray_t* hopen_connstr(ray_t* c, bool* tls) {
-    if (q_type_is_int_atom(c)) {
-        int64_t p = q_type_iatom_val(c);
+    if (c && c->type == -RAY_I64) {
+        int64_t p = c->i64;
         if (p <= 0 || p > 65535)
             return q_err(QE_DOMAIN);
         char buf[32];
@@ -1004,7 +1005,7 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
     if (ray_eval_get_restricted()) return q_err(QE_ACCESS);
     ray_t* conn      = x;
     ray_t* timeout   = NULL;
-    ray_t* pair_conn = NULL;   /* owned when a pair was a typed int VECTOR */
+    ray_t* pair_conn = NULL;   /* owned when a pair was a long VECTOR */
     ray_t* pair_to   = NULL;
     const char* ds; size_t dn;
     if (x && (x->type == RAY_LIST || x->type == RAY_SYM) && q_handles_pq_of(x, &ds, &dn)) {   /* (spec; arg) */
@@ -1019,22 +1020,24 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
     if (x && x->type == RAY_LIST && q_count(x) == 2) {   /* (conn; timeout-ms) */
         ray_t** e = (ray_t**)ray_data(x);
         conn = e[0]; timeout = e[1];                     /* borrowed */
-    } else if (q_type_is_int_vec(x) && q_count(x) == 2) {
-        /* an all-int (port; timeout-ms) pair collapses to a homogeneous int
-         * VECTOR (not a general list) — recover the two atoms.  (A symbol/string
-         * conn keeps the pair a RAY_LIST, handled above.) */
-        pair_conn = ray_i64(q_type_ivec_get(x, 0));
-        pair_to   = ray_i64(q_type_ivec_get(x, 1));
+    } else if (x && x->type == RAY_I64 && q_count(x) == 2) {
+        /* a (port; timeout-ms) pair collapses to a long VECTOR — recover the two atoms */
+        pair_conn = ray_i64(ray_vec_get_i64(x, 0));
+        pair_to   = ray_i64(ray_vec_get_i64(x, 1));
         conn = pair_conn; timeout = pair_to;
     }
     /* File/FIFO transport (Phase 1): a `:path` / `:fifo://path` descriptor opens a
-     * filesystem fd directly, never an IPC socket.  A bare int port / `::port` /
+     * filesystem fd directly, never an IPC socket.  A bare long port / `::port` /
      * `:host:port` classifies IPC and falls through. */
     if (hopen_conn_text(conn, &ds, &dn)) {
         if (q_handles_pq(ds, dn, NULL))
             return socket_only ? q_err(QE_TYPE) : q_provider_hopen(ds, dn, NULL);
         const char* path; size_t plen;
         int ht = hopen_transport(ds, dn, &path, &plen);
+        const char* col = ht == HT_FILE ? memchr(path, ':', plen) : NULL;
+        bool drive = col == path + 1 && isalpha((unsigned char)path[0]) && plen > 2
+                  && (path[2] == '/' || path[2] == '\\');
+        if (col && !drive) ht = HT_IPC;   /* a colon marks a process, a drive path aside (kdbx/ref/hopen.md:66) */
         if (ht != HT_IPC) {
             if (pair_conn) ray_release(pair_conn);
             if (pair_to)   ray_release(pair_to);
@@ -1053,9 +1056,8 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
         if (pair_to)   ray_release(pair_to);
         return cs;
     }
-    int64_t tmo = 0;
-    ray_t* terr = timeout ? q_type_i64_or_err(timeout, &tmo, "hopen: timeout") : NULL;
-    if (!terr && tmo < 0) terr = q_err(QE_DOMAIN);
+    int64_t tmo = timeout && timeout->type == -RAY_I64 ? timeout->i64 : 0;
+    ray_t* terr = timeout && timeout->type != -RAY_I64 ? q_err(QE_TYPE) : tmo < 0 ? q_err(QE_DOMAIN) : NULL;
     if (terr) {
         ray_release(cs);
         if (pair_conn) ray_release(pair_conn);
