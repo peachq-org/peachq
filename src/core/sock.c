@@ -516,26 +516,30 @@ int64_t ray_sock_recv_plain(ray_sock_t s, void* buf, size_t len)
     }
 }
 
-bool ray_sock_is_loopback(ray_sock_t s)
+/* An IP address's bytes, a v4-mapped v6 one as its v4; NULL for any other family. */
+static const uint8_t* sock_ip(const struct sockaddr_storage* ss, size_t* n)
 {
-    /* Peer address decides: kdb compresses only on a non-local link.  An
-     * unresolvable peer (getpeername failure) is treated as local so the
-     * caller errs toward NOT compressing. */
-    struct sockaddr_storage ss;
-    socklen_t slen = sizeof(ss);
-    if (getpeername(s, (struct sockaddr*)&ss, &slen) != 0) return true;
-    if (ss.ss_family == AF_INET) {
-        const struct sockaddr_in* a4 = (const struct sockaddr_in*)&ss;
-        return (ntohl(a4->sin_addr.s_addr) >> 24) == 127;   /* 127.0.0.0/8 */
-    }
-    if (ss.ss_family == AF_INET6) {
-        const struct sockaddr_in6* a6 = (const struct sockaddr_in6*)&ss;
-        if (IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr)) return true;
-        if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr))
-            return a6->sin6_addr.s6_addr[12] == 127;        /* ::ffff:127.x */
-        return false;
-    }
-    return true;                                            /* AF_UNIX / local */
+    if (ss->ss_family == AF_INET) { *n = 4; return (const uint8_t*)&((const struct sockaddr_in*)ss)->sin_addr; }
+    if (ss->ss_family != AF_INET6) return NULL;
+    const struct in6_addr* a6 = &((const struct sockaddr_in6*)ss)->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(a6)) { *n = 4; return a6->s6_addr + 12; }
+    *n = 16;
+    return a6->s6_addr;
+}
+
+bool ray_sock_is_local(ray_sock_t s)
+{
+    /* kdb compresses only when the peer is not this host (basics/ipc.md:380-387): loopback, or the socket's own
+     * address.  An unresolvable peer counts as local, so the caller errs toward NOT compressing. */
+    struct sockaddr_storage peer, self;
+    socklen_t pl = sizeof peer, sl = sizeof self;
+    if (getpeername(s, (struct sockaddr*)&peer, &pl) != 0) return true;
+    size_t pn, sn;
+    const uint8_t* p = sock_ip(&peer, &pn);
+    if (!p) return true;                                    /* AF_UNIX / local */
+    if (pn == 4 ? p[0] == 127 : IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6*)&peer)->sin6_addr)) return true;
+    const uint8_t* q = getsockname(s, (struct sockaddr*)&self, &sl) == 0 ? sock_ip(&self, &sn) : NULL;
+    return q && pn == sn && memcmp(p, q, pn) == 0;
 }
 
 static int sock_wait(ray_sock_t s, short ev, int timeout_ms)

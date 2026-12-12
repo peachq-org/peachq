@@ -38,7 +38,7 @@
  *              q_wire_uncompress_payload before routing — Phase F.  EMIT
  *              mirrors it: a frame is compressed on send (q_wire_compress)
  *              only when the peer negotiated compression (handshake
- *              capability >= 1) AND the link is not loopback — the
+ *              capability >= 1) AND the peer is not this host — the
  *              connection half of kdb's gate; the size and under-half
  *              tests are q_wire_compress's, which owns the byte counts.
  *   payload    ONE q_wire object (src/qlang/q_wire.c, kb/serialization.md
@@ -646,7 +646,7 @@ static int hook_call_auth(ray_poll_t* poll, int64_t handle,
 
 /* Apply kdb's outbound compression policy to an already-serialized frame:
  * compress only when this connection qualifies (peer negotiated zip AND the
- * link is not loopback).  q_wire_compress owns the size and under-half
+ * peer is not this host).  q_wire_compress owns the size and under-half
  * rules — it returns the frame unchanged (retained) when they do not hold,
  * and a compression error leaves the plain frame.  Consumes one ref of
  * `frame`, returns an owned frame (compressed or the original). */
@@ -812,7 +812,7 @@ typedef struct {
     uint8_t          swap;         /* current frame is big-endian */
     uint8_t          zip;          /* current frame is compressed */
     bool             peer_zip;     /* peer negotiated compression (cap >= 1) */
-    bool             loopback;     /* peer is a local/loopback endpoint */
+    bool             local;        /* peer is this host (ray_sock_is_local) */
     uint32_t         plen;         /* current frame's payload length */
     uint8_t          hs[KDB_HS_MAX];  /* handshake creds accumulator */
     uint16_t         hs_len;
@@ -874,9 +874,9 @@ typedef struct {
 } ray_ipc_conn_data_t;
 
 /* kdb's emit-compression gate for a connection: the peer negotiated
- * compression AND the link is not loopback (basics/ipc.md). */
+ * compression AND the peer is not this host (basics/ipc.md:380-387). */
 static inline bool conn_zip_ok(const ray_ipc_conn_data_t* cd) {
-    return cd->peer_zip && !cd->loopback;
+    return cd->peer_zip && !cd->local;
 }
 
 /* The handshake userid, interned on FIRST ask only — an unconsulted
@@ -891,7 +891,7 @@ static int64_t conn_user_sym(ray_ipc_conn_data_t* cd) {
 
 /* Stamp the peer endpoint via getpeername — host-order IPv4 by the SAME
  * ntohl law as `.z.a` (q_dotz.c z_a); v4-mapped v6 unwraps exactly like
- * ray_sock_is_loopback.  The one capture home for all three register sites. */
+ * ray_sock_is_local.  The one capture home for all three register sites. */
 static void conn_stamp_peer(ray_ipc_conn_data_t* cd, ray_sock_t fd) {
     struct sockaddr_storage ss;
     socklen_t slen = sizeof ss;
@@ -1013,7 +1013,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     cd->auth_required = (poll->auth_secret[0] != '\0') || g_auth_file;
     cd->restricted    = poll->restricted;
     cd->blocked       = poll->blocked;
-    cd->loopback      = ray_sock_is_loopback(new_fd);   /* emit-zip gate */
+    cd->local         = ray_sock_is_local(new_fd);   /* emit-zip gate */
     cd->user_sym      = -1;
     conn_stamp_peer(cd, new_fd);
 
@@ -1576,7 +1576,7 @@ static void conn_on_handshake(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
 
     bool auth_req = (srv->auth_secret[0] != '\0') || g_auth_file;
     /* Legacy C-fixture server (ray_ipc_conn_t): this struct tracks neither
-     * peer capability nor loopback (ipc.h is unchanged), so it cannot compute
+     * peer capability nor locality, so it cannot compute
      * the emit-compression policy — by design it never compresses (see the
      * send_response call below).  An intentional limitation of the legacy
      * path, not an assumed invariant; the negotiated capability is unused. */
@@ -1961,16 +1961,28 @@ bool ray_ipc_conn_identity(int64_t handle, ray_ipc_conn_ident_t* out)
     ray_poll_t* poll = ipc_active_poll();
     ray_selector_t* sel = poll ? ray_poll_get(poll, handle) : NULL;
     if (!sel || sel->type != RAY_SEL_SOCKET || !sel->data) return false;
-    /* conn_list's filter + the handshake phase (the `.z.u`-inside-`.z.pw` case) */
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    /* conn_list's filter + the handshake phase (the `.z.u`-inside-`.z.pw` case) + an HTTP request `.z.ac` accepted */
     if (sel->rx.read_fn != ipc_read_handshake &&
         sel->rx.read_fn != ipc_read_header &&
         sel->rx.read_fn != ipc_read_payload &&
-        sel->rx.read_fn != ipc_read_ws) return false;
-    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        sel->rx.read_fn != ipc_read_ws &&
+        !(sel->rx.read_fn == ipc_read_http && cd->user_ok)) return false;
     out->user_sym  = conn_user_sym(cd);
     out->peer_addr = cd->peer_addr;
     out->is_unix   = cd->peer_unix != 0;
     out->inbound   = cd->listener_id != -1;
+    return true;
+}
+
+bool ray_ipc_set_user(int64_t handle, const char* user, size_t n)
+{
+    ray_poll_t* poll = ipc_active_poll();
+    ray_selector_t* sel = poll ? ray_poll_get(poll, handle) : NULL;
+    if (!sel || sel->type != RAY_SEL_SOCKET || !sel->data || sel->rx.read_fn != ipc_read_http) return false;
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    cd->user_sym = ray_sym_intern_runtime(user, n);
+    cd->user_ok  = 1;
     return true;
 }
 
@@ -2142,7 +2154,7 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     cd->restricted  = poll->restricted; /* -u narrows pushed evals too */
     cd->blocked     = poll->blocked;
     cd->peer_zip    = (common >= 1);    /* negotiated compression eligibility */
-    cd->loopback    = ray_sock_is_loopback(fd);   /* emit-zip gate */
+    cd->local       = ray_sock_is_local(fd);   /* emit-zip gate */
     cd->user_sym    = -1;
     conn_stamp_peer(cd, fd);
 
@@ -2189,7 +2201,7 @@ int64_t ray_ws_client_register(ray_sock_t fd, void* ws_conn)
     cd->open_ns     = q_dotz_now_ns(0);
     cd->restricted  = poll->restricted;
     cd->blocked     = poll->blocked;
-    cd->loopback    = ray_sock_is_loopback(fd);
+    cd->local       = ray_sock_is_local(fd);
     cd->ws          = ws_conn;
     cd->user_sym    = -1;
     conn_stamp_peer(cd, fd);
@@ -2223,7 +2235,7 @@ int64_t ray_ipc_serve_link(ray_sock_t fd)
     cd->phase       = RAY_IPC_PHASE_HANDSHAKE;
     cd->listener_id = IPC_LINK;
     cd->open_ns     = q_dotz_now_ns(0);
-    cd->loopback    = true;
+    cd->local       = true;
     cd->restricted  = poll->restricted;
     cd->blocked     = poll->blocked;
     cd->user_sym    = -1;
@@ -2488,15 +2500,15 @@ ray_err_t ray_ipc_defer_response(void)
 /* `-30!(handle;0b;msg)` / `-30!(handle;1b;err)`: the RESP frame the deferred
  * request is still owed, sent by handle.  `msg` may be an error object — it
  * crosses the wire as -128h exactly as an erroring `.z.pg` return does.
- * RAY_ERR_DOMAIN for a handle that is not a live kdb-IPC connection or is
- * not expecting a response. */
+ * RAY_ERR_DOMAIN for a handle that is not a live connection, RAY_ERR_RANGE for
+ * one not expecting a response. */
 ray_err_t ray_ipc_send_deferred(int64_t handle, ray_t* msg)
 {
     ray_selector_t* sel = conn_resolve(NULL, handle);
     if (!sel) return RAY_ERR_DOMAIN;
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     if (cd->phase == RAY_IPC_PHASE_WS || !cd->defer_seq || cd->defer_replied)
-        return RAY_ERR_DOMAIN;
+        return RAY_ERR_RANGE;
     bool owned = false;
     if (ray_is_lazy(msg)) {
         ray_retain(msg);

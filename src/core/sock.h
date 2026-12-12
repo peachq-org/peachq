@@ -94,11 +94,11 @@ void   ray_sock_io_detach(ray_sock_t s);
  * alone may interpret this (per-handle `.z.e` / `-26!handle` read it back). */
 void*  ray_sock_io_ctx(ray_sock_t s);
 int    ray_sock_io_timeout(ray_sock_t s);   /* the bound above; 0 = unbounded */
-/* True when s's connected peer is a loopback/local endpoint (127.0.0.0/8,
- * ::1, ::ffff:127.x, or AF_UNIX).  kdb never compresses outbound messages on
- * a local link (basics/ipc.md); a getpeername failure returns true so the
- * caller stays on the safe side (no compression) when the peer is unknown. */
-bool       ray_sock_is_loopback(ray_sock_t s);
+/* True when s's connected peer is this host: loopback (127.0.0.0/8, ::1,
+ * ::ffff:127.x), s's own address, or AF_UNIX.  kdb never compresses outbound
+ * messages on a local link (basics/ipc.md:380-387); a getpeername failure
+ * returns true so the caller stays on the safe side when the peer is unknown. */
+bool       ray_sock_is_local(ray_sock_t s);
 /* Block until s is readable (or hung up).  timeout_ms < 0 = no timeout.
  * Returns 1 readable, 0 timed out, -1 error. */
 int        ray_sock_wait_readable(ray_sock_t s, int timeout_ms);

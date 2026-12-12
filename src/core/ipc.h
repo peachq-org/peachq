@@ -191,8 +191,8 @@ ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
  * SYNC request executing on the current connection gets no reply from the
  * dispatcher; RAY_ERR_DOMAIN when none is executing.  ray_ipc_send_deferred:
  * send that owed reply by handle — `msg` may be an error object, which the
- * client raises; RAY_ERR_DOMAIN when the handle is not a live connection or
- * is not expecting a response. */
+ * client raises; RAY_ERR_DOMAIN when the handle is not a live connection,
+ * RAY_ERR_RANGE when it is one not expecting a response. */
 ray_err_t ray_ipc_defer_response(void);
 ray_err_t ray_ipc_send_deferred(int64_t handle, ray_t* msg);
 
@@ -252,5 +252,10 @@ typedef struct {
     bool    inbound;
 } ray_ipc_conn_ident_t;
 bool      ray_ipc_conn_identity(int64_t handle, ray_ipc_conn_ident_t* out);
+
+/* The userid an inbound HTTP request's `.z.ac` accepted (ref/dotz.md:143-146) becomes
+ * the connection's `.z.u`, in the HTTP handler and after an upgrade; false when
+ * handle is not one in its HTTP phase. */
+bool      ray_ipc_set_user(int64_t handle, const char* user, size_t n);
 
 #endif /* RAY_IPC_H */

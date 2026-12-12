@@ -16,6 +16,7 @@
 #include "qlang/q_env.h"       /* q_env_get — `.h.HOME` / `.h.ty`, the `.z.*` handlers */
 #include "qlang/eval/q_eval.h"
 #include "qlang/q_ctx.h"       /* q_ctx_remote_call — a handler runs as a client callback under `\e` */
+#include "core/ipc.h"         /* ray_ipc_current_handle, ray_ipc_set_user — the user `.z.ac` accepts */
 #include "mem/sys.h"
 #include "picohttpparser.h"
 #include <stdlib.h>
@@ -803,8 +804,7 @@ static void zac_send_401(ray_sock_t fd) {
  * `.z.ac` with (target; hdrDict) — target = request-target, leading '/' stripped
  * (header inspection is the documented job; the body is NOT read to feed auth).
  * Return protocol (dotz.md L129-166): 0 -> default 401 (reject); 1 -> proceed
- * (accept; the username -> `.z.u` is DEFERRED — peachq `.z.u` is a computed
- * producer); 2 -> send the custom response VERBATIM; 4 -> basic-auth fallback
+ * (accept; the username becomes the connection's `.z.u`); 2 -> send the custom response VERBATIM; 4 -> basic-auth fallback
  * (caller re-applies the -u/-U policy).  A malformed/error/unknown-status return
  * fails CLOSED (500, no handler).  Never logs the arg or the return payload. */
 enum { ZAC_PROCEED = 0, ZAC_DONE = 1, ZAC_FALLBACK = 2 };
@@ -824,7 +824,9 @@ static int zac_gate(ray_sock_t fd, const char* target, size_t tlen,
     int64_t st; const char* pay; size_t paylen;
     if (r && !RAY_IS_ERR(r) && q_http_zac_parse(r, &st, &pay, &paylen)) {
         switch (st) {
-            case 1: result = ZAC_PROCEED;  break;   /* accept -> reach handler */
+            case 1: result = ZAC_PROCEED;           /* accept -> reach handler */
+                    ray_ipc_set_user(ray_ipc_current_handle(), pay, paylen);
+                    break;
             case 4: result = ZAC_FALLBACK; break;   /* basic-auth fallback */
             case 0: zac_send_401(fd);      break;   /* reject */
             case 2: q_http_send_all(fd, pay, paylen, Q_HTTP_SEND_SECS); break; /* custom */

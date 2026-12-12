@@ -552,7 +552,12 @@ ray_t* q_handles_broadcast(ray_t* handles, ray_t* msg) {
         int64_t fd = atom ? q_type_iatom_val(handles) : q_type_ivec_get(handles, i);
         int     hk = q_handles_kind(fd);
         ids[i] = (hk < 0 || hk == Q_HANDLE_SOCKET) ? ray_ipc_handle_of_fd(fd) : -1;
-        if (ids[i] < 0) { free(ids); return q_err(QE_TYPE); }
+        if (ids[i] < 0) {
+            free(ids);
+            char msg[48];
+            int  m = snprintf(msg, sizeof msg, "%lld is not an ipc handle", (long long)fd);
+            return q_err_from_text(msg, (size_t)m);
+        }
     }
     ray_err_t rc = ray_ipc_send_async_many(ids, n, msg);
     free(ids);
@@ -583,6 +588,11 @@ ray_t* q_handles_deferred(ray_t* y) {
     ray_err_t rc = ray_ipc_send_deferred(id, m);
     if (err) ray_error_free(err);
     if (rc == RAY_OK) return RAY_NULL_OBJ;
+    if (rc == RAY_ERR_RANGE) {   /* kdbx/ref/internal.md:381-386 */
+        char msg[64];
+        int  n = snprintf(msg, sizeof msg, "Handle %lld was not expecting a response msg", (long long)fd);
+        return q_err_from_text(msg, (size_t)n);
+    }
     return q_err(rc == RAY_ERR_DOMAIN ? QE_DOMAIN : rc == RAY_ERR_OOM ? QE_OOM : QE_TYPE);
 }
 

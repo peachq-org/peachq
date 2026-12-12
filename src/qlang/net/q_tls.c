@@ -30,6 +30,8 @@
 #define TLS_RECORD_HANDSHAKE     0x16   /* first byte of every ClientHello (RFC 8446) */
 #define TLS_HANDSHAKE_MS         5000
 #define TLS_CTRL_SET_HOSTNAME    55
+#define TLS_CTRL_SET_MIN_PROTO   123
+#define TLS_CTRL_SET_MAX_PROTO   124
 #define TLS_NAMETYPE_HOST        0
 #define TLS_ERROR_WANT_READ      2
 #define TLS_ERROR_WANT_WRITE     3
@@ -51,6 +53,8 @@ typedef struct {
     int         (*SSL_CTX_load_verify_locations)(void*, const char*, const char*);
     int         (*SSL_CTX_set_default_verify_paths)(void*);
     int         (*SSL_CTX_set_cipher_list)(void*, const char*);
+    int         (*SSL_CTX_set_ciphersuites)(void*, const char*);
+    long        (*SSL_CTX_ctrl)(void*, int, long, void*);
     void*       (*SSL_new)(void*);
     void        (*SSL_free)(void*);
     int         (*SSL_CTX_use_certificate_chain_file)(void*, const char*);
@@ -136,6 +140,7 @@ static int tls_load(void) {
     SYM(A.ssl, SSL_CTX_set_verify);   SYM(A.ssl, SSL_CTX_load_verify_locations);
     SYM(A.ssl, SSL_CTX_set_default_verify_paths);
     SYM(A.ssl, SSL_CTX_set_cipher_list);
+    SYM(A.ssl, SSL_CTX_set_ciphersuites); SYM(A.ssl, SSL_CTX_ctrl);
     SYM(A.ssl, SSL_new);              SYM(A.ssl, SSL_free);
     SYM(A.ssl, SSL_set_fd);           SYM(A.ssl, SSL_connect);
     SYM(A.ssl, SSL_read);             SYM(A.ssl, SSL_write);
@@ -168,18 +173,20 @@ static int tls_load(void) {
     return g_loaded;
 }
 
-/* Re-read per connection; KX_ wins (kb/ssl.md:75). */
+/* Re-read per connection; KX_ wins (kb/ssl.md:75).  -26! shows the first CFG_INFO_N (kdbx/ref/internal.md:316-326). */
 enum { CFG_CERT_FILE, CFG_CA_CERT_FILE, CFG_CA_CERT_PATH, CFG_KEY_FILE,
-       CFG_CIPHER_LIST, CFG_VERIFY_CLIENT, CFG_VERIFY_SERVER, CFG_N };
+       CFG_CIPHER_LIST, CFG_VERIFY_CLIENT, CFG_VERIFY_SERVER, CFG_INFO_N,
+       CFG_CIPHERSUITES = CFG_INFO_N, CFG_MIN_PROTOCOL, CFG_MAX_PROTOCOL, CFG_N };
 
 static const char* const CFG_NAMES[CFG_N] = {
     "SSL_CERT_FILE", "SSL_CA_CERT_FILE", "SSL_CA_CERT_PATH", "SSL_KEY_FILE",
-    "SSL_CIPHER_LIST", "SSL_VERIFY_CLIENT", "SSL_VERIFY_SERVER"
+    "SSL_CIPHER_LIST", "SSL_VERIFY_CLIENT", "SSL_VERIFY_SERVER",
+    "SSL_CIPHERSUITES", "SSL_MINPROTOCOL", "SSL_MAXPROTOCOL"
 };
 static const char* const CFG_DEFAULTS[CFG_N] = {
     /* kb/ssl.md:150,169.  VERIFY_SERVER defaults to HOSTIP, not kdb's YES, for
      * https only (a tcps:// handle takes kdb's YES); -26! reads back this one. */
-    NULL, NULL, NULL, NULL, NULL, "NO", "HOSTIP"
+    NULL, NULL, NULL, NULL, NULL, "NO", "HOSTIP", NULL, NULL, NULL
 };
 
 /* The environment variable that sets k, or NULL when k is at its default. */
@@ -201,6 +208,28 @@ static const char* tls_version_string(void) {
     if (tls_load() != 1) return NULL;
     if (A.OpenSSL_version) return A.OpenSSL_version(TLS_VERSION_STRING);
     if (A.SSLeay_version)  return A.SSLeay_version(TLS_VERSION_STRING);
+    return NULL;
+}
+
+/* The protocol values ssl.md:316-324 lists, in version order: SSLv3 is 0x300, each later one adds 1. */
+static const char* const TLS_PROTOCOLS[] = { "None", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3" };
+
+/* The cipher and protocol settings (ssl.md:213-328) on either side's context: the name of the one rejected, else
+ * NULL.  An unset one leaves OpenSSL's default; an unlisted protocol value is rejected. */
+static const char* ctx_protocol(void* ctx) {
+    const char* v = cfg_get(CFG_CIPHER_LIST);
+    if (v && A.SSL_CTX_set_cipher_list && A.SSL_CTX_set_cipher_list(ctx, v) != 1) return CFG_NAMES[CFG_CIPHER_LIST];
+    v = cfg_get(CFG_CIPHERSUITES);
+    if (v && A.SSL_CTX_set_ciphersuites && A.SSL_CTX_set_ciphersuites(ctx, v) != 1) return CFG_NAMES[CFG_CIPHERSUITES];
+    for (int k = CFG_MIN_PROTOCOL; k <= CFG_MAX_PROTOCOL; k++) {
+        if (!(v = cfg_get(k))) continue;
+        int i = 0, n = (int)(sizeof TLS_PROTOCOLS / sizeof *TLS_PROTOCOLS);
+        while (i < n && strcmp(v, TLS_PROTOCOLS[i]) != 0) i++;
+        if (i == n || !A.SSL_CTX_ctrl ||
+            A.SSL_CTX_ctrl(ctx, k == CFG_MIN_PROTOCOL ? TLS_CTRL_SET_MIN_PROTO : TLS_CTRL_SET_MAX_PROTO,
+                           i ? 0x2FF + i : 0, NULL) != 1)
+            return CFG_NAMES[k];
+    }
     return NULL;
 }
 
@@ -406,10 +435,14 @@ int q_tls_client_start(ray_sock_t fd, const char* host, bool kdb, const char** e
     const char* vs       = kdb && !cfg_var(CFG_VERIFY_SERVER, kx) ? "YES" : cfg_get(CFG_VERIFY_SERVER);
     int         verify   = strcmp(vs, "NO") != 0;
     int         bindname = verify && strcmp(vs, "YES") != 0;
-    const char* ciph     = cfg_get(CFG_CIPHER_LIST);
+    const char* bad      = ctx_protocol(ctx);
 
-    if (ciph && A.SSL_CTX_set_cipher_list &&
-        A.SSL_CTX_set_cipher_list(ctx, ciph) != 1) { note_failure(NULL, "SSL_CIPHER_LIST rejected"); goto fail_ctx; }
+    if (bad) {
+        char stage[48];
+        snprintf(stage, sizeof stage, "%s rejected", bad);
+        note_failure(NULL, stage);
+        goto fail_ctx;
+    }
     if (verify) {
         if (ctx_trust(ctx) != 0) { note_failure(NULL, "no trusted CA certificates could be loaded"); goto fail_ctx; }
         A.SSL_CTX_set_verify(ctx, TLS_VERIFY_PEER, NULL);
@@ -509,8 +542,7 @@ static int hs_begin(ray_sock_t fd, void** state) {
 
     void* ctx = A.SSL_CTX_new(meth);
     if (!ctx) { free(h); return -1; }
-    const char* ciph = cfg_get(CFG_CIPHER_LIST);
-    if (ciph && A.SSL_CTX_set_cipher_list && A.SSL_CTX_set_cipher_list(ctx, ciph) != 1) goto fail_ctx;
+    if (ctx_protocol(ctx)) goto fail_ctx;
     if (A.SSL_CTX_use_certificate_chain_file(ctx, cert) != 1) goto fail_ctx;
     if (A.SSL_CTX_use_PrivateKey_file(ctx, key, TLS_FILETYPE_PEM) != 1) goto fail_ctx;
     if (A.SSL_CTX_check_private_key && A.SSL_CTX_check_private_key(ctx) != 1) goto fail_ctx;
@@ -559,14 +591,14 @@ static int64_t isym(const char* s) {
 }
 
 ray_t* q_tls_info(void) {
-    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, CFG_N + 1);
-    ray_t* vals = ray_sym_vec_new(RAY_SYM_W64, CFG_N + 1);
+    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, CFG_INFO_N + 1);
+    ray_t* vals = ray_sym_vec_new(RAY_SYM_W64, CFG_INFO_N + 1);
     if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) goto oom;
 
     int64_t k = isym("SSLEAY_VERSION"), v = isym(tls_version_string());
     keys = ray_vec_append(keys, &k);
     vals = ray_vec_append(vals, &v);
-    for (int i = 0; i < CFG_N; i++) {
+    for (int i = 0; i < CFG_INFO_N; i++) {
         k = isym(CFG_NAMES[i]); v = isym(cfg_get(i));
         keys = ray_vec_append(keys, &k);
         vals = ray_vec_append(vals, &v);
