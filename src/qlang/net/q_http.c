@@ -16,7 +16,8 @@
 #include "qlang/q_env.h"       /* q_env_get — `.h.HOME` / `.h.ty`, the `.z.*` handlers */
 #include "qlang/eval/q_eval.h"
 #include "qlang/q_ctx.h"       /* q_ctx_remote_call — a handler runs as a client callback under `\e` */
-#include "core/ipc.h"         /* ray_ipc_current_handle, ray_ipc_set_user — the user `.z.ac` accepts */
+#include "qlang/q_builtins.h"  /* q_dotq_atob_fn — Basic credentials */
+#include "core/ipc.h"         /* ray_ipc_current_handle + ray_ipc_set_user (the user `.z.ac` accepts), ray_ipc_authenticate */
 #include "mem/sys.h"
 #include "picohttpparser.h"
 #include <stdlib.h>
@@ -659,10 +660,19 @@ static uint8_t* http_gzip_response(const char* resp, size_t len, size_t* out) {
     return o;
 }
 
+/* Does the handler's response say `Connection: keep-alive` (kdbx http.md § Keep connections alive)? */
+static bool response_keeps_alive(const char* resp, size_t len) {
+    int minor, st; const char* msg; size_t ml, nh = Q_HTTP_MAX_HEADERS;
+    struct phr_header h[Q_HTTP_MAX_HEADERS];
+    if (phr_parse_response(resp, len, &minor, &st, &msg, &ml, h, &nh, 0) <= 0) return false;
+    const struct phr_header* c = q_ws_hdr_find(h, nh, "connection");
+    return c && str_ieq(c->value, c->value_len, "keep-alive");
+}
+
 /* Shared `.z.ph`/`.z.pp`/`.z.pm` dispatch core (ref/dotz.md): call the handler
  * `which` names (the caller has checked it is set) with the built arg, write its
- * returned response string VERBATIM.  Error/non-string -> 500.  Always returns 0
- * (a response was sent).  `method` (NULL for .z.ph/.z.pp) selects the 2- vs
+ * returned response string VERBATIM.  Error/non-string -> 500.  Returns 0
+ * (a response was sent), Q_HTTP_KEEP when that response keeps the connection alive.  `method` (NULL for .z.ph/.z.pp) selects the 2- vs
  * 3-item arg.  `may_gzip` (only the `.z.ph` GET path) enables the `form?`-response
  * gzip when the client offered Accept-Encoding + body >= 2000.  `may_decline`
  * (GET only): a `::` return sends nothing and answers -1 = DECLINE. */
@@ -698,8 +708,9 @@ static int zh_dispatch_call(ray_sock_t fd, const char* method, size_t mlen,
             gz = http_gzip_response(rp, (size_t)rn, &gn);  /* NULL -> send verbatim */
         if (gz) { q_http_send_all(fd, gz, gn, Q_HTTP_SEND_SECS); free(gz); }
         else      q_http_send_all(fd, rp, (size_t)rn, Q_HTTP_SEND_SECS);
+        int keep = response_keeps_alive(rp, (size_t)rn) ? Q_HTTP_KEEP : 0;
         ray_release(r);
-        return 0;
+        return keep;
     } }
     if (may_decline && r == RAY_NULL_OBJ) return -1;
     fprintf(stderr, "http: %s returned %s - sending 500\n", which,
@@ -713,7 +724,7 @@ static int zh_dispatch_call(ray_sock_t fd, const char* method, size_t mlen,
 }
 
 /* `.z.ph` (HTTP GET) — requestText is the request target (leading '/' stripped).
- * 0 handled / -1 no handler set OR the handler declined (`::`). */
+ * -1 no handler set OR the handler declined (`::`), else zh_dispatch_call's answer. */
 static int zph_dispatch(ray_sock_t fd, const char* target, size_t tlen,
                         const struct phr_header* hdrs, size_t nh)
 {
@@ -722,20 +733,22 @@ static int zph_dispatch(ray_sock_t fd, const char* target, size_t tlen,
     return zh_dispatch_call(fd, NULL, 0, target, tlen, hdrs, nh, ".z.ph", true, true);
 }
 
-/* `.z.pp` (HTTP POST) — the request body (read from the socket; the frozen
- * ipc.c accumulator stops at the header terminator) is requestText.  No `.z.pp`
+/* `.z.pp` (HTTP POST) — requestText is the target without its leading '/', a space,
+ * then the body (kdbx http.md:66; the body is read from the socket, as the ipc.c
+ * accumulator stops at the header terminator).  No `.z.pp`
  * set -> 501 (peachq policy; ref/dotz.md pins no default).  Transfer-Encoding on
  * the request -> 400 (chunked request bodies deferred).  Sends a response in
- * every branch. */
-static void zpp_dispatch(ray_sock_t fd, const struct phr_header* hdrs, size_t nh)
+ * every branch; answers zh_dispatch_call's flags. */
+static int zpp_dispatch(ray_sock_t fd, const char* target, size_t tlen,
+                        const struct phr_header* hdrs, size_t nh)
 {
-    if (!q_env_get(ray_sym_intern_runtime(".z.pp", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return; }
+    if (!q_env_get(ray_sym_intern_runtime(".z.pp", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return 0; }
 
     int64_t cl = 0; bool have_cl = false;
     for (size_t i = 0; i < nh; i++) {
         if (!hdrs[i].name) continue;
         if (str_ieq(hdrs[i].name, hdrs[i].name_len, "transfer-encoding")) {
-            q_http_send_simple(fd, 400, "Bad Request"); return;
+            q_http_send_simple(fd, 400, "Bad Request"); return 0;
         }
         if (str_ieq(hdrs[i].name, hdrs[i].name_len, "content-length")) {
             /* strict: leading/trailing OWS only, all-digit body (an embedded
@@ -743,61 +756,70 @@ static void zpp_dispatch(ray_sock_t fd, const struct phr_header* hdrs, size_t nh
             const char* vp = hdrs[i].value; size_t vn = hdrs[i].value_len;
             size_t s = 0; while (s < vn && (vp[s] == ' ' || vp[s] == '\t')) s++;
             size_t e = vn; while (e > s && (vp[e-1] == ' ' || vp[e-1] == '\t')) e--;
-            if (s == e) { q_http_send_simple(fd, 400, "Bad Request"); return; }
+            if (s == e) { q_http_send_simple(fd, 400, "Bad Request"); return 0; }
             int64_t v = 0; bool over = false;
             for (size_t k = s; k < e; k++) {
-                if (vp[k] < '0' || vp[k] > '9') { q_http_send_simple(fd, 400, "Bad Request"); return; }
+                if (vp[k] < '0' || vp[k] > '9') { q_http_send_simple(fd, 400, "Bad Request"); return 0; }
                 v = v * 10 + (vp[k] - '0');
                 if (v > Q_HTTP_MAX_FILE) { over = true; break; }
             }
-            if (over) { q_http_send_simple(fd, 413, "Payload Too Large"); return; }
-            if (have_cl && v != cl) { q_http_send_simple(fd, 400, "Bad Request"); return; }
+            if (over) { q_http_send_simple(fd, 413, "Payload Too Large"); return 0; }
+            if (have_cl && v != cl) { q_http_send_simple(fd, 400, "Bad Request"); return 0; }
             have_cl = true; cl = v;
         }
     }
 
-    uint8_t* body = NULL;
-    if (have_cl && cl > 0) {
-        body = (uint8_t*)ray_sys_alloc((size_t)cl);
-        if (!body) { q_http_send_simple(fd, 500, "Internal Server Error"); return; }
-        if (http_recv_n(fd, body, (size_t)cl) != 0) {
-            ray_sys_free(body);
-            q_http_send_simple(fd, 400, "Bad Request"); return;
-        }
+    if (tlen && target[0] == '/') { target++; tlen--; }
+    size_t n = tlen + 1 + (size_t)cl;
+    char* text = (char*)ray_sys_alloc(n);
+    if (!text) { q_http_send_simple(fd, 500, "Internal Server Error"); return 0; }
+    memcpy(text, target, tlen);
+    text[tlen] = ' ';
+    if (cl > 0 && http_recv_n(fd, (uint8_t*)text + tlen + 1, (size_t)cl) != 0) {
+        ray_sys_free(text);
+        q_http_send_simple(fd, 400, "Bad Request"); return 0;
     }
-    zh_dispatch_call(fd, NULL, 0, body ? (const char*)body : "",
-                     have_cl ? (size_t)cl : 0, hdrs, nh, ".z.pp", false, false);
-    if (body) ray_sys_free(body);
+    int r = zh_dispatch_call(fd, NULL, 0, text, n, hdrs, nh, ".z.pp", false, false);
+    ray_sys_free(text);
+    return r;
 }
 
 /* `.z.pm` (HTTP OPTIONS/PUT/DELETE/PATCH — ref/dotz.md) — 3-item
  * (methodSym; target; hdrDict) arg.  No `.z.pm` set -> 501 (peachq policy;
  * dotz.md pins no default).  requestText = the request-target with leading '/'
  * stripped (`.z.ph` normalization); PUT/PATCH request bodies are not read
- * (deferred — the connection is close-per-response, so unread bytes are dropped
- * on close). */
-static void zpm_dispatch(ray_sock_t fd, const char* method, size_t mlen,
-                         const char* target, size_t tlen,
-                         const struct phr_header* hdrs, size_t nh)
+ * (Drefzd), so q_http_respond closes the connection after one. */
+static int zpm_dispatch(ray_sock_t fd, const char* method, size_t mlen,
+                        const char* target, size_t tlen,
+                        const struct phr_header* hdrs, size_t nh)
 {
-    if (!q_env_get(ray_sym_intern_runtime(".z.pm", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return; }
+    if (!q_env_get(ray_sym_intern_runtime(".z.pm", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return 0; }
     if (tlen && target[0] == '/') { target++; tlen--; }
-    zh_dispatch_call(fd, method, mlen, target, tlen, hdrs, nh, ".z.pm", false, false);
+    return zh_dispatch_call(fd, method, mlen, target, tlen, hdrs, nh, ".z.pm", false, false);
 }
 
-/* Default 401 with a Basic challenge — the `.z.ac` reject arm (dotz.md L137)
- * and the basic-auth-fallback not-permitted case.  Distinct from
- * q_http_send_simple (which the legacy -u/-U listener path keeps unchanged, so
- * an undefined `.z.ac` stays byte-identical). */
-static void zac_send_401(ray_sock_t fd) {
-    static const char body[] = "401 Unauthorized\n";
-    char hdr[192];
-    int hl = snprintf(hdr, sizeof hdr,
-        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"peachq\"\r\n"
-        "Content-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        sizeof body - 1);
-    if (hl > 0 && q_http_send_all(fd, hdr, (size_t)hl, Q_HTTP_SEND_SECS) == 0)
-        q_http_send_all(fd, body, sizeof body - 1, Q_HTTP_SEND_SECS);
+/* The auth rejection (`.z.ac` 0, failed basic auth): the bytes kdbx http.md § Authenticate requests prints. */
+static void send_401(ray_sock_t fd) {
+    static const char r[] = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n"
+                            "WWW-Authenticate: Basic realm=\"\"\r\n\r\n";
+    q_http_send_all(fd, r, sizeof r - 1, Q_HTTP_SEND_SECS);
+}
+
+/* Basic credentials (RFC 7617) through the IPC handshake's check; none, or another scheme's, are the empty
+ * user and password (kdbx http.md § Authenticate requests). */
+static bool basic_auth_ok(const struct phr_header* hdrs, size_t nh, bool auth_required) {
+    const struct phr_header* a = q_ws_hdr_find(hdrs, nh, "authorization");
+    ray_t* creds = NULL;
+    if (a && a->value_len > 6 && str_ieq(a->value, 6, "basic ")) {
+        ray_t* b64 = ray_charv(a->value + 6, (int64_t)a->value_len - 6);
+        creds = q_dotq_atob_fn(b64);
+        ray_release(b64);
+    }
+    if (creds && RAY_IS_ERR(creds)) { ray_error_free(creds); creds = NULL; }
+    bool ok = creds ? ray_ipc_authenticate((const uint8_t*)ray_data(creds), (size_t)q_count(creds), auth_required)
+                    : ray_ipc_authenticate((const uint8_t*)"", 0, auth_required);
+    if (creds) ray_release(creds);
+    return ok;
 }
 
 /* `.z.ac` auth gate (ref/dotz.md); the caller has checked it is set.  Runs
@@ -828,7 +850,7 @@ static int zac_gate(ray_sock_t fd, const char* target, size_t tlen,
                     ray_ipc_set_user(ray_ipc_current_handle(), pay, paylen);
                     break;
             case 4: result = ZAC_FALLBACK; break;   /* basic-auth fallback */
-            case 0: zac_send_401(fd);      break;   /* reject */
+            case 0: send_401(fd);          break;   /* reject */
             case 2: q_http_send_all(fd, pay, paylen, Q_HTTP_SEND_SECS); break; /* custom */
             default:
                 fprintf(stderr, "http: .z.ac returned an unknown status - 500\n");
@@ -847,50 +869,15 @@ static int zac_gate(ray_sock_t fd, const char* target, size_t tlen,
 static int respond_get(ray_sock_t fd, const char* target, size_t tlen, const struct phr_header* hdrs, size_t nh,
                        bool upgrade);
 
-int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
-                   bool auth_required)
-{
-    /* Undefined `.z.ac` on an authed (-u/-U) listener: today's behaviour,
-     * BYTE-IDENTICAL — 401 BEFORE parse (so a malformed authed request stays
-     * 401, not 400).  A defined `.z.ac` owns the auth decision (its gate runs
-     * after parse, below), so the pre-parse 401 is skipped when it is set. */
-    bool ac = q_env_get(ray_sym_intern_runtime(".z.ac", 5)) != NULL;
-    if (!ac && auth_required) {
-        q_http_send_simple(fd, 401, "Unauthorized");
-        return 0;
-    }
+/* Does the request carry a body (RFC 9112 §6.3)? */
+static bool request_has_body(const struct phr_header* hdrs, size_t nh) {
+    const struct phr_header* cl = q_ws_hdr_find(hdrs, nh, "content-length");
+    return q_ws_hdr_find(hdrs, nh, "transfer-encoding") || (cl && !str_ieq(cl->value, cl->value_len, "0"));
+}
 
-    const char* method; const char* target;
-    size_t mlen, tlen, nh = Q_HTTP_MAX_HEADERS;
-    int minor;
-    struct phr_header hdrs[Q_HTTP_MAX_HEADERS];
-    int pret = phr_parse_request((const char*)req, len, &method, &mlen,
-                                 &target, &tlen, &minor, hdrs, &nh, 0);
-    if (pret <= 0) {          /* -1 malformed; -2 still-incomplete after \r\n\r\n */
-        q_http_send_simple(fd, 400, "Bad Request");
-        return 0;
-    }
-
-    /* `.z.ac` GATE — the single auth choke point.  Runs ONCE, after parse and
-     * before EVERY method branch (POST/.z.pm/GET/WS-upgrade/static), so no
-     * request path can reach a handler ahead of it (peachq policy; dotz.md is
-     * silent on ordering + WS).  Accept -> fall through (bypassing the -u/-U
-     * 401); reject/custom/error -> a response was sent; fallback -> re-apply the
-     * listener's basic-auth policy (deferred to today's authed-401). */
-    if (ac) {
-        int g = zac_gate(fd, target, tlen, hdrs, nh);
-        if (g == ZAC_DONE) return 0;
-        if (g == ZAC_FALLBACK && auth_required) {
-            q_http_send_simple(fd, 401, "Unauthorized");
-            return 0;
-        }
-        /* ZAC_PROCEED, or ZAC_FALLBACK on a non-authed listener -> continue. */
-    }
-
-    if (mlen == 4 && memcmp(method, "POST", 4) == 0) {
-        zpp_dispatch(fd, hdrs, nh);   /* `.z.pp` override, else 501 */
-        return 0;
-    }
+/* The methods that read no request body: HEAD, the `.z.pm` methods, GET. */
+static int respond_bodyless(ray_sock_t fd, const char* method, size_t mlen, const char* target, size_t tlen,
+                            const struct phr_header* hdrs, size_t nh) {
     /* HEAD is GET with the body dropped at the send (RFC 7231 §4.3.2): kdb's HEAD is undocumented, and this way
      * every handler right for GET is right for HEAD, `.z.pm` unchanged. */
     if (mlen == 4 && memcmp(method, "HEAD", 4) == 0) {
@@ -907,11 +894,42 @@ int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
                   (mlen == 3 && memcmp(method, "PUT",     3) == 0) ||
                   (mlen == 6 && memcmp(method, "DELETE",  6) == 0) ||
                   (mlen == 5 && memcmp(method, "PATCH",   5) == 0);
-        if (pm) zpm_dispatch(fd, method, mlen, target, tlen, hdrs, nh);
-        else    q_http_send_simple(fd, 501, "Not Implemented");
+        if (pm) return zpm_dispatch(fd, method, mlen, target, tlen, hdrs, nh);
+        q_http_send_simple(fd, 501, "Not Implemented");
         return 0;
     }
     return respond_get(fd, target, tlen, hdrs, nh, true);
+}
+
+int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
+                   bool auth_required)
+{
+    const char* method; const char* target;
+    size_t mlen, tlen, nh = Q_HTTP_MAX_HEADERS;
+    int minor;
+    struct phr_header hdrs[Q_HTTP_MAX_HEADERS];
+    int pret = phr_parse_request((const char*)req, len, &method, &mlen,
+                                 &target, &tlen, &minor, hdrs, &nh, 0);
+    if (pret <= 0) {          /* -1 malformed; -2 still-incomplete after \r\n\r\n */
+        q_http_send_simple(fd, 400, "Bad Request");
+        return 0;
+    }
+
+    /* The auth gate runs ONCE, after parse and before EVERY method branch, so no request path reaches a
+     * handler ahead of it (dotz.md is silent on ordering + WS).  Without `.z.ac`, or when it falls back,
+     * basic auth decides (kdbx http.md § Authenticate requests). */
+    int g = q_env_get(ray_sym_intern_runtime(".z.ac", 5)) ? zac_gate(fd, target, tlen, hdrs, nh) : ZAC_FALLBACK;
+    if (g == ZAC_DONE) return 0;
+    if (g == ZAC_FALLBACK && !basic_auth_ok(hdrs, nh, auth_required)) {
+        send_401(fd);
+        return 0;
+    }
+
+    if (mlen == 4 && memcmp(method, "POST", 4) == 0)
+        return zpp_dispatch(fd, target, tlen, hdrs, nh);   /* `.z.pp` override, else 501 */
+    int r = respond_bodyless(fd, method, mlen, target, tlen, hdrs, nh);
+    /* A body left unread would be parsed as the next request (Drefzd). */
+    return request_has_body(hdrs, nh) ? r & ~Q_HTTP_KEEP : r;
 }
 
 /* The GET surface: a WebSocket upgrade (never for a HEAD), `.z.ph`, else the static tree. */
@@ -929,7 +947,8 @@ static int respond_get(ray_sock_t fd, const char* target, size_t tlen, const str
         }
 
     /* `.z.ph` override owns the whole GET surface (kdb shape); else static. */
-    if (zph_dispatch(fd, target, tlen, hdrs, nh) == 0) return 0;
+    int ph = zph_dispatch(fd, target, tlen, hdrs, nh);
+    if (ph >= 0) return ph;
 
     /* raw target cut at `?`/`#` BEFORE decoding (encoded %3f/%23 stay in path) */
     size_t pl = 0;

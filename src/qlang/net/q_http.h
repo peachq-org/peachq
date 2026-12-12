@@ -62,12 +62,13 @@ void q_http_send_simple(ray_sock_t fd, int code, const char* reason);
  * with q_ws.c's frame writes.  0 ok / -1 failed-or-expired. */
 int q_http_send_all(ray_sock_t fd, const void* buf, size_t len, int secs);
 
-/* Serve one complete request-header block: 401 on authed listeners, `.z.ph`
+/* Serve one complete request-header block: `.z.ac` or basic auth, then `.z.ph`
  * override for GET when set, else the static file server; a GET with
- * `Upgrade: websocket` routes to q_ws_handshake — returns its nonzero flags when the
+ * `Upgrade: websocket` routes to q_ws_handshake — returns its flags when the
  * connection upgraded to WebSocket (101 sent; caller switches protocol),
- * else 0 (response fully handled: file/404/400/426/501...).  Non-GET -> 501;
- * unparseable -> 400.  Never closes fd (the caller owns the socket). */
+ * Q_HTTP_KEEP when the handler's response said `Connection: keep-alive` and no request body went unread, else 0
+ * (response fully handled: file/404/400/426/501...).  Never closes fd (the caller owns the socket). */
+enum { Q_HTTP_KEEP = 4 };
 int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
                    bool auth_required);
 

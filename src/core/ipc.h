@@ -271,5 +271,8 @@ bool      ray_ipc_conn_identity(int64_t handle, ray_ipc_conn_ident_t* out);
  * the connection's `.z.u`, in the HTTP handler and after an upgrade; false when
  * handle is not one in its HTTP phase. */
 bool      ray_ipc_set_user(int64_t handle, const char* user, size_t n);
+/* An HTTP request's "user:password" through the IPC handshake's check (the -u/-U file or secret when
+ * auth_required, then `.z.pw`) on the current connection; on success a named user becomes its `.z.u`. */
+bool      ray_ipc_authenticate(const uint8_t* creds, size_t len, bool auth_required);
 
 #endif /* RAY_IPC_H */

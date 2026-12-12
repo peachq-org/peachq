@@ -644,6 +644,24 @@ static int hook_call_auth(ray_poll_t* poll, int64_t handle,
     return ok;
 }
 
+/* The one credential check, for the IPC handshake and HTTP basic auth: the -u/-U file or secret first, then `.z.pw`. */
+static bool creds_ok(ray_poll_t* poll, int64_t handle, const uint8_t* creds, size_t len,
+                     bool auth_required, const char* secret) {
+    bool ok = !auth_required || (g_auth_file ? validate_creds_file(creds, len) : validate_creds(creds, len, secret));
+    return ok && hook_call_auth(poll, handle, creds, len) != 0;
+}
+
+bool ray_ipc_authenticate(const uint8_t* creds, size_t len, bool auth_required) {
+    static const char no_secret[256];
+    ray_poll_t* poll = ipc_active_poll();
+    int64_t h = ipc_ctx_handle();
+    if (!creds_ok(poll, h, creds, len, auth_required, poll ? poll->auth_secret : no_secret)) return false;
+    const char* user; size_t ulen; const char* pw; size_t plen;
+    cred_split(creds, len, &user, &ulen, &pw, &plen);
+    if (len) ray_ipc_set_user(h, user, ulen);   /* no credentials keeps the connection's user */
+    return true;
+}
+
 /* Apply kdb's outbound compression policy to an already-serialized frame:
  * compress only when this connection qualifies (peer negotiated zip AND the
  * peer is not this host).  q_wire_compress owns the size and under-half
@@ -1079,14 +1097,7 @@ static bool kdb_handshake_complete(ray_poll_t* poll, int64_t handle,
         cd->user_ok  = 1;
     }
 
-    bool ok = true;
-    if (auth_required)
-        ok = g_auth_file ? validate_creds_file(hs, clen) : validate_creds(hs, clen, secret);
-    if (ok) {
-        int hook_ok = hook_call_auth(poll, handle, hs, clen);
-        if (hook_ok == 0) ok = false;
-    }
-    if (!ok) return false;                    /* kdb rejects by closing */
+    if (!creds_ok(poll, handle, hs, clen, auth_required, secret)) return false;   /* kdb rejects by closing */
 
     uint8_t common = cap < KDB_CAPABILITY ? cap : KDB_CAPABILITY;
     if (out_common) *out_common = common;
@@ -1161,9 +1172,9 @@ static ray_t* ipc_read_http(ray_poll_t* poll, ray_selector_t* sel)
         ray_eval_set_restricted(prev_restricted);
         ray_eval_set_blocked(prev_blocked);
         ipc_ctx_set(hprev, hpp);
-        /* nonzero = 101 sent (kb/websockets.md): switch this connection to the WS
-         * frame pump.  Alloc failure after the 101 just closes (plan D13). */
-        if (up && (cd->ws = q_ws_conn_new(Q_WS_SERVER, up & Q_WS_DEFLATE)) != NULL) {
+        /* Q_WS_UPGRADED = 101 sent (kb/websockets.md): switch this connection to the WS
+         * frame pump.  Alloc failure after the 101 just closes. */
+        if ((up & Q_WS_UPGRADED) && (cd->ws = q_ws_conn_new(Q_WS_SERVER, up & Q_WS_DEFLATE)) != NULL) {
             ray_sys_free(cd->http_buf);
             cd->http_buf = NULL; cd->http_len = 0; cd->http_cap = 0;
             cd->phase = RAY_IPC_PHASE_WS;
@@ -1179,8 +1190,13 @@ static ray_t* ipc_read_http(ray_poll_t* poll, ray_selector_t* sel)
             ipc_ctx_set(prev, pp);
             return NULL;
         }
-        ray_poll_deregister(poll, sel->id);   /* Connection: close — one request */
-        return NULL;
+        if (!(up & Q_HTTP_KEEP)) {
+            ray_poll_deregister(poll, sel->id);
+            return NULL;
+        }
+        cd->http_len = 0;
+        cd->user_ok  = 0;   /* each request authenticates afresh */
+        cd->user_sym = -1;
     }
     ray_poll_rx_request(poll, sel, 1);
     return NULL;
