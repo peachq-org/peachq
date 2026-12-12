@@ -931,8 +931,7 @@ int q_ctx_run_load(const char* name, FILE* out, FILE* err) {
  * error suspends on the server's console (the parked event loop is what blocks other requests); 2 dumps the stack
  * to stderr, or into an HTTP caller's response; 0 aborts, an async error still showing its error line (no frames)
  * on the server console (SO 64109959's default-mode `q)'type`).  The client is answered in every mode.  A handler call has no text: the handler is
- * frame [0].  OWNER RULING 2026-08-10: `\d` is restored on success (no client parks a shared server), not after an
- * abort. */
+ * frame [0].  `\d` is restored whether the request succeeds or errors (owner 2026-12-12). */
 ray_t* q_ctx_remote_call(ray_t* fn, ray_t* msg, int kind, char** trace, size_t* tn) {
     int64_t     saved_ctx = q_env_ctx();
     int         mode = q_sys_err_trap_mode();
@@ -968,7 +967,7 @@ ray_t* q_ctx_remote_call(ray_t* fn, ray_t* msg, int kind, char** trace, size_t* 
         else q_dbg_print_trace(stderr, r, mode == 2);
     }
     q_dbg_statement_end(dbg_prev);
-    if (!RAY_IS_ERR(r)) q_env_ctx_set(saved_ctx);
+    q_env_ctx_set(saved_ctx);
     return r;                            /* an error propagates as the -128h answer */
 }
 

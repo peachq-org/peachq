@@ -13,6 +13,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"
 #include "qlang/q_env.h"
+#include "qlang/q_prim.h"     /* q_attr_stamp_trusted — .z.H is s# */
 #include "core/ipc.h"
 #include "lang/env.h"       /* ray_fn_unary — the .pq.c.conns native */
 #include "lang/eval.h"      /* RAY_FN_NONE */
@@ -232,7 +233,7 @@ ray_t* q_conn_table(void) {
     return cols_table(c, names, 17);
 }
 
-/* the socket rows' handles and queued bytes, in one walk: `.z.H ~ key .z.W` holds by construction */
+/* the socket rows' handles, ascending, and queued bytes, in one walk: `.z.H ~ key .z.W` holds by construction */
 static ray_t* sock_cols(ray_t** bytes_out) {
     int64_t n;
     conn_row* rows = conn_rows(&n);
@@ -255,7 +256,7 @@ ray_t* q_conn_zH(void) {
     ray_t* v = NULL;
     ray_t* k = sock_cols(&v);
     if (v) ray_release(v);
-    return k;
+    return q_attr_stamp_trusted(k, 's');   /* sorted since v4.1 2024.07.08 (ref/dotz.md § .z.H) */
 }
 
 ray_t* q_conn_zW(void) {

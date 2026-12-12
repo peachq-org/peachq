@@ -28,7 +28,6 @@
 #define TLS_VERIFY_NEED_CERT     0x02
 #define TLS_FILETYPE_PEM         1
 #define TLS_RECORD_HANDSHAKE     0x16   /* first byte of every ClientHello (RFC 8446) */
-#define TLS_HANDSHAKE_MS         5000
 #define TLS_CTRL_SET_HOSTNAME    55
 #define TLS_CTRL_SET_MIN_PROTO   123
 #define TLS_CTRL_SET_MAX_PROTO   124
@@ -175,7 +174,7 @@ static int tls_load(void) {
     return g_loaded;
 }
 
-/* Re-read per connection; KX_ wins (kb/ssl.md:75).  -26! shows the first CFG_INFO_N (kdbx/ref/internal.md:316-326). */
+/* Read once at startup (kdbx ssl.md:215); KX_ wins (kb/ssl.md:75).  -26! shows the first CFG_INFO_N (kdbx/ref/internal.md:316-326). */
 enum { CFG_CERT_FILE, CFG_CA_CERT_FILE, CFG_CA_CERT_PATH, CFG_KEY_FILE,
        CFG_CIPHER_LIST, CFG_VERIFY_CLIENT, CFG_VERIFY_SERVER, CFG_INFO_N,
        CFG_CIPHERSUITES = CFG_INFO_N, CFG_MIN_PROTOCOL, CFG_MAX_PROTOCOL, CFG_N };
@@ -191,20 +190,31 @@ static const char* const CFG_DEFAULTS[CFG_N] = {
     NULL, NULL, NULL, NULL, NULL, "NO", "HOSTIP", NULL, NULL, NULL
 };
 
-/* The environment variable that sets k, or NULL when k is at its default. */
-static const char* cfg_var(int k, char kx[64]) {
-    snprintf(kx, 64, "KX_%s", CFG_NAMES[k]);
-    const char* v = getenv(kx);
-    if (v && *v) return kx;
-    v = getenv(CFG_NAMES[k]);
-    return v && *v ? CFG_NAMES[k] : NULL;
+static char g_cfg_kx[CFG_N][64];
+static const char* g_cfg_var[CFG_N];   /* the environment variable that set k, NULL at its default */
+static char* g_cfg_val[CFG_N];
+
+void q_tls_cfg_init(void) {
+    for (int k = 0; k < CFG_N; k++) {
+        free(g_cfg_val[k]);
+        g_cfg_val[k] = NULL;
+        g_cfg_var[k] = NULL;
+        snprintf(g_cfg_kx[k], sizeof g_cfg_kx[k], "KX_%s", CFG_NAMES[k]);
+        const char* names[2] = { g_cfg_kx[k], CFG_NAMES[k] };
+        for (int i = 0; i < 2 && !g_cfg_var[k]; i++) {
+            const char* v = getenv(names[i]);
+            size_t n = v ? strlen(v) : 0;
+            if (n && (g_cfg_val[k] = malloc(n + 1))) {
+                memcpy(g_cfg_val[k], v, n + 1);
+                g_cfg_var[k] = names[i];
+            }
+        }
+    }
 }
 
-static const char* cfg_get(int k) {
-    char kx[64];
-    const char* var = cfg_var(k, kx);
-    return var ? getenv(var) : CFG_DEFAULTS[k];
-}
+static const char* cfg_var(int k) { return g_cfg_var[k]; }
+
+static const char* cfg_get(int k) { return g_cfg_var[k] ? g_cfg_val[k] : CFG_DEFAULTS[k]; }
 
 static const char* tls_version_string(void) {
     if (tls_load() != 1) return NULL;
@@ -444,8 +454,7 @@ int q_tls_client_start(ray_sock_t fd, const char* host, bool kdb, const char** e
 
     /* kb/ssl.md:161-169: NO verifies nothing, YES is chain-only, HOSTIP adds
      * host/IP checking.  An unrecognised value takes the strictest reading. */
-    char        kx[64];
-    const char* vs       = kdb && !cfg_var(CFG_VERIFY_SERVER, kx) ? "YES" : cfg_get(CFG_VERIFY_SERVER);
+    const char* vs       = kdb && !cfg_var(CFG_VERIFY_SERVER) ? "YES" : cfg_get(CFG_VERIFY_SERVER);
     int         verify   = strcmp(vs, "NO") != 0;
     int         bindname = verify && strcmp(vs, "YES") != 0;
     const char* bad      = ctx_protocol(ctx);
@@ -481,8 +490,17 @@ int q_tls_client_start(ray_sock_t fd, const char* host, bool kdb, const char** e
         /* Refuse rather than continue when the stack can bind no peer name. */
         if (bindname && set_peer_name(ssl, host) != 0) { note_failure(NULL, "cannot bind the peer name"); goto fail_ssl; }
     }
-    if (A.SSL_set_fd(ssl, (int)fd) != 1 || A.SSL_connect(ssl) != 1 ||
-        (verify && A.SSL_get_verify_result(ssl) != TLS_X509_V_OK)) { note_failure(ssl, "handshake failed"); goto fail_ssl; }
+    /* non-blocking, so a silent server is waited for in interruptible slices, within the caller's timeout if any;
+     * a want-write waits unbounded, as the blocking connect did */
+    int rc = A.SSL_set_fd(ssl, (int)fd) == 1 ? 0 : -1;
+    ray_sock_set_nonblocking(fd);
+    while (rc == 0 && (rc = A.SSL_connect(ssl)) != 1) {
+        int e = A.SSL_get_error(ssl, rc);
+        rc = e == TLS_ERROR_WANT_READ ? ray_sock_wait_recv(fd) : e == TLS_ERROR_WANT_WRITE ? ray_sock_wait_writable(fd, -1) : -1;
+        rc = rc > 0 ? 0 : -1;
+    }
+    ray_sock_set_blocking(fd);
+    if (rc != 1 || (verify && A.SSL_get_verify_result(ssl) != TLS_X509_V_OK)) { note_failure(ssl, "handshake failed"); goto fail_ssl; }
     if (sess_attach(fd, ctx, ssl, true) != 0) { note_failure(NULL, "cannot attach the session"); goto fail_ssl; }
     g_last_error[0] = 0;
     return 0;
@@ -730,9 +748,8 @@ static ray_t* tlsinfo_fn(ray_t* x) {
         if (by && !RAY_IS_ERR(by)) ray_release(by);
         return q_err(QE_LIMIT);
     }
-    char kx[64];
     for (size_t i = 0; i < sizeof OVERRIDES / sizeof *OVERRIDES; i++) {
-        const char* var = cfg_var(OVERRIDES[i], kx);
+        const char* var = cfg_var(OVERRIDES[i]);
         int64_t id = isym(var);
         if (var) by = ray_vec_append(by, &id);
     }

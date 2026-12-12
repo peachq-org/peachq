@@ -25,6 +25,9 @@ void q_dotz_init(int argc, char** argv);
  * time, well after q_dotz_init). */
 ray_t* q_dotz_resolve(int64_t sym_id);
 
+/* The OS login name the process runs under (`.z.u` at the console, a hopen's user when it names none); "" if none. */
+const char* q_dotz_os_user(void);
+
 /* THE list of `.z` names `\x` may expunge (owner ruling 2026-09-12 over basics/syscmds.md \x + ref/dotz.md). */
 bool q_dotz_expungeable(const char* name, size_t len);
 

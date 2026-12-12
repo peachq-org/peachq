@@ -1,7 +1,7 @@
 /* q_tls — TLS client sessions over dlopen'd system OpenSSL (never linked, so a
  * box without libssl still builds and runs).  Sessions hang off the
- * ray_sock_send/ray_sock_recv overlay, and config is re-read from the
- * environment on EVERY connection (KX_SSL_* wins, kb/ssl.md:75). */
+ * ray_sock_send/ray_sock_recv overlay, and config is read from the
+ * environment once, at startup (KX_SSL_* wins, kb/ssl.md:75). */
 #ifndef Q_TLS_H
 #define Q_TLS_H
 
@@ -43,6 +43,7 @@ void q_tls_server_handshake_abort(void** state);
  * 0 = not a ClientHello — `-E 1` speaks plain, `-E 2` refuses — 1 = speak TLS. */
 int q_tls_server_sniff(ray_sock_t fd);
 
+void   q_tls_cfg_init(void);         /* snapshot SSL_* at startup — kdbx ssl.md:215 */
 ray_t* q_tls_info(void);              /* `(-26!)[]`      — basics/internal.md:350 */
 ray_t* q_tls_conn_info(ray_sock_t fd);/* `.z.e`/per-handle — ref/dotz.md:215      */
 void   q_tls_pq_register(void);       /* bind the .pq.c.tlsinfo native (.pq.load_natives) */

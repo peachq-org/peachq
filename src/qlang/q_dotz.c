@@ -243,6 +243,11 @@ static ray_t* z_u(void) {
                         ? id.user_sym : ray_sym_intern_runtime("", 0);
         return ray_sym(s);
     }
+    const char* name = q_dotz_os_user();
+    return ray_sym(ray_sym_intern(name, strlen(name)));
+}
+
+const char* q_dotz_os_user(void) {
     const char* name = NULL;
 #ifndef RAY_OS_WINDOWS
     struct passwd* pw = getpwuid(getuid());
@@ -250,8 +255,8 @@ static ray_t* z_u(void) {
 #endif
     if (!name || !*name) name = getenv("USER");
     if (!name || !*name) name = getenv("LOGNAME");
-    if (!name) name = "";
-    return ray_sym(ray_sym_intern(name, strlen(name)));
+    if (!name || !*name) name = getenv("USERNAME");
+    return name ? name : "";
 }
 
 /* .z.a — IPv4 as a 32-bit int (kdb: `0x0 vs .z.a` yields the octets,

@@ -72,7 +72,7 @@
 #include "qlang/eval/q_eval.h"   /* q_eval_apply_value — q hook firing */
 #include "qlang/q_ctx.h"         /* q_ctx_remote_call — a client callback under `\e` */
 #include "qlang/q_env.h"         /* q_env_get — the `.z.p*` hooks are ordinary globals */
-#include "qlang/q_dotz.h"        /* q_dotz_now_ns — connection open-time stamp */
+#include "qlang/q_dotz.h"        /* q_dotz_now_ns, q_dotz_os_user — open-time stamp, the default hopen user */
 #include "qlang/q_builtins.h"    /* q_md5_fn / q_dotq_sha1_fn — the password file's hashed secrets */
 #include <string.h>
 #include <stdio.h>
@@ -2067,10 +2067,7 @@ static int64_t ipc_connect(const char* host, uint16_t port, const char* user, co
      * up front rather than hand out an integer nothing can resolve. */
     if (!ipc_active_poll()) return -1;
 
-    /* Default the connect/handshake budget to 5s when the caller gives
-     * no explicit timeout, matching the long-standing handshake timeout. */
-    int connect_to = timeout_ms > 0 ? timeout_ms : 5000;
-    ray_sock_t fd = ray_sock_connect(host, port, connect_to);
+    ray_sock_t fd = ray_sock_connect(host, port, timeout_ms);
     if (fd == RAY_INVALID_SOCK) return errno == ETIMEDOUT ? -5 : errno == ENXIO ? -6 : -1;
     if (up && up(fd, host, ctx) != 0) { ray_sock_close(fd); return -8; }
     return ray_ipc_adopt_client(fd, user, password);
@@ -2109,11 +2106,10 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     ray_poll_t* poll = ipc_active_poll();
     if (!poll) { ray_sock_close(fd); return -1; }
 
-    /* kdb handshake: "user:password" + capability byte + NUL; a lone user goes
-     * colon-less, and no credential at all is ":\3\0". */
+    /* kdb handshake: "user:password" + capability byte + NUL; a lone user goes colon-less; no user is the OS login */
+    if (!user) user = q_dotz_os_user();
     char cred[300];
-    int n = snprintf(cred, sizeof(cred) - 2, "%s%s%s", user ? user : "",
-                     password || !user ? ":" : "", password ? password : "");
+    int n = snprintf(cred, sizeof(cred) - 2, "%s%s%s", user, password ? ":" : "", password ? password : "");
     if (n < 0 || n >= (int)sizeof(cred) - 2) { ray_sock_close(fd); return -1; }
     cred[n++] = KDB_CAPABILITY;
     cred[n++] = 0x00;

@@ -15,6 +15,7 @@
 #include "qlang/q_builtins.h"
 #include "qlang/q_registry.h"
 #include "qlang/q_dotz.h"     /* q_dotz_init/destroy — `.z.*` resolver */
+#include "qlang/net/q_tls.h"   /* q_tls_cfg_init — SSL_* read once at startup */
 #include "qlang/eval/q_dbg.h" /* q_dbg_reset — snapshot refs die with the runtime; q_dbg_boot */
 #include "qlang/ops/q_sys.h"      /* q_sys_seed_init / q_sys_ctx_reset */
 #include "qlang/io/q_handles.h"  /* q_handles_init/destroy — the handle registry lifecycle */
@@ -89,6 +90,7 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
          * process-constant argv values once; q_eval resolves them directly
          * (no base name hook — one pipeline, cutover 2026-07-23). */
         q_dotz_init(argc, argv);
+        q_tls_cfg_init();
         q_pq_helpdb_register();  /* `.help.c.loaddb`, bound before help.q can call it */
         q_console_help_register();   /* `.help.c.termsize` — help clips to the live terminal from boot */
         /* the ORDERED core list: q.q before dotq.q (semantic), then .h, .j, and
