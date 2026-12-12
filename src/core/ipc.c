@@ -659,49 +659,55 @@ static ray_t* frame_apply_zip(ray_t* frame, bool zip_ok)
     return z;
 }
 
-/* Write one already-built frame under the connection's zip policy (zip acts
- * on the finished frame, so a frame serialized once can be written to many
- * peers).  Borrows `frame`; 0 on success, -1 on socket failure. */
-static int64_t conn_write_frame(ray_sock_t fd, ray_t* frame, bool zip_ok)
+/* Queue one built frame behind what the connection already holds; any compression happens here, never at drain.
+ * Consumes `frame`; 0, or -1 when there is no memory. */
+static int conn_queue_frame(ray_selector_t* sel, ray_t* frame, bool zip_ok)
 {
-    ray_retain(frame);
     frame = frame_apply_zip(frame, zip_ok);
-    int64_t rc = ray_sock_send(fd, ray_data(frame), (size_t)frame->len);
-    ray_release(frame);
-    return rc < 0 ? -1 : 0;
-}
-
-/* Serialize + send one kdb frame.  0 on success, -1 on serialization or
- * socket failure.  q_wire_serialize emits the COMPLETE frame (8-byte LE
- * header with msgtype + payload); values with no kdb wire form ('nyi:
- * builtin fns, projections, engine handles) fail serialization.  zip_ok
- * enables emit compression per the connection's policy. */
-static int64_t conn_write_msg(ray_sock_t fd, ray_t* msg, uint8_t msgtype,
-                              bool zip_ok)
-{
-    ray_t* frame = q_wire_serialize(msg, msgtype);
-    if (!frame) return -1;
-    if (RAY_IS_ERR(frame)) { ray_error_free(frame); return -1; }
-    int64_t rc = conn_write_frame(fd, frame, zip_ok);
+    int rc = ray_poll_tx_push(sel, frame);
     ray_release(frame);
     return rc;
 }
 
-/* Send a SYNC response.  A result q_wire cannot express must never leave
+/* Serialize + queue one kdb frame: 0, or -1 when the value has no wire form or no memory. */
+static int conn_queue_msg(ray_selector_t* sel, ray_t* msg, uint8_t msgtype, bool zip_ok)
+{
+    ray_t* frame = q_wire_serialize(msg, msgtype);
+    if (!frame) return -1;
+    if (RAY_IS_ERR(frame)) { ray_error_free(frame); return -1; }
+    return conn_queue_frame(sel, frame, zip_ok);
+}
+
+/* The RESP frame for a result.  One q_wire cannot express must never leave
  * the client waiting forever (issue #285): substitute the serialization
- * error itself — errors always wire as -128h + code. */
-static void send_response(ray_sock_t fd, ray_t* result, bool zip_ok)
+ * error itself — errors always wire as -128h + code.  Owned, or NULL. */
+static ray_t* resp_frame(ray_t* result)
 {
     ray_t* frame = q_wire_serialize(result, RAY_IPC_MSG_RESP);
-    if (!frame) return;
-    if (RAY_IS_ERR(frame)) {
+    if (frame && RAY_IS_ERR(frame)) {
         ray_t* sub = frame;                 /* the 'nyi/'type explains why */
         frame = q_wire_serialize(sub, RAY_IPC_MSG_RESP);
         ray_error_free(sub);
-        if (!frame) return;
-        if (RAY_IS_ERR(frame)) { ray_error_free(frame); return; }
+        if (frame && RAY_IS_ERR(frame)) { ray_error_free(frame); return NULL; }
     }
-    frame = frame_apply_zip(frame, zip_ok);
+    return frame;
+}
+
+/* A reply waits behind the asyncs already queued on its handle, and the queue is written as far as the socket
+ * takes it now that the request is complete.  May close the connection (a failed write). */
+static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result, bool zip_ok)
+{
+    ray_t* frame = resp_frame(result);
+    /* out of memory: the caller sees a close, not a wait for ever */
+    if (!frame || conn_queue_frame(sel, frame, zip_ok) < 0) ray_poll_deregister(poll, sel->id);
+    else                                                    ray_poll_tx_drain(poll, sel);
+}
+
+/* The legacy fixture server (ray_ipc_server_t) has no poll and no queue: its replies are written. */
+static void send_response(ray_sock_t fd, ray_t* result)
+{
+    ray_t* frame = resp_frame(result);
+    if (!frame) return;
     ray_sock_send(fd, ray_data(frame), (size_t)frame->len);
     ray_release(frame);
 }
@@ -920,9 +926,12 @@ static ray_t* ipc_read_ws(ray_poll_t* poll, ray_selector_t* sel);
 static ray_t* ipc_read_tls(ray_poll_t* poll, ray_selector_t* sel);
 static void   ipc_on_close(ray_poll_t* poll, ray_selector_t* sel);
 
-/* Wrappers matching ray_io_fn signature for socket recv */
+/* Wrappers matching ray_io_fn signature for socket recv and the queue's send */
 static int64_t ipc_recv_fn(int64_t fd, uint8_t* buf, int64_t len) {
     return ray_sock_recv((ray_sock_t)fd, buf, (size_t)len);
+}
+static int64_t ipc_send_fn(int64_t fd, uint8_t* buf, int64_t len) {
+    return ray_sock_send_some((ray_sock_t)fd, buf, (size_t)len);
 }
 
 /* Reap negotiations that have gone quiet.  Driven by accepts and by other
@@ -1021,6 +1030,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     reg.fd       = (int64_t)new_fd;
     reg.type     = RAY_SEL_SOCKET;
     reg.recv_fn  = tls ? NULL : ipc_recv_fn;
+    reg.send_fn  = ipc_send_fn;
     reg.read_fn  = tls ? ipc_read_tls : ipc_read_handshake;
     reg.close_fn = ipc_on_close;
     reg.data     = cd;
@@ -1409,7 +1419,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             cur = ray_poll_get(poll, id);
             if (cur && cur->data == (void*)cd) {
                 ray_t* e = ray_error("badmsg", NULL);
-                send_response((ray_sock_t)cur->fd, e, conn_zip_ok(cd));
+                queue_response(poll, cur, e, conn_zip_ok(cd));
                 ray_error_free(e);
             }
         }
@@ -1426,7 +1436,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * out inside the request. */
     if (msgtype == RAY_IPC_MSG_SYNC && live) {
         if (cd->defer_seq != seq)
-            send_response((ray_sock_t)cur->fd, result, conn_zip_ok(cd));
+            queue_response(poll, cur, result, conn_zip_ok(cd));
         else if (cd->defer_replied)
             cd->defer_seq = 0;
     }
@@ -1436,9 +1446,17 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     return NULL;
 }
 
+/* A frame deposited for a waiter that never consumed it would otherwise leak. */
+static void sync_drop_resp(ray_ipc_conn_data_t* cd)
+{
+    if (!cd->sync_resp) return;
+    if (RAY_IS_ERR(cd->sync_resp)) ray_error_free(cd->sync_resp);
+    else if (cd->sync_resp != RAY_NULL_OBJ) ray_release(cd->sync_resp);
+    cd->sync_resp = NULL;
+}
+
 static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
 {
-    (void)poll;
     bool conn = sel->data != NULL;
     /* Fire `.z.pc` BEFORE tearing the per-conn state down so a
      * hook reading `.ipc.handle` still sees this connection's id, and
@@ -1452,6 +1470,9 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
      *   - !local_close: this side's own q `hclose` fires none (ref/dotz.md:611). */
     if (sel->data) {
         ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        /* this side's hclose drops what is unsent (kdbx/ref/hopen.md:163); any other close writes what the socket
+         * takes without blocking — a reply to a peer that half-closed after its request, a WebSocket close frame */
+        if (!cd->local_close && sel->tx.head) ray_poll_tx_write(sel);
         if (!cd->local_close && (cd->phase == RAY_IPC_PHASE_HEADER ||
                                  cd->phase == RAY_IPC_PHASE_PAYLOAD)) {
             /* closed BEFORE the hook runs: gone from `.z.W`, `.z.w` is 0i
@@ -1471,13 +1492,7 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
             q_ws_conn_free((q_ws_conn_t*)cd->ws);
             cd->ws = NULL;
         }
-        /* A RESP deposited for a sync wait that never consumed it
-         * (connection died mid-round-trip) would otherwise leak. */
-        if (cd->sync_resp) {
-            if (RAY_IS_ERR(cd->sync_resp)) ray_error_free(cd->sync_resp);
-            else if (cd->sync_resp != RAY_NULL_OBJ) ray_release(cd->sync_resp);
-            cd->sync_resp = NULL;
-        }
+        sync_drop_resp(cd);     /* the connection died mid-round-trip */
         /* A negotiation abandoned mid-flight still owns an SSL/ctx pair; a
          * COMPLETED session is the overlay's and ray_sock_close frees that. */
         q_tls_server_handshake_abort(&cd->tls_hs);
@@ -1654,7 +1669,7 @@ static void conn_on_payload(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
     if (rc != 0) { conn_close(srv, c); return; }   /* protocol corruption */
 
     if (c->msgtype == RAY_IPC_MSG_SYNC)
-        send_response(c->fd, result, false);   /* legacy path: no emit compression (see conn_on_handshake) */
+        send_response(c->fd, result);   /* legacy path: no emit compression (see conn_on_handshake) */
     if (RAY_IS_ERR(result)) ray_error_free(result);
     else if (result != RAY_NULL_OBJ) ray_release(result);
 
@@ -1950,6 +1965,8 @@ int64_t ray_ipc_conn_list(ray_ipc_conn_info_t* out, int64_t cap)
             out[n].user_sym  = conn_user_sym(cd);
             out[n].peer_addr = cd->peer_addr;
             out[n].is_unix   = cd->peer_unix != 0;
+            out[n].queued_msgs  = sel->tx.msgs;
+            out[n].queued_bytes = sel->tx.bytes;
         }
         n++;
     }
@@ -2164,6 +2181,7 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     reg.fd       = (int64_t)fd;
     reg.type     = RAY_SEL_SOCKET;
     reg.recv_fn  = ipc_recv_fn;
+    reg.send_fn  = ipc_send_fn;
     reg.read_fn  = ipc_read_header;
     reg.close_fn = ipc_on_close;
     reg.data     = cd;
@@ -2212,6 +2230,7 @@ int64_t ray_ws_client_register(ray_sock_t fd, void* ws_conn)
     reg.fd       = (int64_t)fd;
     reg.type     = RAY_SEL_SOCKET;
     reg.recv_fn  = ipc_recv_fn;
+    reg.send_fn  = ipc_send_fn;
     reg.read_fn  = ipc_read_ws;
     reg.close_fn = ipc_on_close;
     reg.data     = cd;
@@ -2247,6 +2266,7 @@ int64_t ray_ipc_serve_link(ray_sock_t fd)
     reg.fd       = (int64_t)fd;
     reg.type     = RAY_SEL_SOCKET;
     reg.recv_fn  = ipc_recv_fn;
+    reg.send_fn  = ipc_send_fn;
     reg.read_fn  = ipc_read_handshake;
     reg.close_fn = ipc_on_link_close;
     reg.data     = cd;
@@ -2273,8 +2293,8 @@ static void ipc_close(int64_t handle, bool local)
 void ray_ipc_close(int64_t handle)       { ipc_close(handle, false); }
 void ray_ipc_close_local(int64_t handle) { ipc_close(handle, true); }
 
-/* Pumps this conn until its waiter's frame is deposited: the RESP, or with
- * `async` the next ASYNC frame. */
+/* Writes this conn's queue and pumps it until its waiter's frame is deposited:
+ * the RESP, or with `async` the next ASYNC frame. */
 static ray_t* sync_wait(ray_poll_t* poll, ray_selector_t* sel, bool async)
 {
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
@@ -2292,11 +2312,16 @@ static ray_t* sync_wait(ray_poll_t* poll, ray_selector_t* sel, bool async)
          * The data-pointer compare also guards against this id being
          * reused by a NEW connection opened inside a dispatched eval:
          * that conn's state must not be mistaken for ours. */
-        int rc = conn_pump(poll, id);
+        if (sel->tx.head && ray_poll_tx_drain(poll, sel) < 0)
+            return ray_error("io", "connection closed");
+        /* a waiter's frame deposited while this handle's queue is still going out is kept until the queue is
+         * empty, and nothing more is read meanwhile: the wait writes h's queue whole
+         * (kdbx/how_to/io_and_communication/async.md § The main event loop) */
+        int rc = cd->sync_ready ? 0 : conn_pump(poll, id);
         sel = ray_poll_get(poll, id);
         if (!sel || sel->data != (void*)cd)
             return ray_error("io", "connection closed");
-        if (cd->sync_ready) {
+        if (cd->sync_ready && !sel->tx.head) {
             ray_t* result = cd->sync_resp;
             bool   badmsg = cd->sync_badmsg;
             cd->sync_resp    = NULL;
@@ -2318,22 +2343,20 @@ static ray_t* sync_wait(ray_poll_t* poll, ray_selector_t* sel, bool async)
         }
         /* a SIGINT stops the wait ('stop, as for any running statement); a sync answer still owed is dropped
          * when it comes, so the handle's next round trip reads its own — `h[]` is owed nothing */
-        int w = ray_sock_wait_readable((ray_sock_t)sel->fd, 100);
-        if (w < 0) {
+        int w = cd->sync_ready ? ray_sock_wait_writable((ray_sock_t)sel->fd, 100)
+                               : ray_sock_wait_io((ray_sock_t)sel->fd, sel->tx.head && !sel->tx.want_read, 100);
+        if (w < 0 || (w == 0 && ray_interrupted())) {
+            if (w == 0 && !cd->sync_async && !cd->sync_ready) cd->sync_owed++;
             cd->sync_waiting = false;
             cd->sync_async   = false;
-            return ray_error("io", "ipc recv failed");
-        }
-        if (w == 0 && ray_interrupted()) {
-            cd->sync_waiting = false;
-            if (!cd->sync_async) cd->sync_owed++;
-            cd->sync_async   = false;
-            return ray_error("stop", "interrupted");
+            sync_drop_resp(cd);
+            return w < 0 ? ray_error("io", "ipc recv failed") : ray_error("stop", "interrupted");
         }
     }
 }
 
-/* Sync round-trip on any connection handle.  Writes a SYNC frame, then
+/* Sync round-trip on any connection handle.  Queues a SYNC frame behind
+ * what the handle already holds, writes the queue out, then
  * pumps this connection's rx machinery until the matching RESP frame is
  * deposited — dispatching (not swallowing) any frames that arrive in
  * between: a pushed ASYNC gets evaluated, a nested SYNC request from
@@ -2369,8 +2392,7 @@ static ray_t* sync_send(int64_t handle, ray_t* msg)
         return ray_error("io", "nested sync send on busy handle");
     }
 
-    if (conn_write_msg((ray_sock_t)sel->fd, msg, RAY_IPC_MSG_SYNC,
-                       conn_zip_ok(cd)) < 0) {
+    if (conn_queue_msg(sel, msg, RAY_IPC_MSG_SYNC, conn_zip_ok(cd)) < 0) {
         if (owned) ray_release(msg);
         return ray_error("io", "ipc send failed");
     }
@@ -2379,7 +2401,7 @@ static ray_t* sync_send(int64_t handle, ray_t* msg)
     return sync_wait(poll, sel, false);
 }
 
-/* `h[]` (basics/ipc.md:294-300): writes nothing, and waits on the same pump
+/* `h[]` (basics/ipc.md:294-300): sends nothing of its own, and waits on the same pump
  * as sync_send for the next ASYNC frame from this peer, which it answers
  * instead of evaluating.  A SYNC request arriving meanwhile is served. */
 ray_t* ray_ipc_recv_async(int64_t handle)
@@ -2400,6 +2422,36 @@ ray_t* ray_ipc_send(int64_t handle, ray_t* msg)
     return sync_send(handle, msg);
 }
 
+ray_t* ray_ipc_flush(int64_t handle)
+{
+    ray_poll_t* poll;
+    if (!conn_resolve(&poll, handle)) return ray_error("io", "connection closed");
+    for (;;) {
+        ray_selector_t* sel = ray_poll_get(poll, handle);
+        int rc = sel ? ray_poll_tx_drain(poll, sel) : -1;
+        if (rc < 0) return ray_error("io", "connection closed");
+        if (rc == 0) return RAY_NULL_OBJ;
+        int w = sel->tx.want_read ? ray_sock_wait_readable((ray_sock_t)sel->fd, 100)
+                                  : ray_sock_wait_writable((ray_sock_t)sel->fd, 100);
+        if (w < 0) return ray_error("io", "ipc send failed");
+        if (w == 0 && ray_interrupted()) return ray_error("stop", "interrupted");
+    }
+}
+
+void ray_ipc_drain_all(void)
+{
+    ray_poll_t* poll = ipc_active_poll();
+    for (uint32_t i = 0; poll && i < poll->n_sels; i++)
+        if (poll->sels[i] && poll->sels[i]->tx.head) ray_poll_tx_write(poll->sels[i]);
+}
+
+int ray_ipc_queue_raw(ray_sock_t fd, ray_t* frame)
+{
+    int64_t id = ray_ipc_handle_of_fd((int64_t)fd);
+    ray_selector_t* sel = id < 0 ? NULL : conn_resolve(NULL, id);
+    return sel ? ray_poll_tx_push(sel, frame) : 1;
+}
+
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
 {
     bool owned = false;
@@ -2414,37 +2466,27 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
         owned = true;
     }
     ray_selector_t* sel = conn_resolve(NULL, handle);
-    /* conn_write_msg (and its cd deref) run only when sel is non-NULL —
-     * the `!sel ||` short-circuit guards the data pointer.  A WS-marked
-     * handle FRAMES the payload (text/binary, q_ws.c) instead of writing
+    /* A WS-marked handle FRAMES the payload (text/binary, q_ws.c) instead of queueing
      * kdb-IPC bytes — the `neg[h] msg` reply path (ref/dotz.md §.z.ws). */
     ray_err_t rc;
     if (sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS)
         rc = q_ws_send((q_ws_conn_t*)((ray_ipc_conn_data_t*)sel->data)->ws,
                        (ray_sock_t)sel->fd, msg) == 0 ? RAY_OK : RAY_ERR_IO;
     else
-        rc = (!sel || conn_write_msg((ray_sock_t)sel->fd, msg,
-                                     RAY_IPC_MSG_ASYNC,
+        rc = (!sel || conn_queue_msg(sel, msg, RAY_IPC_MSG_ASYNC,
                                      conn_zip_ok((ray_ipc_conn_data_t*)sel->data)) < 0)
              ? RAY_ERR_IO : RAY_OK;
     if (owned) ray_release(msg);
     return rc;
 }
 
-/* `-25!(handles;msg)` (basics/internal.md): one async frame, written to
- * every handle.  Every handle is checked and the frame built BEFORE the
- * first write, which is what makes "no messages will have been sent" on
- * failure true.  A WS handle needs its own framing (q_ws.c), so it is
- * refused rather than half-served.  RAY_ERR_TYPE for a bad handle, the
- * serializer's own code for a value with no wire form, RAY_ERR_IO for a
- * socket failure mid-list. */
+/* `-25!(handles;msg)` (kdbx/ref/internal.md:284-286).  Every handle is checked, and the kdb frame serialized,
+ * BEFORE anything is queued, which is what makes "no messages will have been sent" on failure true.  The kdb
+ * handles share that one frame (and one compressed copy of it); a WS handle gets its own framing (q_ws.c).
+ * RAY_ERR_TYPE for a bad handle or a message a WS handle cannot carry, the serializer's own code for a value with
+ * no wire form, RAY_ERR_OOM when a queue node cannot be allocated. */
 ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
 {
-    for (int64_t i = 0; i < n; i++) {
-        ray_selector_t* sel = conn_resolve(NULL, handles[i]);
-        if (!sel || ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS)
-            return RAY_ERR_TYPE;
-    }
     bool owned = false;
     if (ray_is_lazy(msg)) {
         ray_retain(msg);
@@ -2456,22 +2498,35 @@ ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
         }
         owned = true;
     }
-    ray_t* frame = q_wire_serialize(msg, RAY_IPC_MSG_ASYNC);
-    if (owned) ray_release(msg);
-    if (!frame) return RAY_ERR_OOM;
-    if (RAY_IS_ERR(frame)) {
-        ray_err_t code = ray_err_from_obj(frame);
-        ray_error_free(frame);
-        return code;
-    }
     ray_err_t rc = RAY_OK;
+    bool kdb = false;
     for (int64_t i = 0; i < n && rc == RAY_OK; i++) {
         ray_selector_t* sel = conn_resolve(NULL, handles[i]);
-        if (!sel || conn_write_frame((ray_sock_t)sel->fd, frame,
-                                     conn_zip_ok((ray_ipc_conn_data_t*)sel->data)) < 0)
-            rc = RAY_ERR_IO;
+        bool ws = sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS;
+        if (!sel || (ws && !q_ws_sendable(msg))) rc = RAY_ERR_TYPE;
+        kdb |= !ws;
     }
-    ray_release(frame);
+    ray_t* frame = (rc == RAY_OK && kdb) ? q_wire_serialize(msg, RAY_IPC_MSG_ASYNC) : NULL;
+    if (rc == RAY_OK && kdb && !frame) rc = RAY_ERR_OOM;
+    if (frame && RAY_IS_ERR(frame)) {
+        rc = ray_err_from_obj(frame);
+        ray_error_free(frame);
+        frame = NULL;
+    }
+    ray_t* zipped = NULL;
+    for (int64_t i = 0; i < n && rc == RAY_OK; i++) {
+        ray_selector_t* sel = conn_resolve(NULL, handles[i]);
+        ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        if (cd->phase == RAY_IPC_PHASE_WS) {
+            if (q_ws_send((q_ws_conn_t*)cd->ws, (ray_sock_t)sel->fd, msg) != 0) rc = RAY_ERR_OOM;
+            continue;
+        }
+        if (conn_zip_ok(cd) && !zipped) { ray_retain(frame); zipped = frame_apply_zip(frame, true); }
+        if (ray_poll_tx_push(sel, conn_zip_ok(cd) ? zipped : frame) < 0) rc = RAY_ERR_OOM;
+    }
+    if (zipped) ray_release(zipped);
+    if (frame) ray_release(frame);
+    if (owned) ray_release(msg);
     return rc;
 }
 
@@ -2504,7 +2559,8 @@ ray_err_t ray_ipc_defer_response(void)
  * one not expecting a response. */
 ray_err_t ray_ipc_send_deferred(int64_t handle, ray_t* msg)
 {
-    ray_selector_t* sel = conn_resolve(NULL, handle);
+    ray_poll_t* poll;
+    ray_selector_t* sel = conn_resolve(&poll, handle);
     if (!sel) return RAY_ERR_DOMAIN;
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     if (cd->phase == RAY_IPC_PHASE_WS || !cd->defer_seq || cd->defer_replied)
@@ -2520,9 +2576,9 @@ ray_err_t ray_ipc_send_deferred(int64_t handle, ray_t* msg)
         }
         owned = true;
     }
-    send_response((ray_sock_t)sel->fd, msg, conn_zip_ok(cd));
-    if (owned) ray_release(msg);
     cd->defer_replied = true;   /* the frame clears defer_seq at its end; a stale one yields to the next defer */
+    queue_response(poll, sel, msg, conn_zip_ok(cd));
+    if (owned) ray_release(msg);
     return RAY_OK;
 }
 

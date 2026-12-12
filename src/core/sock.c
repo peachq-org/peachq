@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <limits.h>
 
 #ifdef RAY_OS_WINDOWS
   #define WIN32_LEAN_AND_MEAN
@@ -463,30 +464,35 @@ int64_t ray_sock_send(ray_sock_t s, const void* buf, size_t len)
     return ov ? ov->send(ov->ctx, buf, len) : ray_sock_send_plain(s, buf, len);
 }
 
+static int64_t sock_send_once(ray_sock_t s, const void* buf, size_t len)
+{
+    for (;;) {
+#ifdef RAY_OS_WINDOWS
+        int n = send(s, (const char*)buf, (int)(len > INT_MAX ? INT_MAX : len), 0);
+#else
+        ssize_t n = send(s, buf, len, MSG_NOSIGNAL);
+#endif
+        if (n >= 0) return (int64_t)n;
+        if (sock_errno() != EINTR) return -1;
+    }
+}
+
+int64_t ray_sock_send_some(ray_sock_t s, const void* buf, size_t len)
+{
+    ray_sock_io_t* ov = io_find(s);
+    return ov ? ov->send_some(ov->ctx, buf, len) : sock_send_once(s, buf, len);
+}
+
 int64_t ray_sock_send_plain(ray_sock_t s, const void* buf, size_t len)
 {
     const uint8_t* p   = (const uint8_t*)buf;
     size_t         rem = len;
     while (rem > 0) {
-#ifdef RAY_OS_WINDOWS
-        int n = send(s, (const char*)p, (int)rem, 0);
-#else
-        ssize_t n = send(s, p, rem, MSG_NOSIGNAL);
-#endif
+        int64_t n = sock_send_once(s, p, rem);
         if (n < 0) {
-            int e = sock_errno();
-            if (e == EINTR) continue;
-            if (e == EAGAIN || e == EWOULDBLOCK) {
-                /* Wait for write-readiness before retry */
-                struct pollfd pfd = { .fd = s, .events = POLLOUT };
-#ifdef RAY_OS_WINDOWS
-                WSAPoll(&pfd, 1, -1);
-#else
-                poll(&pfd, 1, -1);
-#endif
-                continue;
-            }
-            return -1;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+            ray_sock_wait_writable(s, -1);
+            continue;
         }
         p   += n;
         rem -= (size_t)n;
@@ -596,6 +602,10 @@ int ray_sock_wait_recv(ray_sock_t s)
 
 int ray_sock_wait_readable(ray_sock_t s, int timeout_ms) { return sock_wait(s, POLLIN,  timeout_ms); }
 int ray_sock_wait_writable(ray_sock_t s, int timeout_ms) { return sock_wait(s, POLLOUT, timeout_ms); }
+int ray_sock_wait_io(ray_sock_t s, bool want_write, int timeout_ms)
+{
+    return sock_wait(s, (short)(want_write ? POLLIN | POLLOUT : POLLIN), timeout_ms);
+}
 
 int64_t ray_sock_peek(ray_sock_t s, void* buf, size_t len)
 {

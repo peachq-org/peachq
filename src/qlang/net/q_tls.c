@@ -33,6 +33,8 @@
 #define TLS_CTRL_SET_MIN_PROTO   123
 #define TLS_CTRL_SET_MAX_PROTO   124
 #define TLS_NAMETYPE_HOST        0
+#define TLS_CTRL_MODE            33    /* SSL_set_mode is SSL_ctrl(ssl, SSL_CTRL_MODE, mode, NULL) */
+#define TLS_MODE_PARTIAL_WRITE   0x3   /* ENABLE_PARTIAL_WRITE | ACCEPT_MOVING_WRITE_BUFFER */
 #define TLS_ERROR_WANT_READ      2
 #define TLS_ERROR_WANT_WRITE     3
 #define TLS_ERROR_ZERO_RETURN    6
@@ -237,6 +239,18 @@ typedef struct { void* ctx; void* ssl; ray_sock_t fd; bool client; } tls_sess_t;
 
 static void note_failure(void* ssl, const char* stage);
 
+/* The outbound queue's write: one SSL_write, partial by mode (set at attach).  A write that must read first (a
+ * renegotiation) waits for READ readiness, never write readiness, or the drain would spin. */
+static int64_t sess_send_some(void* p, const void* buf, size_t len) {
+    tls_sess_t* s = (tls_sess_t*)p;
+    int n = A.SSL_write(s->ssl, buf, len > 0x7fffffff ? 0x7fffffff : (int)len);
+    if (n > 0) return n;
+    int e = A.SSL_get_error(s->ssl, n);
+    if (e == TLS_ERROR_WANT_READ) return RAY_SOCK_WANT_READ;
+    errno = e == TLS_ERROR_WANT_WRITE ? EAGAIN : EIO;
+    return -1;
+}
+
 /* An accepted server connection is NON-BLOCKING (it lives on the poll), so both
  * retries below are live; renegotiation is why a write can want a read.  Each
  * wait is bounded by what is LEFT of the caller's deadline, never by a fresh
@@ -249,19 +263,17 @@ static int64_t sess_send(void* p, const void* buf, size_t len) {
     int     bound    = ray_sock_io_timeout(s->fd);
     int64_t deadline = bound > 0 ? ray_time_now_ms() + bound : 0;
     while (rem > 0) {
-        int chunk = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
-        int n = A.SSL_write(s->ssl, q, chunk);
+        int64_t n = sess_send_some(p, q, rem);
         if (n > 0) { q += n; rem -= (size_t)n; continue; }
-        int e = A.SSL_get_error(s->ssl, n);
-        if (e != TLS_ERROR_WANT_WRITE && e != TLS_ERROR_WANT_READ) return -1;
+        if (n != RAY_SOCK_WANT_READ && errno != EAGAIN) return -1;
         int wait = -1;
         if (deadline) {
             int64_t left = deadline - ray_time_now_ms();
             if (left <= 0) return -1;
             wait = left > INT_MAX ? INT_MAX : (int)left;
         }
-        int rr = (e == TLS_ERROR_WANT_WRITE) ? ray_sock_wait_writable(s->fd, wait)
-                                             : ray_sock_wait_readable(s->fd, wait);
+        int rr = (n == RAY_SOCK_WANT_READ) ? ray_sock_wait_readable(s->fd, wait)
+                                           : ray_sock_wait_writable(s->fd, wait);
         if (rr <= 0) return -1;
     }
     return (int64_t)len;
@@ -381,7 +393,8 @@ static int sess_attach(ray_sock_t fd, void* ctx, void* ssl, bool client) {
     tls_sess_t* s = (tls_sess_t*)calloc(1, sizeof *s);
     if (!s) return -1;
     s->ctx = ctx; s->ssl = ssl; s->fd = fd; s->client = client;
-    ray_sock_io_t io = { s, sess_send, sess_recv, sess_close, sess_pending, 0 };
+    if (A.SSL_ctrl) A.SSL_ctrl(ssl, TLS_CTRL_MODE, TLS_MODE_PARTIAL_WRITE, NULL);
+    ray_sock_io_t io = { s, sess_send, sess_recv, sess_close, sess_pending, 0, sess_send_some };
     if (ray_sock_io_attach(fd, &io) != 0) { free(s); return -1; }
     return 0;
 }

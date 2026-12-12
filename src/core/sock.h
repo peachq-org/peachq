@@ -63,6 +63,10 @@ void       ray_sock_shutdown_send(ray_sock_t s);
 ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms);
 int64_t    ray_sock_send(ray_sock_t s, const void* buf, size_t len);
 int64_t    ray_sock_recv(ray_sock_t s, void* buf, size_t len);
+/* One attempt on a non-blocking socket, for the outbound queue: bytes written, -1 with errno EAGAIN when it would
+ * block, RAY_SOCK_WANT_READ when an overlay must read before it can write (a TLS renegotiation). */
+#define RAY_SOCK_WANT_READ (-2)
+int64_t    ray_sock_send_some(ray_sock_t s, const void* buf, size_t len);
 /* ray_sock_send / ray_sock_recv without the overlay: the plain socket, callable from any thread. */
 int64_t    ray_sock_send_plain(ray_sock_t s, const void* buf, size_t len);
 int64_t    ray_sock_recv_plain(ray_sock_t s, void* buf, size_t len);
@@ -84,6 +88,7 @@ typedef struct ray_sock_io_s {
      * path it replaced was bounded, which is a bounded-send policy silently
      * deleted by attaching TLS. */
     int     timeout_ms;
+    int64_t (*send_some)(void* ctx, const void* buf, size_t len);   /* ray_sock_send_some's contract */
 } ray_sock_io_t;
 
 int    ray_sock_io_attach(ray_sock_t s, const ray_sock_io_t* io);  /* 0 / -1 full */
@@ -103,6 +108,7 @@ bool       ray_sock_is_local(ray_sock_t s);
  * Returns 1 readable, 0 timed out, -1 error. */
 int        ray_sock_wait_readable(ray_sock_t s, int timeout_ms);
 int        ray_sock_wait_writable(ray_sock_t s, int timeout_ms);   /* same contract */
+int        ray_sock_wait_io(ray_sock_t s, bool want_write, int timeout_ms);   /* readable, or writable too */
 /* Wait for s to be readable within its SO_RCVTIMEO (0 = no bound), seeing the interrupt every slice: 1 readable,
  * 0 timed out (errno ETIMEDOUT), -1 error or interrupted (errno EINTR). */
 int        ray_sock_wait_recv(ray_sock_t s);

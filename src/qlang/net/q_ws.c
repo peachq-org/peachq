@@ -10,6 +10,7 @@
 #include "qlang/net/q_ws.h"
 #include "qlang/q_prim.h"
 #include "qlang/net/q_http.h"      /* q_http_send_all — bounded sends */
+#include "core/ipc.h"              /* ray_ipc_queue_raw — a handle's frames ride its queue */
 #include "qlang/q_env.h"       /* q_env_get — the `.z.ws`/`.z.wo`/`.z.wc` handlers */
 #include "qlang/q_builtins.h"  /* q_dotq_sha1_fn / q_dotq_btoa_fn — accept key */
 #include "qlang/q_console.h"   /* q_console_door — handler output is the server console's */
@@ -147,34 +148,29 @@ bool q_ws_utf8_ok(const uint8_t* p, size_t n) {
 
 /* ---- frame sends (server frames unmasked; bounded deadlines) ---- */
 
-/* Emit one frame.  mask != 0 (client role) masks the payload with a fresh key
- * (RFC §5.3): the masked payload is built and the header keyed BEFORE any bytes
- * leave, so an allocation failure can never ship a truncated/dangling frame. */
+/* Emit one frame: header and payload in one buffer, queued behind what the handle already holds (core/ipc.h), so
+ * a pong never lands inside a half-written data frame.  mask != 0 (client role) masks the payload with a fresh key
+ * (RFC §5.3).  A socket the poll does not hold (the C unit's socketpair) is written within secs. */
 static int ws_frame_send(ray_sock_t fd, int opcode, const void* payload,
                          size_t n, int secs, int mask) {
     uint8_t hdr[14];
     size_t  hl = q_ws_hdr_encode(hdr, 1, opcode, n);
-    uint8_t  stackbuf[256];
-    uint8_t* mp = NULL;
-    uint8_t  key[4];
     if (mask) {
         uint32_t k = ws_mask_next();
-        key[0] = (uint8_t)(k >> 24); key[1] = (uint8_t)(k >> 16);
-        key[2] = (uint8_t)(k >> 8);  key[3] = (uint8_t)k;
         hdr[1] |= 0x80;                       /* set the mask bit */
-        memcpy(hdr + hl, key, 4);
-        hl += 4;
-        if (n) {                              /* mask a private copy up-front */
-            mp = n <= sizeof stackbuf ? stackbuf : (uint8_t*)ray_sys_alloc(n);
-            if (!mp) return -1;
-            memcpy(mp, payload, n);
-            q_ws_mask_apply(mp, n, key, 0);
-        }
+        hdr[hl++] = (uint8_t)(k >> 24); hdr[hl++] = (uint8_t)(k >> 16);
+        hdr[hl++] = (uint8_t)(k >> 8);  hdr[hl++] = (uint8_t)k;
     }
-    int rc = q_http_send_all(fd, hdr, hl, secs);
-    if (rc == 0 && n)
-        rc = q_http_send_all(fd, mask ? (const void*)mp : payload, n, secs);
-    if (mp && mp != stackbuf) ray_sys_free(mp);
+    ray_t* frame = ray_vec_new(RAY_BYTE_ONLY, (int64_t)(hl + n));
+    if (!frame || RAY_IS_ERR(frame)) { if (frame) ray_error_free(frame); return -1; }
+    frame->len = (int64_t)(hl + n);
+    uint8_t* fb = (uint8_t*)ray_data(frame);
+    memcpy(fb, hdr, hl);
+    if (n) memcpy(fb + hl, payload, n);
+    if (mask && n) q_ws_mask_apply(fb + hl, n, hdr + hl - 4, 0);
+    int rc = ray_ipc_queue_raw(fd, frame);
+    if (rc > 0) rc = q_http_send_all(fd, fb, hl + n, secs);
+    ray_release(frame);
     return rc == 0 ? 0 : -1;
 }
 
@@ -405,17 +401,26 @@ int64_t q_ws_feed(q_ws_conn_t* c, ray_sock_t fd, uint8_t* data, size_t len) {
 
 /* ---- outbound: the neg[h] framed-write arm ---- */
 
+/* What a message frames as: text (a charv or legacy STR) or binary (a byte vector); 0 = neither. */
+static int ws_payload(ray_t* msg, const char** p, int64_t* n) {
+    if (q_str_text_bytes(msg, p, n)) return Q_WS_OP_TEXT;
+    if (msg->type != RAY_BYTE_ONLY) return 0;
+    *p = (const char*)ray_data(msg);
+    *n = q_count(msg);
+    return Q_WS_OP_BIN;
+}
+
+bool q_ws_sendable(ray_t* msg) {
+    const char* p; int64_t n;
+    return ws_payload(msg, &p, &n) != 0;
+}
+
 int q_ws_send(q_ws_conn_t* c, ray_sock_t fd, ray_t* msg) {
     int mask = c && c->role == Q_WS_CLIENT;      /* client masks; server plain */
-    if (!msg || RAY_IS_NULL(msg)) return 0;      /* neg[h][] flush -> no-op */
-    { const char* tp; int64_t tn;                /* charv OR legacy STR text */
-      if (q_str_text_bytes(msg, &tp, &tn))
-          return ws_frame_send(fd, Q_WS_OP_TEXT, tp, (size_t)tn,
-                               Q_WS_DATA_SECS, mask); }
-    if (msg->type == RAY_BYTE_ONLY)
-        return ws_frame_send(fd, Q_WS_OP_BIN, ray_data(msg),
-                             (size_t) q_count(msg), Q_WS_DATA_SECS, mask);
-    return -2;
+    if (!msg || RAY_IS_NULL(msg)) return 0;
+    const char* p; int64_t n;
+    int op = ws_payload(msg, &p, &n);
+    return op ? ws_frame_send(fd, op, p, (size_t)n, Q_WS_DATA_SECS, mask) : -2;
 }
 
 /* ---- handshake ---- */

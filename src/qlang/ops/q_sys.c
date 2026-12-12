@@ -207,12 +207,13 @@ static int g_exit_code;
 static int g_forked;
 void q_sys_exit(int code) {
     if (!g_own_process) return;
-    if (g_forked) { q_handles_end_owned(); q_console_flush(); _exit(code); }
-    if (g_exiting) { q_handles_end_owned(); exit(g_exit_code); }
+    if (g_forked) { ray_ipc_drain_all(); q_handles_end_owned(); q_console_flush(); _exit(code); }
+    if (g_exiting) { ray_ipc_drain_all(); q_handles_end_owned(); exit(g_exit_code); }
     g_exiting  = 1;
     g_exit_code = code;
     q_ctx_console_close();
     q_dotz_exit_fire(code);
+    ray_ipc_drain_all();   /* what goes without blocking; an exit never waits on a peer */
     q_handles_end_owned();
     q_console_flush();   /* issue #23: nothing the statement wrote is left in a stream buffer */
     exit(code);

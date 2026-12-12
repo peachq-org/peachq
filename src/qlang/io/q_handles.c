@@ -30,7 +30,7 @@
 #include "core/runtime.h"    /* __VM->ipc_handle — the handle context handle 0 swaps */
 #include "table/sym.h"       /* ray_sym_intern_runtime, ray_sym_str */
 #include "core/ipc.h"        /* ray_ipc_connect_desc_over; ray_ipc_handle_of_fd/fd_of_handle — q true-fd handle <-> selector id;
-                                ray_ipc_recv_async — `h[]` */
+                                ray_ipc_recv_async — `h[]`, ray_ipc_flush — `neg[h][]` */
 #include "core/sock.h"       /* ray_sock_resolve4 — hopen of an interface-bound own listener */
 #include "core/numparse.h"   /* ray_parse_i64 — hopen's own-listener port */
 #include <rayforce.h>
@@ -528,7 +528,8 @@ ray_t* q_handles_apply(ray_t* h, ray_t* y) {
     if (ray_eval_get_restricted()) return q_err(QE_ACCESS);
     int64_t raw = afd ? ray_ipc_handle_of_fd(afd) : -1;   /* the q handle is the socket fd; 0N names none */
     if (raw < 0) return unopened_write(h, qh, y);
-    if (qh > 0 && RAY_IS_NULL(y)) return ray_ipc_recv_async(raw);   /* `h[]` (basics/ipc.md:294-300) */
+    /* `h[]` waits for the next async message (basics/ipc.md:294-300); `neg[h][]` is the flush (basics/ipc.md:222) */
+    if (RAY_IS_NULL(y)) return qh > 0 ? ray_ipc_recv_async(raw) : ray_ipc_flush(raw);
     ray_t* rawh = make_i64(raw);
     ray_t* r    = (qh > 0) ? ray_hsend_fn(rawh, y)   /* sync  */
                            : ray_hpost_fn(rawh, y);  /* async */
@@ -559,9 +560,11 @@ ray_t* q_handles_broadcast(ray_t* handles, ray_t* msg) {
             return q_err_from_text(msg, (size_t)m);
         }
     }
-    ray_err_t rc = ray_ipc_send_async_many(ids, n, msg);
+    ray_t*    flushed = RAY_NULL_OBJ;   /* `-25!(handles; ::)` flushes them (kdbx/ref/internal.md:288) */
+    for (int64_t i = 0; i < n && RAY_IS_NULL(msg) && flushed == RAY_NULL_OBJ; i++) flushed = ray_ipc_flush(ids[i]);
+    ray_err_t rc = RAY_IS_NULL(msg) ? RAY_OK : ray_ipc_send_async_many(ids, n, msg);
     free(ids);
-    if (rc == RAY_OK) return RAY_NULL_OBJ;
+    if (rc == RAY_OK) return flushed;
     return q_err(rc == RAY_ERR_IO ? QE_IO : rc == RAY_ERR_OOM ? QE_OOM : QE_TYPE);
 }
 

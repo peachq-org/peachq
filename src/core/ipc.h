@@ -177,15 +177,26 @@ int64_t   ray_ipc_serve_link(ray_sock_t fd);
  * client). */
 int64_t   ray_ws_client_register(ray_sock_t fd, void* ws_conn);
 
+/* Every outbound frame is QUEUED on its connection, one FIFO per handle, replies included (basics/ipc.md:196,216;
+ * kdbx/how_to/io_and_communication/async.md § The main event loop).  An async send only queues: the run loop
+ * writes each queue before it waits and on writable readiness.  A sync send, `h[]` and a flush write that one
+ * handle's queue first, blocking; a reply is queued and written as far as the socket takes it; closing a handle
+ * from this side drops what is unsent (kdbx/ref/hopen.md:163). */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
 ray_t*    ray_ipc_recv_async(int64_t handle);
 ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
-/* One async frame to every handle in `handles` (q `-25!`, basics/internal.md):
- * serialized once, written per connection.  Every handle is validated and the
- * frame built before the first write, so RAY_ERR_TYPE (a handle is not a live
- * kdb-IPC connection, or is a WS handle) and the serializer's error for an
- * unwireable msg mean nothing was sent; RAY_ERR_IO is a socket failure, after
- * which earlier handles in the list may already hold the frame. */
+/* `neg[h][]`: block until the handle's queue is written.  RAY_NULL_OBJ, an owned 'io error when the peer is gone
+ * (the connection is closed), or 'stop on an interrupt. */
+ray_t*    ray_ipc_flush(int64_t handle);
+/* Clean exit: write what every queue's socket takes without blocking. */
+void      ray_ipc_drain_all(void);
+/* Queue a frame built outside the kdb codec (a WebSocket frame) on the connection whose socket is fd: 0 queued
+ * (retained), -1 no memory, 1 when fd is no live connection of the poll and the caller writes it itself. */
+int       ray_ipc_queue_raw(ray_sock_t fd, ray_t* frame);
+/* One async message to every handle in `handles` (q `-25!`, kdbx/ref/internal.md:284-286).  Every handle is
+ * validated and the kdb frame built before anything is queued, so RAY_ERR_TYPE (a handle is not a live
+ * connection, or a WS handle cannot carry msg) and the serializer's error for an unwireable msg mean nothing was
+ * queued.  The kdb handles share the one serialized frame; a WS handle is framed for itself. */
 ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg);
 /* `-30!` deferred response (basics/internal.md).  ray_ipc_defer_response: the
  * SYNC request executing on the current connection gets no reply from the
@@ -228,6 +239,8 @@ typedef struct {
     int64_t user_sym;  /* interned handshake userid; -1 = none captured */
     int32_t peer_addr; /* peer IPv4, host order (the .z.a law); 0 = unknown */
     bool    is_unix;   /* peer is an AF_UNIX endpoint */
+    int64_t queued_msgs;  /* frames not fully written (-38! n) */
+    int64_t queued_bytes; /* bytes still to write (.z.W, -38! m) */
 } ray_ipc_conn_info_t;
 
 /* Fill up to `cap` entries; returns the live-connection count (may exceed

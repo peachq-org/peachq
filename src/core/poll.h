@@ -51,6 +51,14 @@ typedef struct ray_poll_buf {
     uint8_t              data[];
 } ray_poll_buf_t;
 
+/* ===== Outbound queue node: one serialized frame, retained until written (a frame may sit on many queues) ===== */
+
+typedef struct ray_poll_tx {
+    struct ray_poll_tx* next;
+    ray_t*              frame;
+    int64_t             offset;
+} ray_poll_tx_t;
+
 /* ===== Selector — one per registered fd ===== */
 
 struct ray_selector {
@@ -63,7 +71,8 @@ struct ray_selector {
     ray_event_fn     error_fn;
     ray_poll_data_fn      data_fn;
     struct { ray_poll_buf_t* buf; ray_io_fn recv_fn; ray_read_fn read_fn; } rx;
-    struct { ray_poll_buf_t* buf; ray_io_fn send_fn; }                      tx;
+    struct { ray_poll_tx_t* head; ray_poll_tx_t* tail; int64_t bytes; int64_t msgs;
+             ray_io_fn send_fn; bool armed; bool want_read; }               tx;
 };
 
 /* ===== Registration ===== */
@@ -109,5 +118,19 @@ ray_poll_buf_t* ray_poll_buf_new(int64_t size);
 void            ray_poll_buf_free(ray_poll_buf_t* buf);
 void            ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel,
                                     int64_t size);
+
+/* The outbound queue: a FIFO of frames per selector, written by whichever thread owns the selector through
+ * send_fn, whose contract is ray_sock_send_some's (core/sock.h).
+ * tx.bytes is what is still to write (a half-written frame counts its rest), tx.msgs the frames not fully written. */
+int             ray_poll_tx_push(ray_selector_t* sel, ray_t* frame);   /* retains frame; -1 = no memory */
+/* Write what goes without blocking: 0 queue empty, 1 the socket would block (tx.want_read says on which side),
+ * -1 the write failed.  Touches no poll state, so it is safe inside a close. */
+int             ray_poll_tx_write(ray_selector_t* sel);
+/* ray_poll_tx_write plus the writable interest that finishes the job from the run loop.  A failed write closes
+ * the selector (error_fn, else deregister) before -1 is returned. */
+int             ray_poll_tx_drain(ray_poll_t* poll, ray_selector_t* sel);
+void            ray_poll_tx_drain_all(ray_poll_t* poll);   /* every queue not already waiting on writable */
+void            ray_poll_tx_clear(ray_selector_t* sel);    /* drop what is unsent */
+void            ray_poll_arm_write(ray_poll_t* poll, ray_selector_t* sel, bool on);   /* per backend */
 
 #endif /* RAY_POLL_H */

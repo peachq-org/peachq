@@ -59,8 +59,9 @@ int64_t      q_ws_feed(q_ws_conn_t* c, ray_sock_t fd,
 
 /* neg[h] write path: string -> text frame, byte vector -> binary frame
  * (ref/dotz.md).  Frames are MASKED when c is a CLIENT conn (RFC §5.3); a
- * nil/`::` payload is a no-op flush.  0 ok; -1 io failure; -2 bad payload. */
+ * nil/`::` payload sends nothing.  0 queued; -1 failure; -2 bad payload. */
 int q_ws_send(q_ws_conn_t* c, ray_sock_t fd, ray_t* msg);
+bool q_ws_sendable(ray_t* msg);   /* a string or a byte vector: what q_ws_send frames */
 
 /* ---- lifecycle (called from ipc.c) ---- */
 void q_ws_on_open(int64_t qhandle);    /* fires `.z.wo` if set */

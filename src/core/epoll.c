@@ -69,7 +69,7 @@ void ray_poll_destroy(ray_poll_t* poll)
         if (sel->close_fn) sel->close_fn(poll, sel);
         epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
         if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
+        ray_poll_tx_clear(sel);
         ray_sys_free(sel);
         poll->sels[i] = NULL;
     }
@@ -151,9 +151,17 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
     if (sel->close_fn) sel->close_fn(poll, sel);
     if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
+    ray_poll_tx_clear(sel);
     ray_sys_free(sel);
     poll->sels[id] = NULL;
+}
+
+void ray_poll_arm_write(ray_poll_t* poll, ray_selector_t* sel, bool on)
+{
+    struct epoll_event ev;
+    ev.events   = on ? (EPOLLIN | EPOLLOUT) : EPOLLIN;
+    ev.data.u64 = (uint64_t)sel->id;
+    epoll_ctl((int)poll->fd, EPOLL_CTL_MOD, (int)sel->fd, &ev);
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)
@@ -163,6 +171,7 @@ int64_t ray_poll_run(ray_poll_t* poll)
     struct epoll_event events[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
+        ray_poll_tx_drain_all(poll);
         int wait_ms = -1;
         if (poll->timers) {
             int64_t deadline = ray_timers_next_deadline_ms(
@@ -246,6 +255,10 @@ int64_t ray_poll_run(ray_poll_t* poll)
                     /* Otherwise try reading more (may EAGAIN → break) */
                 }
             }
+
+            if ((events[i].events & EPOLLOUT) && eid < poll->n_sels && poll->sels[eid] &&
+                ray_poll_tx_drain(poll, poll->sels[eid]) < 0)
+                goto next_event;
 
             /* Error / hangup — after data is drained */
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {

@@ -69,7 +69,7 @@ void ray_poll_destroy(ray_poll_t* poll)
         EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
         kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
         if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
+        ray_poll_tx_clear(sel);
         ray_sys_free(sel);
         poll->sels[i] = NULL;
     }
@@ -151,12 +151,21 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     struct kevent kev;
     EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
+    if (sel->tx.armed) ray_poll_arm_write(poll, sel, false);
 
     if (sel->close_fn) sel->close_fn(poll, sel);
     if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
+    ray_poll_tx_clear(sel);
     ray_sys_free(sel);
     poll->sels[id] = NULL;
+}
+
+void ray_poll_arm_write(ray_poll_t* poll, ray_selector_t* sel, bool on)
+{
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_WRITE, on ? EV_ADD : EV_DELETE, 0, 0,
+           (void*)(uintptr_t)sel->id);
+    kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
 }
 
 int64_t ray_poll_run(ray_poll_t* poll)
@@ -166,6 +175,7 @@ int64_t ray_poll_run(ray_poll_t* poll)
     struct kevent events[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
+        ray_poll_tx_drain_all(poll);
         struct timespec  ts;
         struct timespec* timeout = NULL;
         if (poll->timers) {
@@ -245,6 +255,9 @@ int64_t ray_poll_run(ray_poll_t* poll)
                     if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
                 }
             }
+
+            if (events[i].filter == EVFILT_WRITE && ray_poll_tx_drain(poll, sel) < 0)
+                goto next_event;
 
             /* EOF / error — after data is drained */
             if (events[i].flags & (EV_EOF | EV_ERROR)) {

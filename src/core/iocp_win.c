@@ -39,7 +39,7 @@
  *       ray_timers_next_deadline_ms (min'd with the listener/pipe-stdin cap)
  *       and ray_timers_fire_expired runs on the eval thread at the end of
  *       every turn, after completions/stdin/accepts are serviced — the exact
- *       epoll.c:165-266 shape, so `\t N` / `.z.ts` fire while the process is
+ *       shape of epoll.c's ray_poll_run, so `\t N` / `.z.ts` fire while the process is
  *       inside ray_poll_run (and ONLY then — no process keepalive, the
  *       deliberate peachq departure pinned by PR #124).
  *
@@ -55,9 +55,8 @@
  * bytes — the documented readiness trick, so it never races the frozen sync
  * recv() path).  GetQueuedCompletionStatusEx drains the completed probes;
  * CONTAINING_RECORD recovers the selector container from the OVERLAPPED; the
- * EXACT epoll.c:200-247 inner loop then runs recv_fn/read_fn to drain + dispatch
- * (this is where frozen ipc.c fires .z.pg/.z.ps/.z.pw and writes the reply
- * synchronously).  Listeners have no recv_fn/rx.buf, so they cannot be probed;
+ * readable branch of epoll.c's ray_poll_run then runs recv_fn/read_fn to drain + dispatch
+ * (this is where ipc.c fires .z.pg/.z.ps/.z.pw and queues the reply).  Listeners have no recv_fn/rx.buf, so they cannot be probed;
  * a bounded WSAPoll(0ms) each turn drives ipc_accept, and the wait is capped at
  * RAY_LISTENER_POLL_MS whenever a listener is registered so a fresh connect
  * still wakes the loop (≤~50ms accept latency — Option A, no AcceptEx / no
@@ -99,6 +98,8 @@
  * recovered via CONTAINING_RECORD on lpOverlapped (their key is the selector
  * id, always < n_sels); ~0 can never collide with a selector id. */
 #define IOCP_STDIN_WAKE_KEY  ((ULONG_PTR)~(ULONG_PTR)0)
+/* Completion key for a writable-readiness packet; its byte count is the selector id. */
+#define IOCP_TX_WAKE_KEY     (IOCP_STDIN_WAKE_KEY - 1)
 
 /* ===== Backend containers (base struct FIRST — pointer-compatible) ===== */
 
@@ -111,6 +112,9 @@ typedef struct iocp_sel {
     bool             zombie;      /* deregistered with a probe in flight;
                                    * free when its completion drains */
     struct iocp_sel* next_zombie; /* zombie free-list link (iocp_poll_t.zombies) */
+    HANDLE           port;        /* where tx_wait posts */
+    HANDLE           tx_event;    /* FD_WRITE readiness while the outbound queue waits on the socket */
+    HANDLE           tx_wait;     /* the registered wait turning tx_event into IOCP_TX_WAKE_KEY packets */
 } iocp_sel_t;
 
 typedef struct {
@@ -197,6 +201,7 @@ ray_poll_t* ray_poll_create(void)
 
 /* Remove a container from the poll's zombie free-list (no-op if absent). */
 static void iocp_zombie_remove(iocp_poll_t* ip, iocp_sel_t* target);
+static void iocp_tx_disarm(iocp_sel_t* is);
 /* Join the console-stdin watcher thread (defined with the stdin arm below). */
 static void iocp_stdin_watcher_stop(iocp_poll_t* ip);
 
@@ -226,11 +231,11 @@ void ray_poll_destroy(ray_poll_t* poll)
         poll->sels[i] = NULL;
         if (is->in_flight)
             CancelIoEx((HANDLE)(intptr_t)sel->fd, &is->ov);
+        iocp_tx_disarm(is);
         if (sel->close_fn) sel->close_fn(poll, sel);
         if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-        ray_poll_buf_free(sel->tx.buf);
+        ray_poll_tx_clear(sel);
         sel->rx.buf = NULL;
-        sel->tx.buf = NULL;
         if (is->in_flight) {
             is->zombie      = true;
             is->next_zombie = ip->zombies;
@@ -334,6 +339,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
     sel->rx.recv_fn = reg->recv_fn;
     sel->rx.read_fn = reg->read_fn;
     sel->tx.send_fn = reg->send_fn;
+    is->port        = ip->port;
 
     poll->sels[id] = sel;
 
@@ -398,12 +404,12 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
      * flight, there is no queued completion, so the free is immediate. */
     if (is->in_flight)
         CancelIoEx((HANDLE)(intptr_t)sel->fd, &is->ov);
+    iocp_tx_disarm(is);
 
     if (sel->close_fn) sel->close_fn(poll, sel);
     if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
-    ray_poll_buf_free(sel->tx.buf);
+    ray_poll_tx_clear(sel);
     sel->rx.buf = NULL;
-    sel->tx.buf = NULL;
 
     if (is->in_flight) {
         is->zombie      = true;
@@ -412,6 +418,48 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     } else {
         ray_sys_free(is);        /* frees the whole iocp_sel_t container */
     }
+}
+
+/* ===== writable readiness arm =====
+ *
+ * The outbound queue writes with non-blocking send() on every backend (TLS writes through OpenSSL, so an
+ * overlapped WSASend cannot carry it).  When a send would block, Winsock records FD_WRITE once buffer space
+ * returns; a registered wait turns that event into one completion packet, so the reactor wakes on the port
+ * instead of polling.  The event re-fires after each later send that blocks, so one registration lasts until
+ * the queue is empty. */
+
+static VOID CALLBACK iocp_tx_ready(PVOID ctx, BOOLEAN timed_out)
+{
+    (void)timed_out;
+    iocp_sel_t* is = (iocp_sel_t*)ctx;
+    PostQueuedCompletionStatus(is->port, (DWORD)is->base.id, IOCP_TX_WAKE_KEY, NULL);
+}
+
+/* Blocks until a running iocp_tx_ready has returned, so the container may be freed afterwards. */
+static void iocp_tx_disarm(iocp_sel_t* is)
+{
+    if (!is->tx_event) return;
+    if (is->tx_wait) UnregisterWaitEx(is->tx_wait, INVALID_HANDLE_VALUE);
+    WSAEventSelect((SOCKET)(uintptr_t)is->base.fd, NULL, 0);
+    CloseHandle(is->tx_event);
+    is->tx_wait  = NULL;
+    is->tx_event = NULL;
+}
+
+void ray_poll_arm_write(ray_poll_t* poll, ray_selector_t* sel, bool on)
+{
+    (void)poll;
+    iocp_sel_t* is = (iocp_sel_t*)sel;
+    iocp_tx_disarm(is);
+    if (!on) return;
+    is->tx_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (is->tx_event && WSAEventSelect((SOCKET)(uintptr_t)sel->fd, is->tx_event, FD_WRITE) == 0 &&
+        RegisterWaitForSingleObject(&is->tx_wait, is->tx_event, iocp_tx_ready, is, INFINITE,
+                                    WT_EXECUTEINWAITTHREAD))
+        return;
+    is->tx_wait = NULL;
+    iocp_tx_disarm(is);
+    sel->tx.armed = false;   /* no event source: the reactor bounds its wait and retries the queue each turn */
 }
 
 /* ===== stdin readiness arm ===== */
@@ -532,10 +580,10 @@ static bool iocp_arm_probe(iocp_sel_t* is)
     return false;
 }
 
-/* The EXACT epoll.c:200-247 readable-drain inner loop.  Recovers `sel` from the
+/* The readable branch of epoll.c's ray_poll_run.  Recovers `sel` from the
  * selector table by id after every callback (a read_fn/data_fn may deregister
- * it).  This is what runs frozen ipc.c's recv_fn/read_fn state machine, which
- * fires .z.pg/.z.ps/.z.pw and writes replies synchronously. */
+ * it).  This is what runs ipc.c's recv_fn/read_fn state machine, which
+ * fires .z.pg/.z.ps/.z.pw and queues replies. */
 static void iocp_service_readable(ray_poll_t* poll, iocp_sel_t* is)
 {
     ray_selector_t* sel = &is->base;
@@ -640,13 +688,17 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
     OVERLAPPED_ENTRY entries[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
+        ray_poll_tx_drain_all(poll);
+
         /* 1. Arm a readiness probe on every data socket with none in flight.
          *    Covers freshly-accepted sockets and re-arms after a drain. */
         bool has_listener = false;
         bool has_data     = false;
+        bool tx_retry     = false;   /* a queue blocked with no FD_WRITE event behind it */
         for (uint32_t i = 0; i < poll->n_sels; i++) {
             ray_selector_t* s = poll->sels[i];
             if (!s) continue;
+            tx_retry |= s->tx.head && !s->tx.armed && !s->tx.want_read;
             if (iocp_is_listener(s)) { has_listener = true; continue; }
             if (iocp_is_data(s)) {
                 has_data = true;
@@ -700,15 +752,16 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
 
         /* 3. Wait.  Zero when stdin is already readable (drain any socket
          *    completions, then service it); bounded when a listener needs its
-         *    WSAPoll probe or a pipe-stdin needs re-peeking; else INFINITE —
+         *    WSAPoll probe, a pipe-stdin needs re-peeking or a blocked queue has no
+         *    FD_WRITE event behind it; else INFINITE —
          *    a console wake packet or a socket completion ends the wait. */
         DWORD wait_ms;
         if (stdin_ready)                       wait_ms = 0;
-        else if (has_listener || stdin_polled) wait_ms = RAY_LISTENER_POLL_MS;
+        else if (has_listener || stdin_polled || tx_retry) wait_ms = RAY_LISTENER_POLL_MS;
         else                                   wait_ms = INFINITE;
 
         /* C3: bound the wait by the next timer deadline so an idle reactor
-         * still wakes to fire `.z.ts` on time (mirrors epoll.c:166-177 —
+         * still wakes to fire `.z.ts` on time (mirrors epoll.c's deadline bound —
          * clamp negative deltas to 0, cap at INT_MAX so the DWORD cast can
          * never alias INFINITE).  min() against the listener/stdin cap above:
          * whichever source needs servicing first bounds the sleep, so a
@@ -739,6 +792,11 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
                      * drain so a same-batch socket completion isn't starved
                      * by a long console eval. */
                     stdin_wake = true;
+                    continue;
+                }
+                if (entries[i].lpCompletionKey == IOCP_TX_WAKE_KEY) {
+                    ray_selector_t* ws = ray_poll_get(poll, (int64_t)entries[i].dwNumberOfBytesTransferred);
+                    if (ws && ws->tx.head) ray_poll_tx_drain(poll, ws);
                     continue;
                 }
 
@@ -783,7 +841,7 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
         iocp_service_listeners(poll);
 
         /* 6. C3: fire expired timers on this (the eval) thread, after
-         *    completions/stdin/accepts — the exact epoll.c:265-266 placement.
+         *    completions/stdin/accepts — epoll.c's placement, the end of the turn.
          *    ray_timers_fire_expired re-resolves the `.z.ts` handler through
          *    the q_sys forwarding thunk each fire and re-schedules forever
          *    timers itself; `\t 0` (ray_timers_del) empties the heap, which

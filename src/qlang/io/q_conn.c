@@ -4,8 +4,7 @@
  * authority — a stale q_handles socket record can never resurrect a dead
  * connection); q_handles enriches outbound sockets (user, redacted addr) and
  * contributes the non-socket rows; q_provider adds the alias rows' provider/alias/spec.
- * Rows sort by fd.  queued_msgs/_bytes (-38!'s n/m) are 0 for sockets — TRUTHFUL:
- * there is no async output queue yet (Stage 2) — and the long null on rows
+ * Rows sort by fd.  queued_msgs/_bytes (-38!'s n/m, .z.W) are a socket's output queue, and the long null on rows
  * where the concept does not apply. */
 #include "qlang/q_count.h"
 #include "qlang/io/q_conn.h"
@@ -35,6 +34,7 @@ typedef struct {
     int64_t       open_ns;    /* NULL_I64 = unknown */
     uint8_t       open;       /* 0 only on a provider row whose connection died and has not been re-dialled */
     int64_t       pid;        /* provider rows: the worker its link kills on close; -1 = none (a socket row never) */
+    int64_t       queued_msgs, queued_bytes;   /* NULL_I64 on non-socket rows */
 } conn_row;
 
 static int row_cmp(const void* a, const void* b) {
@@ -71,6 +71,8 @@ static conn_row* conn_rows(int64_t* n_out) {
         r->open_ns = infos[i].open_ns ? infos[i].open_ns : NULL_I64;
         r->open = 1;
         r->pid  = -1;
+        r->queued_msgs  = infos[i].queued_msgs;
+        r->queued_bytes = infos[i].queued_bytes;
         if (r->out) {                     /* hopen registered the descriptor */
             int64_t us = q_handles_user_sym(r->fd);
             if (us >= 0) r->user_sym = us;
@@ -97,6 +99,7 @@ static conn_row* conn_rows(int64_t* n_out) {
         r->open_ns = hi.open_time_ns;
         r->open = 1;
         r->pid  = -1;
+        r->queued_msgs = r->queued_bytes = NULL_I64;
         if (hi.kind == Q_HANDLE_PROVIDER) {
             int open = 1;
             int64_t link = -1;
@@ -182,7 +185,6 @@ ray_t* q_conn_table(void) {
         conn_row* r = &rows[i];
         int64_t ks   = kind_sym(r->kind);
         int64_t stt  = r->open ? s_open : s_closed;
-        int64_t nm   = r->kind == Q_HANDLE_SOCKET ? 0 : NULL_I64;
         int64_t spec = r->handle_sym >= 0 ? r->handle_sym : esym;
         int64_t prot = r->p == 'w' ? s_ws : r->p == 'q' ? s_q : esym;
         int64_t fam  = r->f == 'u' ? s_unix : r->f == 't' ? s_tcp : esym;
@@ -194,8 +196,8 @@ ray_t* q_conn_table(void) {
         c[3]  = ray_vec_append(c[3], &prot);
         c[4]  = ray_vec_append(c[4], &fam);
         c[5]  = ray_vec_append(c[5], &zf);
-        c[6]  = ray_vec_append(c[6], &nm);
-        c[7]  = ray_vec_append(c[7], &nm);
+        c[6]  = ray_vec_append(c[6], &r->queued_msgs);
+        c[7]  = ray_vec_append(c[7], &r->queued_bytes);
         c[8]  = ray_vec_append(c[8], &r->out);
         c[9]  = ray_vec_append(c[9], &r->user_sym);
         if (c[10] && !RAY_IS_ERR(c[10])) {
@@ -228,30 +230,36 @@ ray_t* q_conn_table(void) {
     return cols_table(c, names, 17);
 }
 
-ray_t* q_conn_zH(void) {
+/* the socket rows' handles and queued bytes, in one walk: `.z.H ~ key .z.W` holds by construction */
+static ray_t* sock_cols(ray_t** bytes_out) {
     int64_t n;
     conn_row* rows = conn_rows(&n);
     if (!rows) return q_err(QE_WSFULL);
-    ray_t* v = ray_vec_new(RAY_I32, n ? n : 1);
-    for (int64_t i = 0; i < n && v && !RAY_IS_ERR(v); i++) {
+    ray_t* c[2] = { ray_vec_new(RAY_I32, n ? n : 1), ray_vec_new(RAY_I64, n ? n : 1) };
+    for (int64_t i = 0; i < n; i++) {
         if (rows[i].kind != Q_HANDLE_SOCKET) continue;
         int32_t fd = (int32_t)rows[i].fd;
-        v = ray_vec_append(v, &fd);
+        c[0] = ray_vec_append(c[0], &fd);
+        c[1] = ray_vec_append(c[1], &rows[i].queued_bytes);
     }
     free(rows);
-    return v ? v : q_err(QE_WSFULL);
+    ray_t* bad = cols_bad(c, 2);
+    if (bad) return bad;
+    *bytes_out = c[1];
+    return c[0];
 }
 
-/* keys ARE q_conn_zH's answer, so `.z.H ~ key .z.W` holds by construction */
+ray_t* q_conn_zH(void) {
+    ray_t* v = NULL;
+    ray_t* k = sock_cols(&v);
+    if (v) ray_release(v);
+    return k;
+}
+
 ray_t* q_conn_zW(void) {
-    ray_t* k = q_conn_zH();
-    if (!k || RAY_IS_ERR(k)) return k;
-    int64_t n = q_count(k), zero = 0;
-    ray_t* v = ray_vec_new(RAY_I64, n ? n : 1);
-    for (int64_t i = 0; i < n && v && !RAY_IS_ERR(v); i++)
-        v = ray_vec_append(v, &zero);
-    if (!v || RAY_IS_ERR(v)) { ray_release(k); return v ? v : q_err(QE_WSFULL); }
-    return ray_dict_new(k, v);          /* consumes both */
+    ray_t* v = NULL;
+    ray_t* k = sock_cols(&v);
+    return v ? ray_dict_new(k, v) : k;   /* consumes both */
 }
 
 static const conn_row* row_find(const conn_row* rows, int64_t n, int64_t fd) {
@@ -279,7 +287,7 @@ static ray_t* b38_dict(const conn_row* r) {
     }
     ray_t* v = ray_list_new(5);
     ray_t* e[5] = { ray_char((uint8_t)r->p), ray_char((uint8_t)r->f),
-                    ray_bool(false), ray_i64(0), ray_i64(0) };
+                    ray_bool(false), ray_i64(r->queued_msgs), ray_i64(r->queued_bytes) };
     for (int i = 0; i < 5; i++) {
         if (!e[i] || RAY_IS_ERR(e[i])) {   /* a failed atom becomes v's error */
             conn_drop(v);
@@ -327,12 +335,11 @@ static ray_t* b38_table(const conn_row* rows, int64_t n, ray_t* y) {
             return e;
         }
         uint8_t zf = 0;
-        int64_t zero = 0;
         c[0] = ray_vec_append(c[0], &r->p);
         c[1] = ray_vec_append(c[1], &r->f);
         c[2] = ray_vec_append(c[2], &zf);
-        c[3] = ray_vec_append(c[3], &zero);
-        c[4] = ray_vec_append(c[4], &zero);
+        c[3] = ray_vec_append(c[3], &r->queued_msgs);
+        c[4] = ray_vec_append(c[4], &r->queued_bytes);
     }
     return cols_table(c, B38_COLS, 5);
 }
