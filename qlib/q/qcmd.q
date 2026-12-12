@@ -4,7 +4,7 @@
 / transcript's by the row rule of tools/qcmd/run.sh.  The worker is launched with the setting flags this session was
 / started with (.z.X), not with settings changed since, and in this session's \classic mode.
 / .qcmd.e is never defined here: it is the whole-file load hook every .qcmd load looks up, set with .qcmd.set_load_hook.
-/ @eg exit .qcmd.run `test/q/ipc
+/ @eg exit .qcmd.run `$"test/q/ipc"
 / @eg .qcmd.check[`tx.qcmd;`out`n!(`:replays;4)]
 
 .qcmd.i.EMPTY:([] file:`symbol$(); line:`long$(); prompt:(); want:(); got:(); why:());
@@ -108,7 +108,7 @@
 / Replay and score like .qcmd.check, print each failing row and a pass count per file, and answer the exit code:
 / 0 when every row passes, 1 when any fails or there were none.
 / @param input (any) a path, or (path;opts) as .qcmd.check takes them
-/ @eg exit .qcmd.run `test/q/ipc
+/ @eg exit .qcmd.run `$"test/q/ipc"
 .qcmd.run:{[input]
   show_row:{[row]
     pad:ssr[;"\n";"\n        "];

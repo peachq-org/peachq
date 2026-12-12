@@ -499,32 +499,13 @@ static Tokens scan(const char *src) {
             while (src[p] == '`') {
                 p++;
                 int s = p;
-                if (src[p] == ':') {
-                    /* FILE/handle symbol `:path — ':' and '/' are path bytes
-                     * (ref/hopen.md `:localhost:5000, `:unix://5010), but '-'
-                     * is not: `:a-b is subtraction, hsym `$"a-b" the escape. */
-                    p++;
-                    while ((CLASS[(uint8_t)src[p]] & (CL_ALPHA | CL_DIGIT)) ||
-                           src[p] == '.' || src[p] == ':' || src[p] == '/')
-                        p++;
-                } else {
-                    /* ':' is an ordinary bare-symbol byte (`a: 1 is the symbol `a: then 1; owner 2026-11-09,
-                     * timestored man.q:519); '/' joins only where more body follows (ref/doth.md .h.ha:
-                     * `http://www.example.com), and '-' never does (`a-b stays subtraction).
-                     * Only a run's FIRST item may not lead with '_' (`a`_ is two symbols, Dvybco). */
-                    if (count > 0 || !q_parse_drop_lead(src[p])) for (;;) {
-                        while ((CLASS[(uint8_t)src[p]] & (CL_ALPHA | CL_DIGIT)) ||
-                               src[p] == '.' || src[p] == ':')
-                            p++;
-                        int sep = p;
-                        while (src[sep] == ':' || src[sep] == '/') sep++;
-                        if (sep == p ||
-                            !((CLASS[(uint8_t)src[sep]] & (CL_ALPHA | CL_DIGIT)) ||
-                              src[sep] == '.'))
-                            break;
-                        p = sep;
-                    }
-                }
+                /* '/' joins only once a ':' has: `:a/b and `a:b/c are one symbol, `ab/c is `ab then /c (owner's
+                 * kx q 2026-12-12; q_ls q_oracle.q:22-27). A run's FIRST item may not lead with '_' (Dvybco). */
+                int colon = 0;
+                if (count > 0 || !q_parse_drop_lead(src[p]))
+                    while ((CLASS[(uint8_t)src[p]] & (CL_ALPHA | CL_DIGIT)) || src[p] == '.' || src[p] == ':' ||
+                           (src[p] == '/' && colon))
+                        colon |= src[p++] == ':';
                 int64_t id = ray_sym_intern_runtime(src + s, (size_t)(p - s));
                 if (count == 0) {
                     first = symlit_id(id);

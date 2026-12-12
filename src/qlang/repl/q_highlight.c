@@ -142,21 +142,14 @@ static int32_t lex_string(hl_t* h, int32_t i) {
     return j;
 }
 
-/* A handle takes ':' and '/' anywhere; a bare symbol only where more body follows (`a: is still the verb). */
+/* The parser's scanner law: ':' is a symbol byte, and '/' one only once a ':' has (`ab/c is `ab then /c). */
 static int32_t lex_symbol(hl_t* h, int32_t i) {
     const char* b = h->buf;
     int32_t     j = i + 1;
-    if (j < h->len && b[j] == ':') {
-        while (++j < h->len && (is_word(b[j]) || b[j] == '.' || b[j] == ':' || b[j] == '/')) {}
-    } else if (j >= h->len || !q_parse_drop_lead(b[j])) {
-        for (;;) {
-            while (j < h->len && (is_word(b[j]) || b[j] == '.')) j++;
-            int32_t sep = j;
-            while (sep < h->len && (b[sep] == ':' || b[sep] == '/')) sep++;
-            if (sep == j || sep >= h->len || !(is_word(b[sep]) || b[sep] == '.')) break;
-            j = sep;
-        }
-    }
+    int         colon = 0;
+    if (j >= h->len || !q_parse_drop_lead(b[j]))
+        while (j < h->len && (is_word(b[j]) || b[j] == '.' || b[j] == ':' || (b[j] == '/' && colon)))
+            colon |= b[j++] == ':';
     span(h, HL_SYMBOL, i, j);
     return j;
 }
