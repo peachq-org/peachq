@@ -235,6 +235,7 @@ typedef struct {
     int64_t fd;
     bool    inbound;   /* accepted by a listener */
     bool    ws;        /* WebSocket-upgraded */
+    bool    zip;       /* compresses what it sends (-38! z) */
     int64_t open_ns;   /* GMT ns since 2000.01.01 at open; 0 = unknown */
     int64_t user_sym;  /* interned handshake userid; -1 = none captured */
     int32_t peer_addr; /* peer IPv4, host order (the .z.a law); 0 = unknown */

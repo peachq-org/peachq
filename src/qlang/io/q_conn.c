@@ -26,6 +26,7 @@ typedef struct {
     q_handle_kind kind;
     char          p, f;       /* ' ' = the char null on non-socket rows */
     uint8_t       out;
+    uint8_t       zip;
     int64_t       user_sym;
     ray_t*        addr;       /* BORROWED charv; NULL = none */
     int32_t       peer_addr;  /* inbound rows: peer IPv4 (host order); 0 = none */
@@ -64,6 +65,7 @@ static conn_row* conn_rows(int64_t* n_out) {
         r->p    = infos[i].ws ? 'w' : 'q';
         r->f    = infos[i].is_unix ? 'u' : 't';
         r->out  = !infos[i].inbound;
+        r->zip  = infos[i].zip;
         r->user_sym = esym;
         r->addr = NULL;
         r->peer_addr = 0;
@@ -93,6 +95,7 @@ static conn_row* conn_rows(int64_t* n_out) {
         r->f    = ' ';
         r->peer_addr = 0;
         r->out  = hi.initiated_out != 0;
+        r->zip  = 0;
         r->user_sym = hi.user_sym >= 0 ? hi.user_sym : esym;
         r->addr = hi.open_args;
         r->provider_sym = esym; r->alias_sym = esym; r->handle_sym = -1;
@@ -188,14 +191,13 @@ ray_t* q_conn_table(void) {
         int64_t spec = r->handle_sym >= 0 ? r->handle_sym : esym;
         int64_t prot = r->p == 'w' ? s_ws : r->p == 'q' ? s_q : esym;
         int64_t fam  = r->f == 'u' ? s_unix : r->f == 't' ? s_tcp : esym;
-        uint8_t zf   = 0;
         int32_t fd   = (int32_t)r->fd;
         c[0]  = ray_vec_append(c[0], &fd);
         c[1]  = ray_vec_append(c[1], &spec);
         c[2]  = ray_vec_append(c[2], &ks);
         c[3]  = ray_vec_append(c[3], &prot);
         c[4]  = ray_vec_append(c[4], &fam);
-        c[5]  = ray_vec_append(c[5], &zf);
+        c[5]  = ray_vec_append(c[5], &r->zip);
         c[6]  = ray_vec_append(c[6], &r->queued_msgs);
         c[7]  = ray_vec_append(c[7], &r->queued_bytes);
         c[8]  = ray_vec_append(c[8], &r->out);
@@ -287,7 +289,7 @@ static ray_t* b38_dict(const conn_row* r) {
     }
     ray_t* v = ray_list_new(5);
     ray_t* e[5] = { ray_char((uint8_t)r->p), ray_char((uint8_t)r->f),
-                    ray_bool(false), ray_i64(r->queued_msgs), ray_i64(r->queued_bytes) };
+                    ray_bool(r->zip), ray_i64(r->queued_msgs), ray_i64(r->queued_bytes) };
     for (int i = 0; i < 5; i++) {
         if (!e[i] || RAY_IS_ERR(e[i])) {   /* a failed atom becomes v's error */
             conn_drop(v);
@@ -334,10 +336,9 @@ static ray_t* b38_table(const conn_row* rows, int64_t n, ray_t* y) {
             else for (int j = 0; j < 5; j++) ray_release(c[j]);
             return e;
         }
-        uint8_t zf = 0;
         c[0] = ray_vec_append(c[0], &r->p);
         c[1] = ray_vec_append(c[1], &r->f);
-        c[2] = ray_vec_append(c[2], &zf);
+        c[2] = ray_vec_append(c[2], &r->zip);
         c[3] = ray_vec_append(c[3], &r->queued_msgs);
         c[4] = ray_vec_append(c[4], &r->queued_bytes);
     }

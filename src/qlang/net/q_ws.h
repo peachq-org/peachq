@@ -1,7 +1,6 @@
 /* q_ws — RFC 6455 WebSocket server on the single listening port
- * (kb/websockets.md).  All WS semantics (handshake, framing, `.z.w*`
- * dispatch) live here, outside the frozen base; ipc.c only pumps bytes.
- * Scope: server only — no TLS/wss, no WS client, deflate declined. */
+ * (kb/websockets.md) and the client's codec, with permessage-deflate (RFC 7692).
+ * All WS semantics (handshake, framing, `.z.w*` dispatch) live here; ipc.c only pumps bytes. */
 #ifndef Q_WS_H
 #define Q_WS_H
 
@@ -33,9 +32,17 @@ bool q_ws_utf8_ok(const uint8_t* p, size_t n);
 
 /* ---- handshake ---- */
 struct phr_header;   /* picohttpparser */
-/* Answer an Upgrade request on fd: 101 -> 1, else 400/426 sent -> 0.
+/* Answer an Upgrade request on fd: 101 -> Q_WS_UPGRADED, with Q_WS_DEFLATE when permessage-deflate was offered
+ * and the `kxnodeflate` subprotocol was not (websockets.md:231-259), else 400/426 sent, or 501 with no `.z.ws`
+ * defined -> 0.
  * Accept = base64(SHA1(key+GUID)) via .Q.sha1/.Q.btoa (needs a q runtime). */
+enum { Q_WS_UPGRADED = 1, Q_WS_DEFLATE = 2 };
 int q_ws_handshake(ray_sock_t fd, const struct phr_header* hdrs, size_t nh);
+/* A header's first occurrence (case-insensitive name), or NULL. */
+const struct phr_header* q_ws_hdr_find(const struct phr_header* hdrs, size_t nh, const char* lower);
+/* Whether a header value lists the token `lower`, case-insensitively (RFC 7230 lists; `;` also splits an extension
+ * from its parameters). */
+bool q_ws_list_has(const char* v, size_t n, const char* lower);
 
 /* ---- per-connection state machine (driven by ipc.c's read pump) ---- */
 
@@ -45,9 +52,9 @@ int q_ws_handshake(ray_sock_t fd, const struct phr_header* hdrs, size_t nh);
 typedef enum { Q_WS_SERVER = 0, Q_WS_CLIENT = 1 } q_ws_role_t;
 
 typedef struct q_ws_conn q_ws_conn_t;
-q_ws_conn_t* q_ws_conn_new(void);                 /* server role (unchanged) */
-q_ws_conn_t* q_ws_conn_new_role(int is_client);   /* role-selecting ctor */
+q_ws_conn_t* q_ws_conn_new(q_ws_role_t role, bool deflate);
 void         q_ws_conn_free(q_ws_conn_t* c);
+bool         q_ws_conn_deflate(const q_ws_conn_t* c);   /* permessage-deflate negotiated: -38! z */
 int64_t      q_ws_want(const q_ws_conn_t* c);   /* next rx size to request */
 
 /* Consume exactly the wanted bytes (a DETACHED buffer; unmasked in place);
@@ -59,9 +66,11 @@ int64_t      q_ws_feed(q_ws_conn_t* c, ray_sock_t fd,
 
 /* neg[h] write path: string -> text frame, byte vector -> binary frame
  * (ref/dotz.md).  Frames are MASKED when c is a CLIENT conn (RFC §5.3); a
- * nil/`::` payload sends nothing.  0 queued; -1 failure; -2 bad payload. */
-int q_ws_send(q_ws_conn_t* c, ray_sock_t fd, ray_t* msg);
-bool q_ws_sendable(ray_t* msg);   /* a string or a byte vector: what q_ws_send frames */
+ * nil/`::` payload sends nothing.  RAY_OK queued, else q_ws_check's code or RAY_ERR_IO. */
+ray_err_t q_ws_send(q_ws_conn_t* c, ray_sock_t fd, ray_t* msg);
+/* What q_ws_send would refuse: RAY_ERR_TYPE for neither a string nor a byte vector, RAY_ERR_UTF8 for text that is
+ * not UTF-8 (kdbx/ref/errors.md:546). */
+ray_err_t q_ws_check(ray_t* msg);
 
 /* ---- lifecycle (called from ipc.c) ---- */
 void q_ws_on_open(int64_t qhandle);    /* fires `.z.wo` if set */
@@ -72,8 +81,8 @@ void q_ws_on_close(int64_t qhandle);   /* fires `.z.wc` if set */
  * request string opens a WebSocket CLIENT: connect, inject the Upgrade/Key
  * headers, validate the 101 accept, register the fd as a poll WS handle.
  * Returns the 2-list (handle;response) on 101, (0Ni;response) on a clean
- * non-101 upgrade failure, or a signalled 'conn/'nyi/'type error.  wss:// is
- * 'nyi (TLS tier).  Owns its result. */
+ * non-101 upgrade failure, or a signalled 'conn/'nyi/'type error.  wss:// runs
+ * the same over TLS.  Owns its result. */
 ray_t* q_ws_client_open(ray_t* hsym, ray_t* request);
 
 #endif /* Q_WS_H */

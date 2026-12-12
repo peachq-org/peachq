@@ -4,7 +4,7 @@
  * Surface: (`$":ws://[user:pass@]host:port")"<raw HTTP request>" — a raw HTTP
  * request string applied to a `ws://` file-symbol hsym.  Rides the #223 blocking
  * HTTP-client seams (connect/send) + .Q.btoa (Basic auth)
- * and q_ws.c's client-role codec.  wss:// -> 'nyi (TLS tier).  Returns the 2-list
+ * and q_ws.c's client-role codec; wss:// over q_tls.c.  Returns the 2-list
  * (handle;response) on 101, (0Ni;response) on a clean non-101 upgrade failure, or
  * a signalled 'conn/'nyi/'type error.  Doc-unpinned choices: PR Decisions. */
 #ifndef _POSIX_C_SOURCE
@@ -16,7 +16,9 @@
 #include "qlang/q_prim.h"
 #include "qlang/net/q_ws.h"
 #include "qlang/net/q_http_client.h"   /* q_http_url_t + connect/send seams (#223) */
+#include "qlang/net/q_tls.h"           /* q_tls_client_start — wss:// */
 #include "qlang/q_builtins.h"      /* q_dotq_btoa_fn */
+#include "qlang/q_env.h"           /* q_env_get — .z.ws; q_env_secondary — peach */
 #include "lang/eval.h"             /* ray_eval_get_restricted */
 #include "core/ipc.h"              /* ray_ws_client_register / _fd_of_handle / _close */
 #include "core/sock.h"
@@ -57,7 +59,7 @@ static char* ws_read_response(ray_sock_t fd, int64_t deadline, size_t* len,
         int64_t budget = deadline - ws_now_ms();
         if (budget <= 0) { *err = "conn"; free(buf); return NULL; }
         int wait = budget > 2000000000LL ? 2000000000 : (int)budget;
-        int rr = ray_sock_wait_readable(fd, wait);
+        int rr = ray_sock_io_pending(fd) ? 1 : ray_sock_wait_readable(fd, wait);
         if (rr <= 0) { *err = "conn"; free(buf); return NULL; }
         uint8_t b;
         int64_t got = ray_sock_recv(fd, &b, 1);
@@ -101,7 +103,7 @@ static char* ws_drain_body(ray_sock_t fd, char* buf, size_t* len,
         int64_t budget = dl - ws_now_ms();
         if (budget <= 0) break;
         int wait = budget > 2000000000LL ? 2000000000 : (int)budget;
-        if (ray_sock_wait_readable(fd, wait) <= 0) break;
+        if (!ray_sock_io_pending(fd) && ray_sock_wait_readable(fd, wait) <= 0) break;
         if (n == cap) {
             size_t nc = cap < 4096 ? 4096 : cap * 2;
             if (nc > (size_t)Q_WS_HS_MAX) nc = (size_t)Q_WS_HS_MAX;
@@ -117,41 +119,10 @@ static char* ws_drain_body(ray_sock_t fd, char* buf, size_t* len,
     return buf;
 }
 
-static int ws_tok_ieq(const char* s, size_t n, const char* lower) {
-    size_t tn = strlen(lower);
-    if (n != tn) return 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
-        if (c != (unsigned char)lower[i]) return 0;
-    }
-    return 1;
-}
-
-static const struct phr_header* ws_hdr(const struct phr_header* h, size_t nh,
-                                       const char* lower) {
-    for (size_t i = 0; i < nh; i++)
-        if (h[i].name && ws_tok_ieq(h[i].name, h[i].name_len, lower)) return &h[i];
-    return NULL;
-}
-
-/* Case-insensitive comma-separated token membership (RFC 7230 list syntax). */
-static int ws_list_has(const char* v, size_t n, const char* lower) {
-    size_t i = 0;
-    while (i < n) {
-        while (i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) i++;
-        size_t j = i;
-        while (j < n && v[j] != ',' && v[j] != ' ' && v[j] != '\t') j++;
-        if (j > i && ws_tok_ieq(v + i, j - i, lower)) return 1;
-        i = j;
-    }
-    return 0;
-}
-
 /* Parse a Content-Length header value (leading/trailing OWS, all-digit, capped).
  * Returns the length, or -1 when absent/malformed. */
 static int64_t ws_content_length(const struct phr_header* h, size_t nh) {
-    const struct phr_header* clh = ws_hdr(h, nh, "content-length");
+    const struct phr_header* clh = q_ws_hdr_find(h, nh, "content-length");
     if (!clh) return -1;
     const char* v = clh->value; size_t vn = clh->value_len;
     size_t i = 0, j = vn;
@@ -197,17 +168,21 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
 
     size_t schlen;
     if      (rn >= 5 && memcmp(rest, "ws://", 5) == 0)  schlen = 5;
-    else if (rn >= 6 && memcmp(rest, "wss://", 6) == 0) return q_err(QE_NYI); /* D-A */
+    else if (rn >= 6 && memcmp(rest, "wss://", 6) == 0) schlen = 6;
     else return q_err(QE_DOMAIN);
 
-    /* Reuse the #223 URL parser by mapping ws://->http:// (same authority +
-     * user:pass@ + default port 80 grammar). */
+    /* Reuse the #223 URL parser by mapping ws(s):// to http(s)://: the same authority, user:pass@ and default
+     * port grammar, and https is the TLS client every secure door shares (kdbx ssl.md: "over the same TLS
+     * configuration"). */
     char urlbuf[600];
-    int m = snprintf(urlbuf, sizeof urlbuf, "http://%.*s",
+    int m = snprintf(urlbuf, sizeof urlbuf, "%s://%.*s", schlen == 6 ? "https" : "http",
                      (int)(rn - schlen), rest + schlen);
     if (m <= 0 || (size_t)m >= sizeof urlbuf) return q_err(QE_DOMAIN);
     q_http_url_t u;
     if (q_http_client_url_parse(urlbuf, (size_t)m, &u) != 0) return q_err(QE_DOMAIN);
+    if (q_env_secondary()) return q_err(QE_NOUPDATE);               /* kdbx/ref/each.md:78-80 */
+    if (!q_env_get(ray_sym_intern_runtime(".z.ws", 5)))                /* kdbx websockets.md:108 */
+        return q_err_name(".z.ws undefined", 15);
 
     /* kdb's fixed key: KX pages print only its accept (kb/websockets.md:130,165). */
     static const char key[] = "x3JJHMbDL1EzLkh9GBhXDw==";
@@ -245,11 +220,20 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
         free(req); return q_err(QE_LIMIT);
     }
     size_t reqlen = head + (size_t)extra;
+    /* RFC 6455 §4.1: an answered subprotocol or extension must be one the request offered */
+    const char* rm; const char* rp; size_t rml, rpl, nrq = 32; int rminor;
+    struct phr_header rq[32];
+    if (phr_parse_request(req, reqlen, &rm, &rml, &rp, &rpl, &rminor, rq, &nrq, 0) <= 0) nrq = 0;
+    bool offer_ext = q_ws_hdr_find(rq, nrq, "sec-websocket-extensions") != NULL;
+    bool offer_pro = q_ws_hdr_find(rq, nrq, "sec-websocket-protocol") != NULL;
 
     /* Connect + send + read the handshake response (blocking, pre-poll). */
     const char* err = "conn";
     ray_sock_t fd = q_http_client_connect(u.host, u.port, Q_WS_CONNECT_MS, &err);
     if (fd == RAY_INVALID_SOCK) { free(req); return ray_error(err, NULL); }
+    if (u.scheme == 1 && q_tls_client_start(fd, u.host, false, &err) != 0) {
+        free(req); ray_sock_close(fd); return ray_error(err, NULL);
+    }
     int64_t deadline = ws_now_ms() + Q_WS_HS_MS;
     if (q_http_client_send_all(fd, req, reqlen, Q_WS_HS_MS) != 0) {
         free(req); ray_sock_close(fd); return q_err(QE_CONN);
@@ -277,17 +261,19 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     /* RFC 6455 §4.1: 101 must carry Upgrade: websocket, Connection contains the
      * `upgrade` token, and a matching Sec-WebSocket-Accept.  Any miss is a
      * broken handshake -> refused-class 'conn (D-C), socket closed, no fd leak. */
-    const struct phr_header* up = ws_hdr(h, nh, "upgrade");
-    const struct phr_header* co = ws_hdr(h, nh, "connection");
-    const struct phr_header* ah = ws_hdr(h, nh, "sec-websocket-accept");
-    int ok = up && ws_tok_ieq(up->value, up->value_len, "websocket") &&
-             co && ws_list_has(co->value, co->value_len, "upgrade") &&
+    const struct phr_header* up = q_ws_hdr_find(h, nh, "upgrade");
+    const struct phr_header* co = q_ws_hdr_find(h, nh, "connection");
+    const struct phr_header* ah = q_ws_hdr_find(h, nh, "sec-websocket-accept");
+    const struct phr_header* ext = q_ws_hdr_find(h, nh, "sec-websocket-extensions");
+    int ok = up && q_ws_list_has(up->value, up->value_len, "websocket") &&
+             co && q_ws_list_has(co->value, co->value_len, "upgrade") &&
              ah && ah->value_len == sizeof accept - 1 &&
-             memcmp(ah->value, accept, ah->value_len) == 0;
+             memcmp(ah->value, accept, ah->value_len) == 0 &&
+             (offer_ext || !ext) && (offer_pro || !q_ws_hdr_find(h, nh, "sec-websocket-protocol"));
     if (!ok) { free(resp); ray_sock_close(fd); return q_err(QE_CONN); }
 
-    /* Success: register the fd as a client WS poll handle. */
-    q_ws_conn_t* c = q_ws_conn_new_role(1);
+    /* Success: register the fd as a client WS poll handle, inflating what the server compresses. */
+    q_ws_conn_t* c = q_ws_conn_new(Q_WS_CLIENT, ext && q_ws_list_has(ext->value, ext->value_len, "permessage-deflate"));
     if (!c) { free(resp); ray_sock_close(fd); return q_err(QE_OOM); }
     int64_t id = ray_ws_client_register(fd, c);
     if (id < 0) { q_ws_conn_free(c); free(resp); ray_sock_close(fd); return q_err(QE_CONN); }

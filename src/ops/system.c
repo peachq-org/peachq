@@ -738,7 +738,7 @@ ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     /* No serde-size precheck (Phase C) — see ray_hsend_fn above. */
     ray_err_t rc = ray_ipc_send_async(h, msg);
     if (rc != RAY_OK)
-        return ray_error("io", "ipc async send failed");
+        return ray_error(ray_err_code_str(rc), "ipc async send failed");
     return RAY_NULL_OBJ;
 }
 

@@ -32,6 +32,14 @@ uint8_t* q_gz_inflate_coding(const uint8_t* src, size_t src_len, int coding, siz
 uint8_t* q_gz_deflate_zlib(const uint8_t* src, size_t src_len, int level,
                            size_t* out_len, const char** err);
 
+/* A permessage-deflate sender (RFC 7692): one raw stream whose window every message shares, as kdb's does
+ * (kdbx/how_to/io_and_communication/websockets.md § Compression: 47022 bytes for 1000 messages).  q_gz_msg_deflate is the next message sync-flushed, its
+ * 00 00 ff ff tail dropped (§7.2.1); contract as q_gz_deflate. */
+typedef struct q_gz_msg q_gz_msg_t;
+q_gz_msg_t* q_gz_msg_new(void);
+uint8_t*    q_gz_msg_deflate(q_gz_msg_t* s, const uint8_t* src, size_t src_len, size_t* out_len, const char** err);
+void        q_gz_msg_free(q_gz_msg_t* s);
+
 /* Inflate ONE RFC 1950 zlib stream from src into out[0..out_cap), verifying
  * its adler32.  A zlib stream is self-terminating, so *consumed
  * reports the input bytes it used and anything after it is left untouched —
@@ -60,6 +68,10 @@ int  q_gz_raw_reset(q_gz_raw_t* s);
 int  q_gz_raw_step(q_gz_raw_t* s, const uint8_t* in, size_t in_len, size_t* in_used,
                    uint8_t* out, size_t out_cap, size_t* out_len);
 void q_gz_raw_free(q_gz_raw_t* s);
+/* All of src through s into one malloc'd buffer of at most cap bytes, s kept for the input that follows (a
+ * permessage-deflate connection's shared window).  Contract as q_gz_inflate. */
+uint8_t* q_gz_raw_inflate(q_gz_raw_t* s, const uint8_t* src, size_t src_len, size_t cap,
+                          size_t* out_len, const char** err);
 
 uint32_t q_gz_crc32(uint32_t crc, const uint8_t* p, size_t n);
 

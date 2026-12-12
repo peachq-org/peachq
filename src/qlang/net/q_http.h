@@ -64,7 +64,7 @@ int q_http_send_all(ray_sock_t fd, const void* buf, size_t len, int secs);
 
 /* Serve one complete request-header block: 401 on authed listeners, `.z.ph`
  * override for GET when set, else the static file server; a GET with
- * `Upgrade: websocket` routes to q_ws_handshake — returns 1 when the
+ * `Upgrade: websocket` routes to q_ws_handshake — returns its nonzero flags when the
  * connection upgraded to WebSocket (101 sent; caller switches protocol),
  * else 0 (response fully handled: file/404/400/426/501...).  Non-GET -> 501;
  * unparseable -> 400.  Never closes fd (the caller owns the socket). */

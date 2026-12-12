@@ -104,6 +104,7 @@ const char* ray_err_code_str(ray_err_t e) {
         [RAY_ERR_RESERVED] = "reserve",
         [RAY_ERR_VERSION] = "version",
         [RAY_ERR_NOUPDATE] = "noupdate",
+        [RAY_ERR_UTF8]    = "utf8",
     };
     if ((unsigned)e >= sizeof(codes)/sizeof(codes[0])) return "error";
     return codes[e];

@@ -32,21 +32,16 @@ static uInt gz_take(size_t* left) {
     return (uInt)k;
 }
 
-/* One deflate stream into a malloc'd buffer with `head` bytes free before it and
- * `tail` after; *zlen is the stream's width.  memLevel 8 and the default strategy
- * are deflateInit's, so wbits 15 is compress2 — the call kdb's blocks reproduce.
- * The buffer starts at half the input and grows; deflate's bytes do not depend on
- * how its input or output is split. */
-static uint8_t* gz_deflate(const uint8_t* src, size_t n, int level, int wbits,
-                           size_t head, size_t tail, size_t* zlen, const char** err) {
-    z_stream zs;
-    memset(&zs, 0, sizeof zs);
-    if (deflateInit2(&zs, level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-        *err = "wsfull"; return NULL;
-    }
+/* zs's output for src into a malloc'd buffer with `head` bytes free before it and `tail` after; *zlen is its width.
+ * The buffer starts at half the input and grows; deflate's bytes do not depend on how its input or output is split.
+ * Z_FINISH ends the stream; Z_SYNC_FLUSH leaves it open, done once zlib leaves output room after the last input
+ * (its documented completion). */
+static uint8_t* gz_deflate_run(z_stream* zs, const uint8_t* src, size_t n, int flush,
+                               size_t head, size_t tail, size_t* zlen, const char** err) {
     size_t room = n / 2 + 64, done = 0, in_left = n;
     uint8_t* out = (uint8_t*)malloc(head + room + tail);
-    zs.next_in = src;
+    zs->next_in = src;
+    zs->avail_in = 0;
     int rc = Z_OK;
     while (out && rc == Z_OK) {
         if (done == room) {
@@ -56,17 +51,31 @@ static uint8_t* gz_deflate(const uint8_t* src, size_t n, int level, int wbits,
             out = bigger;
             room = grown;
         }
-        if (zs.avail_in == 0) zs.avail_in = gz_take(&in_left);
+        if (zs->avail_in == 0) zs->avail_in = gz_take(&in_left);
         size_t free_out = room - done;
-        zs.next_out = out + head + done;
-        zs.avail_out = gz_take(&free_out);
-        uInt before = zs.avail_out;
-        rc = deflate(&zs, in_left ? Z_NO_FLUSH : Z_FINISH);
-        done += before - zs.avail_out;
+        zs->next_out = out + head + done;
+        zs->avail_out = gz_take(&free_out);
+        uInt before = zs->avail_out;
+        rc = deflate(zs, in_left ? Z_NO_FLUSH : flush);
+        done += before - zs->avail_out;
+        if (rc == Z_OK && flush == Z_SYNC_FLUSH && !in_left && !zs->avail_in && zs->avail_out) rc = Z_STREAM_END;
     }
-    deflateEnd(&zs);
     if (!out || rc != Z_STREAM_END) { free(out); *err = "wsfull"; return NULL; }
     *zlen = done;
+    return out;
+}
+
+/* One whole deflate stream.  memLevel 8 and the default strategy are deflateInit's, so wbits 15 is compress2 — the
+ * call kdb's blocks reproduce. */
+static uint8_t* gz_deflate(const uint8_t* src, size_t n, int level, int wbits,
+                           size_t head, size_t tail, size_t* zlen, const char** err) {
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (deflateInit2(&zs, level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        *err = "wsfull"; return NULL;
+    }
+    uint8_t* out = gz_deflate_run(&zs, src, n, Z_FINISH, head, tail, zlen, err);
+    deflateEnd(&zs);
     return out;
 }
 
@@ -132,6 +141,8 @@ uint8_t* q_gz_deflate(const uint8_t* src, size_t src_len, int level,
 
 static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
                                 size_t* out_len, const char** err);
+static uint8_t* gz_inflate_run(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
+                               size_t* out_len, const char** err);
 
 /* KX csv (csv/init.q:176-182, its KDB-X CI) reads .Q.gz of a file cut short as what inflated: the first member is
  * inflated until it or the input ends, and its footer goes unchecked. */
@@ -197,6 +208,28 @@ uint8_t* q_gz_deflate_zlib(const uint8_t* src, size_t src_len, int level,
     return p;
 }
 
+struct q_gz_msg { z_stream zs; };
+
+q_gz_msg_t* q_gz_msg_new(void) {
+    q_gz_msg_t* s = (q_gz_msg_t*)calloc(1, sizeof *s);
+    if (s && deflateInit2(&s->zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(s); s = NULL;
+    }
+    return s;
+}
+
+uint8_t* q_gz_msg_deflate(q_gz_msg_t* s, const uint8_t* src, size_t src_len, size_t* out_len, const char** err) {
+    uint8_t* p = gz_deflate_run(&s->zs, src, src_len, Z_SYNC_FLUSH, 0, 0, out_len, err);
+    if (p) { *out_len -= 4; *err = NULL; }
+    return p;
+}
+
+void q_gz_msg_free(q_gz_msg_t* s) {
+    if (!s) return;
+    deflateEnd(&s->zs);
+    free(s);
+}
+
 struct q_gz_raw { z_stream zs; };
 
 static q_gz_raw_t* gz_stream_new(int wbits) {
@@ -228,10 +261,10 @@ void q_gz_raw_free(q_gz_raw_t* s) {
     free(s);
 }
 
-/* z's stream from src into one malloc'd buffer of at most cap bytes, z freed.  `more`: a stream that ends before the
+/* z's stream from src into one malloc'd buffer of at most cap bytes, z kept.  `more`: a stream that ends before the
  * input is followed by another gzip member; `cut`: the first stream's end, or the input's, ends the read. */
-static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
-                                size_t* out_len, const char** err) {
+static uint8_t* gz_inflate_run(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
+                               size_t* out_len, const char** err) {
     size_t room = src_len < cap / 4 ? src_len * 4 + 64 : cap, at = 0, done = 0;
     if (room > cap) room = cap;
     uint8_t* out = z ? (uint8_t*)malloc(room ? room : 1) : NULL;
@@ -250,7 +283,6 @@ static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_le
         if (rc < 0) break;
         int stuck = rc == 0 && !used && !made && done < room;          /* the input ended inside a stream */
         if (cut ? rc == 1 || stuck : rc == 1 && at == src_len) {
-            q_gz_raw_free(z);
             *out_len = done;
             *err = NULL;
             return out;
@@ -258,8 +290,19 @@ static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_le
         if (stuck || (rc == 1 && (!more || q_gz_raw_reset(z) != 0))) break;
     }
     free(out);
-    q_gz_raw_free(z);
     return NULL;
+}
+
+static uint8_t* gz_inflate_grow(q_gz_raw_t* z, const uint8_t* src, size_t src_len, size_t cap, int more, int cut,
+                                size_t* out_len, const char** err) {
+    uint8_t* out = gz_inflate_run(z, src, src_len, cap, more, cut, out_len, err);
+    q_gz_raw_free(z);
+    return out;
+}
+
+uint8_t* q_gz_raw_inflate(q_gz_raw_t* s, const uint8_t* src, size_t src_len, size_t cap,
+                          size_t* out_len, const char** err) {
+    return gz_inflate_run(s, src, src_len, cap, 0, 1, out_len, err);
 }
 
 uint8_t* q_gz_inflate_coding(const uint8_t* src, size_t src_len, int coding, size_t cap,

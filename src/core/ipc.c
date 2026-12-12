@@ -1161,9 +1161,9 @@ static ray_t* ipc_read_http(ray_poll_t* poll, ray_selector_t* sel)
         ray_eval_set_restricted(prev_restricted);
         ray_eval_set_blocked(prev_blocked);
         ipc_ctx_set(hprev, hpp);
-        /* 1 = 101 sent (kb/websockets.md): switch this connection to the WS
+        /* nonzero = 101 sent (kb/websockets.md): switch this connection to the WS
          * frame pump.  Alloc failure after the 101 just closes (plan D13). */
-        if (up == 1 && (cd->ws = q_ws_conn_new()) != NULL) {
+        if (up && (cd->ws = q_ws_conn_new(Q_WS_SERVER, up & Q_WS_DEFLATE)) != NULL) {
             ray_sys_free(cd->http_buf);
             cd->http_buf = NULL; cd->http_len = 0; cd->http_cap = 0;
             cd->phase = RAY_IPC_PHASE_WS;
@@ -1961,6 +1961,7 @@ int64_t ray_ipc_conn_list(ray_ipc_conn_info_t* out, int64_t cap)
             out[n].fd        = sel->fd;
             out[n].inbound   = cd->listener_id != -1;
             out[n].ws        = sel->rx.read_fn == ipc_read_ws;
+            out[n].zip       = out[n].ws ? q_ws_conn_deflate((q_ws_conn_t*)cd->ws) : conn_zip_ok(cd);
             out[n].open_ns   = cd->open_ns;
             out[n].user_sym  = conn_user_sym(cd);
             out[n].peer_addr = cd->peer_addr;
@@ -2470,8 +2471,7 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
      * kdb-IPC bytes — the `neg[h] msg` reply path (ref/dotz.md §.z.ws). */
     ray_err_t rc;
     if (sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS)
-        rc = q_ws_send((q_ws_conn_t*)((ray_ipc_conn_data_t*)sel->data)->ws,
-                       (ray_sock_t)sel->fd, msg) == 0 ? RAY_OK : RAY_ERR_IO;
+        rc = q_ws_send((q_ws_conn_t*)((ray_ipc_conn_data_t*)sel->data)->ws, (ray_sock_t)sel->fd, msg);
     else
         rc = (!sel || conn_queue_msg(sel, msg, RAY_IPC_MSG_ASYNC,
                                      conn_zip_ok((ray_ipc_conn_data_t*)sel->data)) < 0)
@@ -2483,7 +2483,8 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
 /* `-25!(handles;msg)` (kdbx/ref/internal.md:284-286).  Every handle is checked, and the kdb frame serialized,
  * BEFORE anything is queued, which is what makes "no messages will have been sent" on failure true.  The kdb
  * handles share that one frame (and one compressed copy of it); a WS handle gets its own framing (q_ws.c).
- * RAY_ERR_TYPE for a bad handle or a message a WS handle cannot carry, the serializer's own code for a value with
+ * RAY_ERR_TYPE for a bad handle or a message a WS handle cannot carry (RAY_ERR_UTF8 for text that is not UTF-8), the
+ * serializer's own code for a value with
  * no wire form, RAY_ERR_OOM when a queue node cannot be allocated. */
 ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
 {
@@ -2503,7 +2504,7 @@ ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
     for (int64_t i = 0; i < n && rc == RAY_OK; i++) {
         ray_selector_t* sel = conn_resolve(NULL, handles[i]);
         bool ws = sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS;
-        if (!sel || (ws && !q_ws_sendable(msg))) rc = RAY_ERR_TYPE;
+        rc = !sel ? RAY_ERR_TYPE : ws ? q_ws_check(msg) : RAY_OK;
         kdb |= !ws;
     }
     ray_t* frame = (rc == RAY_OK && kdb) ? q_wire_serialize(msg, RAY_IPC_MSG_ASYNC) : NULL;
@@ -2518,7 +2519,7 @@ ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
         ray_selector_t* sel = conn_resolve(NULL, handles[i]);
         ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
         if (cd->phase == RAY_IPC_PHASE_WS) {
-            if (q_ws_send((q_ws_conn_t*)cd->ws, (ray_sock_t)sel->fd, msg) != 0) rc = RAY_ERR_OOM;
+            rc = q_ws_send((q_ws_conn_t*)cd->ws, (ray_sock_t)sel->fd, msg);
             continue;
         }
         if (conn_zip_ok(cd) && !zipped) { ray_retain(frame); zipped = frame_apply_zip(frame, true); }
