@@ -42,9 +42,9 @@
 
 #define Q_HTTP_MAX_HEADERS 64
 #define Q_HTTP_MAX_PATH    1024
-#define Q_HTTP_MAX_FILE    (32ll * 1024 * 1024)   /* served-file / POST-body cap (slice) */
+#define Q_HTTP_MAX_FILE    (32ll * 1024 * 1024)   /* served-file / request-body cap (slice) */
 #define Q_HTTP_SEND_SECS   30                     /* whole-response send deadline */
-#define Q_HTTP_RECV_SECS   30                     /* whole POST-body read deadline */
+#define Q_HTTP_RECV_SECS   30                     /* whole request-body read deadline */
 #define Q_HTTP_GZIP_MIN    2000                   /* body chars before gzip (kb/http.md L54, V4.0) */
 #define Q_HTTP_GZIP_LEVEL  6                      /* deflate level (doc-neutral; balanced) */
 
@@ -122,11 +122,8 @@ static int send_bounded(ray_sock_t fd, const void* buf, size_t len, int secs) {
     return 0;
 }
 
-/* Bounded-deadline body read: the frozen ipc.c accumulator stops at the header
- * terminator (\r\n\r\n), so a POST body is still unread in the socket.  fd is
- * non-blocking in the poll loop — poll for readability like http_send does for
- * writability.  Synchronous in-poll read is a temporary degradation (a slow
- * POST stalls the loop); the async body state machine belongs in frozen ipc.c.
+/* ipc.c stops at the header terminator. Read exactly the declared body on
+ * the non-blocking socket. A slow upload can stall the poll loop while we wait.
  * Returns 0 (want bytes read) / -1 (error/timeout/early close). */
 static int http_recv_n(ray_sock_t fd, uint8_t* buf, size_t want) {
     size_t got = 0;
@@ -733,16 +730,13 @@ static int zph_dispatch(ray_sock_t fd, const char* target, size_t tlen,
     return zh_dispatch_call(fd, NULL, 0, target, tlen, hdrs, nh, ".z.ph", true, true);
 }
 
-/* `.z.pp` (HTTP POST) — requestText is the target without its leading '/', a space,
- * then the body (kdbx http.md:66; the body is read from the socket, as the ipc.c
- * accumulator stops at the header terminator).  No `.z.pp`
- * set -> 501 (peachq policy; ref/dotz.md pins no default).  Transfer-Encoding on
- * the request -> 400 (chunked request bodies deferred).  Sends a response in
- * every branch; answers zh_dispatch_call's flags. */
-static int zpp_dispatch(ray_sock_t fd, const char* target, size_t tlen,
-                        const struct phr_header* hdrs, size_t nh)
+/* POST passes (requestText; headers) to .z.pp. The .z.pm methods prepend
+ * the method symbol. Both read the same length-framed body (kdbx http.md:66). */
+static int zh_dispatch_body(ray_sock_t fd, const char* method, size_t mlen,
+                              const char* target, size_t tlen, const struct phr_header* hdrs, size_t nh)
 {
-    if (!q_env_get(ray_sym_intern_runtime(".z.pp", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return 0; }
+    const char* which = method ? ".z.pm" : ".z.pp";
+    if (!q_env_get(ray_sym_intern_runtime(which, strlen(which)))) { q_http_send_simple(fd, 501, "Not Implemented"); return 0; }
 
     int64_t cl = 0; bool have_cl = false;
     for (size_t i = 0; i < nh; i++) {
@@ -770,6 +764,9 @@ static int zpp_dispatch(ray_sock_t fd, const char* target, size_t tlen,
     }
 
     if (tlen && target[0] == '/') { target++; tlen--; }
+    /* Preserve the separator on empty POST. A bodyless .z.pm gets just the path. */
+    if (method && !cl)
+        return zh_dispatch_call(fd, method, mlen, target, tlen, hdrs, nh, which, false, false);
     size_t n = tlen + 1 + (size_t)cl;
     char* text = (char*)ray_sys_alloc(n);
     if (!text) { q_http_send_simple(fd, 500, "Internal Server Error"); return 0; }
@@ -779,23 +776,9 @@ static int zpp_dispatch(ray_sock_t fd, const char* target, size_t tlen,
         ray_sys_free(text);
         q_http_send_simple(fd, 400, "Bad Request"); return 0;
     }
-    int r = zh_dispatch_call(fd, NULL, 0, text, n, hdrs, nh, ".z.pp", false, false);
+    int r = zh_dispatch_call(fd, method, mlen, text, n, hdrs, nh, which, false, false);
     ray_sys_free(text);
     return r;
-}
-
-/* `.z.pm` (HTTP OPTIONS/PUT/DELETE/PATCH — ref/dotz.md) — 3-item
- * (methodSym; target; hdrDict) arg.  No `.z.pm` set -> 501 (peachq policy;
- * dotz.md pins no default).  requestText = the request-target with leading '/'
- * stripped (`.z.ph` normalization); PUT/PATCH request bodies are not read
- * (Drefzd), so q_http_respond closes the connection after one. */
-static int zpm_dispatch(ray_sock_t fd, const char* method, size_t mlen,
-                        const char* target, size_t tlen,
-                        const struct phr_header* hdrs, size_t nh)
-{
-    if (!q_env_get(ray_sym_intern_runtime(".z.pm", 5))) { q_http_send_simple(fd, 501, "Not Implemented"); return 0; }
-    if (tlen && target[0] == '/') { target++; tlen--; }
-    return zh_dispatch_call(fd, method, mlen, target, tlen, hdrs, nh, ".z.pm", false, false);
 }
 
 /* The auth rejection (`.z.ac` 0, failed basic auth): the bytes kdbx http.md § Authenticate requests prints. */
@@ -875,32 +858,6 @@ static bool request_has_body(const struct phr_header* hdrs, size_t nh) {
     return q_ws_hdr_find(hdrs, nh, "transfer-encoding") || (cl && !str_ieq(cl->value, cl->value_len, "0"));
 }
 
-/* The methods that read no request body: HEAD, the `.z.pm` methods, GET. */
-static int respond_bodyless(ray_sock_t fd, const char* method, size_t mlen, const char* target, size_t tlen,
-                            const struct phr_header* hdrs, size_t nh) {
-    /* HEAD is GET with the body dropped at the send (RFC 7231 §4.3.2): kdb's HEAD is undocumented, and this way
-     * every handler right for GET is right for HEAD, `.z.pm` unchanged. */
-    if (mlen == 4 && memcmp(method, "HEAD", 4) == 0) {
-        g_head = 0;
-        g_head_fd = fd;
-        int r = respond_get(fd, target, tlen, hdrs, nh, false);
-        g_head = -1;
-        return r;
-    }
-    if (!(mlen == 3 && memcmp(method, "GET", 3) == 0)) {
-        /* `.z.pm` methods (ref/dotz.md L739-744): OPTIONS/PUT/DELETE/PATCH.
-         * Any other unknown method is 501. */
-        bool pm = (mlen == 7 && memcmp(method, "OPTIONS", 7) == 0) ||
-                  (mlen == 3 && memcmp(method, "PUT",     3) == 0) ||
-                  (mlen == 6 && memcmp(method, "DELETE",  6) == 0) ||
-                  (mlen == 5 && memcmp(method, "PATCH",   5) == 0);
-        if (pm) return zpm_dispatch(fd, method, mlen, target, tlen, hdrs, nh);
-        q_http_send_simple(fd, 501, "Not Implemented");
-        return 0;
-    }
-    return respond_get(fd, target, tlen, hdrs, nh, true);
-}
-
 int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
                    bool auth_required)
 {
@@ -926,9 +883,27 @@ int q_http_respond(ray_sock_t fd, const uint8_t* req, size_t len,
     }
 
     if (mlen == 4 && memcmp(method, "POST", 4) == 0)
-        return zpp_dispatch(fd, target, tlen, hdrs, nh);   /* `.z.pp` override, else 501 */
-    int r = respond_bodyless(fd, method, mlen, target, tlen, hdrs, nh);
-    /* A body left unread would be parsed as the next request (Drefzd). */
+        return zh_dispatch_body(fd, NULL, 0, target, tlen, hdrs, nh);
+    if ((mlen == 7 && memcmp(method, "OPTIONS", 7) == 0) ||
+        (mlen == 3 && memcmp(method, "PUT",     3) == 0) ||
+        (mlen == 6 && memcmp(method, "DELETE",  6) == 0) ||
+        (mlen == 5 && memcmp(method, "PATCH",   5) == 0))
+        return zh_dispatch_body(fd, method, mlen, target, tlen, hdrs, nh);
+
+    /* HEAD uses GET without upgrades or response body (RFC 9110 §9.3.2). */
+    int r;
+    if (mlen == 4 && memcmp(method, "HEAD", 4) == 0) {
+        g_head = 0;
+        g_head_fd = fd;
+        r = respond_get(fd, target, tlen, hdrs, nh, false);
+        g_head = -1;
+    } else if (mlen == 3 && memcmp(method, "GET", 3) == 0) {
+        r = respond_get(fd, target, tlen, hdrs, nh, true);
+    } else {
+        q_http_send_simple(fd, 501, "Not Implemented");
+        return 0;
+    }
+    /* GET and HEAD leave any request body unread. Never parse it as another request. */
     return request_has_body(hdrs, nh) ? r & ~Q_HTTP_KEEP : r;
 }
 
