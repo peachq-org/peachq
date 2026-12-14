@@ -458,6 +458,7 @@ static int url_of(ray_t* x, char* out, size_t outsz, size_t* n) {
  * `Accept-Ranges` first (the DuckDB policy measured in the 2026-08-24 brief). */
 typedef struct {
     int         head;
+    int         proxy_env;   /* dotq.md#hg: resource reads and .Q.hmb stay direct */
     const char* method;      /* `.Q.hmb`'s verb; NULL = POST/HEAD/GET from mime and head */
     const char* mime; size_t mime_len;
     const char* body; size_t body_len;
@@ -474,14 +475,15 @@ static ray_t* http_body(const http_req_t* r, const char* p, size_t n) {
                        : ray_charv(p, (int64_t)n);
 }
 
-static int host_ieq(const char* a, const char* b) {   /* DNS names are case-insensitive */
-    for (; *a && *b; a++, b++) {
+/* Compare a complete host with a DNS name of n bytes, ignoring ASCII case. */
+static int host_ieq(const char* a, const char* b, size_t n) {
+    for (; *a && n; a++, b++, n--) {
         unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
         if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + 32);
         if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + 32);
         if (x != y) return 0;
     }
-    return *a == *b;
+    return !*a && !n;
 }
 
 /* Resolve a `Location` against the URL that answered it (RFC 3986 §5.2 reference
@@ -583,6 +585,25 @@ void q_http_client_resp_free(q_http_resp_t* r) {
     memset(r, 0, sizeof *r);
 }
 
+/* kdbx/ref/dotq.md:1125-1132. Empty settings act as unset. A domain matches
+ * the host itself or a suffix starting at a label boundary, independent of port. */
+static const char* http_proxy_for(const char* host) {
+    const char* list = getenv("no_proxy");
+    if (!list || !*list) list = getenv("NO_PROXY");
+    size_t len = strlen(host);
+    while (list && *list) {
+        list += strspn(list, ", \t");
+        size_t n = strcspn(list, ", \t");
+        if (*list == '.') { list++; n--; }
+        if (n && n <= len && (n == len || host[len - n - 1] == '.') &&
+            host_ieq(host + len - n, list, n)) return NULL;
+        list += n;
+    }
+    const char* proxy = getenv("http_proxy");
+    if (!proxy || !*proxy) proxy = getenv("HTTP_PROXY");
+    return proxy && *proxy ? proxy : NULL;
+}
+
 /* Shared request driver — THE one place a 3xx is followed (`.Q.hg`, `.Q.hp`, `.Q.hmb`
  * and the read0/read1 slice all ride it; q_http_client_raw does not).  Returns the
  * body (charv, or bytes when the caller asked) or a bare-class ray_error. */
@@ -627,17 +648,27 @@ static ray_t* http_do(ray_t* urlv, const http_req_t* r)
                               (int)mime_len, mime, body_len);
             if (cl < 0 || (size_t)cl >= sizeof ctype) return q_err(QE_LIMIT);
         }
-        char req[2048];
+        /* Redirects can change both the scheme and the excluded domain. Only
+         * the peer and request target change, never the origin headers. */
+        const char* proxy = r->proxy_env && !u.scheme ? http_proxy_for(u.host) : NULL;
+        q_http_url_t peer;
+        int forward = proxy != NULL;
+        if (forward && (q_http_client_url_parse(proxy, strlen(proxy), &peer) || peer.scheme))
+            return q_err(QE_DOMAIN);
+
+        char req[2048 + sizeof hosthdr + sizeof "http://"];
         int rl = snprintf(req, sizeof req,
-            "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: " Q_HTTP_USER_AGENT "\r\n"
+            "%s %s%s%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: " Q_HTTP_USER_AGENT "\r\n"
             "%s%s%s%s\r\n",
-            method, u.path, hosthdr, accept_enc, ctype, rangehdr, authhdr);
+            method, forward ? "http://" : "", forward ? hosthdr : "", u.path, hosthdr,
+            accept_enc, ctype, rangehdr, authhdr);
         if (rl < 0 || (size_t)rl >= sizeof req) return q_err(QE_LIMIT);
 
         const char* err = "conn";
         ray_t* result = NULL;
         size_t rlen = 0;
-        char* resp = http_exchange(&u, req, (size_t)rl, body, mime ? body_len : 0, r->head, &rlen, &err);
+        char* resp = http_exchange(forward ? &peer : &u, req, (size_t)rl, body,
+                                   mime ? body_len : 0, r->head, &rlen, &err);
         if (!resp) return q_err_from_text(err, strlen(err));
         int st; const char* rbody; size_t rbl; int coding = 0; q_http_span_t loc;
         int ex = q_http_client_extract(resp, rlen, &st, &rbody, &rbl, &coding, r->head, r->clen, &loc);
@@ -653,7 +684,7 @@ static ray_t* http_do(ray_t* urlv, const http_req_t* r)
                 if ((st == 303 && !r->head) || ((st == 301 || st == 302) && is_post)) {
                     method = "GET"; mime = NULL; body = NULL; body_len = 0;
                 }
-                if (!nu.userinfo[0] && host_ieq(nu.host, u.host))
+                if (!nu.userinfo[0] && host_ieq(nu.host, u.host, strlen(u.host)))
                     memcpy(nu.userinfo, u.userinfo, sizeof nu.userinfo);
                 u = nu;
                 free(resp);
@@ -684,7 +715,7 @@ static ray_t* http_do(ray_t* urlv, const http_req_t* r)
 }
 
 ray_t* q_dotq_hg_fn(ray_t* x) {
-    http_req_t r = { .roff = -1 };
+    http_req_t r = { .proxy_env = 1, .roff = -1 };
     return http_do(x, &r);
 }
 
@@ -695,7 +726,7 @@ ray_t* q_dotq_hp_fn(ray_t** args, int64_t nargs) {
     const char* mp; int64_t ml; const char* bp; int64_t bl;
     if (!mimev || !q_str_text_bytes(mimev, &mp, &ml)) return q_err(QE_TYPE);
     if (!bodyv || !q_str_text_bytes(bodyv, &bp, &bl)) return q_err(QE_TYPE);
-    http_req_t r = { .mime = mp, .mime_len = (size_t)ml,
+    http_req_t r = { .proxy_env = 1, .mime = mp, .mime_len = (size_t)ml,
                      .body = bp, .body_len = (size_t)bl, .roff = -1 };
     return http_do(args[0], &r);
 }
