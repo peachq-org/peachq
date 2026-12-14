@@ -589,16 +589,9 @@ static ray_t* map_unary(ray_unary_fn fn, ray_t* arg) {
         ray_t* z = probe_atom(arg);
         ray_t* probe = (z && !RAY_IS_ERR(z)) ? fn(z) : NULL;
         if (z) ray_release(z);
-        /* A kernel narrower than its published domain rejects the argument's
-         * own type while still admitting a long.  Ask the long before giving
-         * up, so the empty keeps the documented type. */
-        if (!probe || RAY_IS_ERR(probe)) {
-            probe_drop(probe);
-            ray_t* zl = ray_i64(0);
-            probe = probe_ok(zl) ? fn(zl) : NULL;
-            probe_drop(zl);
-        }
-        if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        /* the verb's domain admits a type whatever the count: type before length */
+        if (probe && RAY_IS_ERR(probe)) return probe;
+        if (probe && probe->type < 0) {
             int8_t t = (int8_t)(-probe->type);
             ray_release(probe);
             return ray_vec_new(t, 0);
@@ -606,13 +599,10 @@ static ray_t* map_unary(ray_unary_fn fn, ray_t* arg) {
         /* A probe answering a LIST per element (`string `a` is ,"a") makes the
          * empty result the empty GENERAL list — no typed vector can hold lists,
          * so `type string `symbol$()` is 0h, not 7h (ref/string.md). */
-        if (probe && !RAY_IS_ERR(probe)) {
+        if (probe) {
             ray_release(probe);
             return ray_list_new(0);
         }
-        /* The probe FAILED, so it named no type.  A TYPED empty keeps the long: whether a
-         * rejecting kernel should propagate its error is a separate ruling. */
-        if (probe) ray_error_free(probe);
         return ray_vec_new(RAY_I64, 0);
     }
 
@@ -747,23 +737,13 @@ static ray_t* map_binary(ray_binary_fn fn, const q_op_t* row, ray_t* l, ray_t* r
         ray_t* probe = (la && ra) ? fn(la, ra) : NULL;
         if (lc && la) ray_release(la);
         if (rc && ra) ray_release(ra);
-        /* same narrow-kernel retry as map_unary: `reciprocal` is 1%x, so the
-         * temporal domains ref/reciprocal.md publishes are reached through here */
-        if (!probe || RAY_IS_ERR(probe)) {
-            probe_drop(probe);
-            ray_t* lz = lc ? ray_i64(0) : l;
-            ray_t* rz = rc ? ray_i64(0) : r;
-            probe = (lz && rz) ? fn(lz, rz) : NULL;
-            if (lc) probe_drop(lz);
-            if (rc) probe_drop(rz);
-        }
-        if (probe && !RAY_IS_ERR(probe) && probe->type < 0) {
+        if (probe && RAY_IS_ERR(probe)) return probe;   /* type before length, as map_unary */
+        if (probe && probe->type < 0) {
             int8_t t = (int8_t)(-probe->type);
             ray_release(probe);
             return ray_vec_new(t, 0);
         }
-        if (probe && RAY_IS_ERR(probe)) ray_error_free(probe);
-        else if (probe) ray_release(probe);
+        if (probe) ray_release(probe);
         return ray_vec_new(RAY_I64, 0);
     }
 

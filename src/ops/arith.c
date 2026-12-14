@@ -109,8 +109,7 @@ ray_t* ray_add_fn(ray_t* a, ray_t* b) {
      * temporal blocks, whose payload readers assume int slots.
      * z + num -> z, both orders (float add on days; a NaN payload rides the
      * add and the ctor canonicalizes non-finite results — decision 1).
-     * Int-null offsets need the explicit guard (INT_MIN is not NaN).
-     * z + z falls through to 'type (two absolute datetimes). */
+     * Int-null offsets need the explicit guard (INT_MIN is not NaN). */
     if (a->type == -RAY_DATETIME && is_numeric(b)) {
         if (RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_DATETIME);
         return ray_datetime(a->f64 + as_f64(b));
@@ -188,16 +187,14 @@ ray_t* ray_add_fn(ray_t* a, ray_t* b) {
         if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESTAMP);
         return ray_timestamp(wrap_add64(temporal_as_ns(a), temporal_as_ns(b)));
     }
-    /* p + p -> n (ref/add.md row p col p; EXAMPLE-pinned by
-     * basics/datatypes.md:163-166 `0p+ -0W 0Wp+1 -1` -> timespan). */
-    if (a->type == -RAY_TIMESTAMP && b->type == -RAY_TIMESTAMP) {
-        if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_TIMESPAN);
-        return ray_timespan(wrap_add64(a->i64, b->i64));
-    }
-    /* d + d and m + m -> i, the type d - d and m - m answer (ref/add.md:97-98) */
-    if (a->type == b->type && (a->type == -RAY_DATE || a->type == -RAY_MONTH)) {
-        if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(-RAY_I32);
-        return make_i32((int32_t)wrap_add64(as_i64(a), as_i64(b)));
+    /* two absolutes of one type add in the type their difference takes: p+p n, d+d and m+m i, z+z f
+     * (ref/add.md's diagonal; `0p+ -0W 0Wp+1 -1` is a timespan, basics/datatypes.md:163-166) */
+    if (a->type == b->type && (is_absolute_temporal(a) || a->type == -RAY_DATETIME)) {
+        int8_t rt = a->type == -RAY_TIMESTAMP ? -RAY_TIMESPAN : a->type == -RAY_DATETIME ? -RAY_F64 : -RAY_I32;
+        if (RAY_ATOM_IS_NULL(a) || RAY_ATOM_IS_NULL(b)) return ray_typed_null(rt);
+        return rt == -RAY_F64 ? make_f64(a->f64 + b->f64)
+             : rt == -RAY_I32 ? make_i32((int32_t)wrap_add64(as_i64(a), as_i64(b)))
+                              : ray_timespan(wrap_add64(a->i64, b->i64));
     }
 
     if (!is_numeric(a) || !is_numeric(b) || arith_char_refused(a->type, b->type))

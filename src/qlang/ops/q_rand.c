@@ -255,13 +255,12 @@ static ray_t* deal_indices(int64_t n, int64_t total) {
     return arr;
 }
 
-/* Deal/permute n indices then gather them from the list y (collapsed). */
+/* Deal/permute n indices then gather them from the list y. */
 static ray_t* deal_pick(int64_t n, ray_t* y) {
     ray_t* idx = deal_indices(n, q_count(y));
     if (!idx || RAY_IS_ERR(idx)) return idx;
-    ray_t* out = ray_at_fn(y, idx);
+    ray_t* out = q_index_at(y, &idx, 1);
     ray_release(idx);
-    if (out && out->type == RAY_LIST) { ray_t* c = q_list_collapse(out); ray_release(out); return c; }
     return out;
 }
 
@@ -281,7 +280,7 @@ ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
               ray_is_vec(x) || x->type == RAY_LIST))
         return q_search_find(x, y);         /* find / dict + keyed reverse lookup */
     int64_t nx;
-    if (!q_type_strict_i64(x, &nx)) return q_err(QE_TYPE);
+    if (!q_type_count_i64(x, &nx)) return q_err(QE_TYPE);
     if (RAY_ATOM_IS_NULL(x)) {                  /* 0N ? y — permute all items */
         if (y && (y->type == -RAY_I64 || y->type == -RAY_I32)) {
             int64_t m = q_type_iatom_val(y);
@@ -310,13 +309,8 @@ ray_t* q_roll_wrap(ray_t* x, ray_t* y) {
         }
         ray_t* idx = roll_vec(RAY_I64, (roll_t){.kind = ROLL_BELOW, .m = (uint64_t)q_count(y)}, n);
         if (!idx || RAY_IS_ERR(idx)) return idx;
-        ray_t* out = ray_at_fn(y, idx);
+        ray_t* out = q_index_at(y, &idx, 1);
         ray_release(idx);
-        if (out && out->type == RAY_LIST) {
-            ray_t* c = q_list_collapse(out);
-            ray_release(out);
-            return c;
-        }
         return out;
     }
     if (y && y->type < 0) {

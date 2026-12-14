@@ -577,7 +577,7 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
      * `float$"AC" -> 65 67f, ref/log.md:101; `date$"a" -> 2000.04.07, IsItQ) — via the byte cast, then cast. */
     if (x && (x->type == RAY_CHARV || x->type == -RAY_CHARV) &&
         (tag == RAY_I16 || tag == RAY_I32 || tag == RAY_I64 ||
-         tag == RAY_F32 || tag == RAY_F64 || RAY_IS_TEMPORAL(tag))) {
+         tag == RAY_F32 || tag == RAY_F64 || RAY_IS_TEMPORAL(tag) || RAY_IS_TEMPORALF(tag))) {
         ray_t* b = cast_u8(x);
         if (!b || RAY_IS_ERR(b)) return b;
         ray_t* r = q_dollar_cast(tag, b);

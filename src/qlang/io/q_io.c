@@ -1779,9 +1779,9 @@ ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
 /* ---- the verbs ---------------------------------------------------------- */
 
 /* q `hsym x` — sym atom/vector -> file symbol: prefix ':' unless already
- * present (ref/hsym.md). */
+ * present; the null symbol is returned unchanged (kdbx/ref/hsym.md:21). */
 static int64_t hsym_id(const char* p, size_t n) {
-    if (n > 0 && p[0] == ':') return ray_sym_intern_runtime(p, n);
+    if (n == 0 || p[0] == ':') return ray_sym_intern_runtime(p, n);
     char* buf = (char*)malloc(n + 1);
     if (!buf) return ray_sym_intern_runtime(":", 1);
     buf[0] = ':';
@@ -1804,7 +1804,6 @@ static ray_t* hsym_wrap_impl(ray_t* x) {
         if (!s) return q_err(QE_TYPE);
         const char* p = ray_str_ptr(s);
         size_t n = ray_str_len(s);
-        if (n > 0 && p[0] == ':') { ray_retain(x); return x; }
         return ray_sym(hsym_id(p, n));
     }
     if (x && x->type == RAY_SYM) {

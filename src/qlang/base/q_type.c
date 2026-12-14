@@ -270,9 +270,9 @@ int q_type_strict_i64(ray_t* x, int64_t* out) {
     }
 }
 
-/* The Take/Drop count slot: the strict set plus a bool atom read as 0/1 (#54 `(":"~first x)_x`,
+/* The count slot: the strict set plus a bool atom read as 0/1 (#54 `(":"~first x)_x`,
  * q2b.q:123 `(c1=3)_reverse …`, kdbslack req.q:282 `("."=first x)#"*"`; owner ruling 2026-09-17: an
- * int/bool count against a table is always first-n).  Every other count slot keeps the strict lane. */
+ * int/bool count against a table is always first-n).  til and roll read their count here too (ref/til.md:8). */
 int q_type_count_i64(ray_t* x, int64_t* out) {
     if (x && x->type == -RAY_BOOL) { *out = x->b8 ? 1 : 0; return 1; }
     return q_type_strict_i64(x, out);

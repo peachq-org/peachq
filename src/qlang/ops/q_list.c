@@ -219,7 +219,7 @@ ray_t* q_enlist_wrap(ray_t** args, int64_t n) {
 
 /* q `til` — any non-negative integer atom (ref/til.md: bool/byte/short/int
  * too); base ray_til_fn is i64-only, so narrower widths widen through the
- * q_type_strict_i64 index lane MINUS its temporal admits — `til 09:30` is
+ * q_type_count_i64 count lane MINUS its temporal admits — `til 09:30` is
  * 'type in q (and a timestamp payload would ask for exabytes).  Error paths
  * delegate unchanged, but for the two rules below. */
 ray_t* q_til_wrap(ray_t* x) {
@@ -227,10 +227,9 @@ ray_t* q_til_wrap(ray_t* x) {
     /* til is k's !x on an atom, so a symbol is key; a 0W count is 'limit (IsItQ 90_enumerated:1564,1571) */
     if (q_type_is_sym_atom(x)) return q_key_name(x->i64);
     if (x && x->type == -RAY_I64 && x->i64 == INT64_MAX) return q_err(QE_LIMIT);
-    if (x && x->type == -RAY_BOOL) n = x->b8 ? 1 : 0;
-    else if (!x || x->type == -RAY_I64 ||
-             RAY_IS_TEMPORAL32(-x->type) || RAY_IS_TEMPORAL64(-x->type) ||
-             !q_type_strict_i64(x, &n))
+    if (!x || x->type == -RAY_I64 ||
+        RAY_IS_TEMPORAL32(-x->type) || RAY_IS_TEMPORAL64(-x->type) ||
+        !q_type_count_i64(x, &n))
         return ray_til_fn(x);
     ray_t* a = ray_i64(n);
     ray_t* r = ray_til_fn(a);

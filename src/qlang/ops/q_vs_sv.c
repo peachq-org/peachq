@@ -111,38 +111,40 @@ static ray_t* sym_split(ray_t* y) {
     return out;
 }
 
-/* big-endian byte encode of a numeric scalar (0x0 vs y) -> U8 vector */
-static ray_t* byte_encode(ray_t* y) {
-    uint8_t b[8]; int w = 0; uint64_t bits = 0;
+/* y's internal representation, big-endian and right-aligned in b[16]: 0x0 vs y is its last `bytes` bytes and 0b vs y
+ * its last `bits` bits, one representation read two ways (ref/vs.md); a zero width is a type that reading refuses */
+typedef struct { int bytes, bits; } repr_w;
+static repr_w repr_of(ray_t* y, uint8_t b[16]) {
+    uint64_t v = 0;
+    repr_w w = {0, 0};
     switch (y->type) {
-    case -RAY_I16: w = 2; bits = (uint16_t)y->i16; break;
-    case -RAY_I32: w = 4; bits = (uint32_t)y->i32; break;
-    case -RAY_I64: w = 8; bits = (uint64_t)y->i64; break;
-    case -RAY_F32: { float f = (float)y->f64; uint32_t u; memcpy(&u, &f, 4);
-                     w = 4; bits = u; break; }
-    case -RAY_F64: { double d = y->f64; uint64_t u; memcpy(&u, &d, 8);
-                     w = 8; bits = u; break; }
-    default: return q_err(QE_TYPE);
+    case -RAY_BOOL:    v = y->b8;            w = (repr_w){0, 1};   break;
+    case -RAY_CHARV:   v = y->u8;            w = (repr_w){0, 8};   break;
+    case -RAY_BYTE_ONLY: v = y->u8;            w = (repr_w){1, 8};   break;
+    case -RAY_I16:     v = (uint16_t)y->i16; w = (repr_w){2, 16};  break;
+    case -RAY_I32:     v = (uint32_t)y->i32; w = (repr_w){4, 32};  break;
+    case -RAY_I64:     v = (uint64_t)y->i64; w = (repr_w){8, 64};  break;
+    case -RAY_F32: { float f = (float)y->f64; uint32_t u; memcpy(&u, &f, 4); v = u; w = (repr_w){4, 0}; break; }
+    case -RAY_F64:     memcpy(&v, &y->f64, 8); w = (repr_w){8, 0}; break;
+    case -RAY_GUID:    memcpy(b, ray_guid_bytes(y), 16); return (repr_w){16, 128};
+    default: break;
     }
-    for (int i = 0; i < w; i++) b[i] = (uint8_t)(bits >> (8 * (w - 1 - i)));
-    return ray_vec_from_raw(RAY_BYTE_ONLY, b, w);
+    memset(b, 0, 8);
+    for (int i = 0; i < 8; i++) b[8 + i] = (uint8_t)(v >> (56 - 8 * i));
+    return w;
 }
 
-/* big-endian bit decompose of an integer or guid scalar (0b vs y) -> BOOL vector */
+static ray_t* byte_encode(ray_t* y) {
+    uint8_t b[16];
+    int w = repr_of(y, b).bytes;
+    return w ? ray_vec_from_raw(RAY_BYTE_ONLY, b + 16 - w, w) : q_err(QE_TYPE);
+}
+
 static ray_t* bit_decompose(ray_t* y) {
-    int w = 0; uint64_t bits = 0; const uint8_t* g = NULL;
-    switch (y->type) {
-    case -RAY_BOOL: w = 1;  bits = y->b8 ? 1 : 0; break;
-    RAY_BYTE_ATOM_CASES: w = 8;  bits = (uint8_t)y->u8; break;
-    case -RAY_I16:  w = 16; bits = (uint16_t)y->i16; break;
-    case -RAY_I32:  w = 32; bits = (uint32_t)y->i32; break;
-    case -RAY_I64:  w = 64; bits = (uint64_t)y->i64; break;
-    case -RAY_GUID: w = 128; g = ray_guid_bytes(y); break;
-    default: return q_err(QE_TYPE);
-    }
-    uint8_t stackb[128];
-    for (int i = 0; i < w; i++) stackb[i] = (uint8_t)((g ? (uint64_t)g[i / 8] >> (7 - i % 8) : bits >> (w - 1 - i)) & 1);
-    return ray_vec_from_raw(RAY_BOOL, stackb, w);
+    uint8_t b[16], bits[128];
+    int w = repr_of(y, b).bits;
+    for (int i = 0; i < w; i++) bits[i] = (b[(128 - w + i) / 8] >> (7 - (128 - w + i) % 8)) & 1;
+    return w ? ray_vec_from_raw(RAY_BOOL, bits, w) : q_err(QE_TYPE);
 }
 
 /* ---- base-x encode: the widest leaf's digit count is fixed FIRST, so every leaf decomposes to the same width and

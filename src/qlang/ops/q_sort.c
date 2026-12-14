@@ -163,6 +163,15 @@ static int ord_cmp_items(ray_t* a, ray_t* b) {
 int q_sort_cmp(ray_t* a, ray_t* b) {
     if (a == b) return 0;
     if (!a || !b) return a ? 1 : -1;
+    if (q_enum_is(a) || q_enum_is(b)) {   /* an enum orders by its symbols (q_enum_meet), as the vector grade does */
+        ray_t* m[2];
+        ray_t* bad = q_enum_meet(a, b, 1, m);
+        if (bad) { ray_error_free(bad); return 0; }
+        int c = q_sort_cmp(m[0], m[1]);
+        ray_release(m[0]);
+        ray_release(m[1]);
+        return c;
+    }
     if (a->type != b->type || !(a->type < 0 || ray_is_vec(a))) {   /* a data atom's or vector's type is its tag */
         int64_t ka = ord_type_key(a), kb = ord_type_key(b);
         if (ka != kb) return ka < kb ? -1 : 1;
