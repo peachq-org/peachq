@@ -71,6 +71,8 @@
 /* msgtype byte values (kdb protocol) */
 enum { Q_WIRE_ASYNC = 0, Q_WIRE_SYNC = 1, Q_WIRE_RESP = 2 };
 
+#define Q_WIRE_SORTED_DICT 127
+
 /* Serde-only extension tag band (Phase B).  UNSIGNED byte values 200..236:
  * everything >= 237 (0xed..0xff) is a kdb ATOM tag after the signed cast
  * (-19..-1) and 0x80/0x7f are error/sorted-dict — the band must stay clear
@@ -184,8 +186,10 @@ int    q_wire_write_obj_ex(q_wire_wbuf_t* b, ray_t* x, int serde);
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
                           int swap, int mode, int* value_err);
 /* The same decode of a little-endian object whose `len` bytes sit at `off` in an open file: a fixed-width payload
- * lands in its final vector (enum indices widen from a copy of their own column), never in a whole-file image.
- * *malformed marks a conclusive structural failure, never an I/O or allocation failure. */
-ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode, int* malformed);
+ * lands in its final vector. With a borrowed zip reader the range ends at plaintext EOF and every block is checked,
+ * even when a malformed object stops the decode early.
+ * *malformed (optional) marks a conclusive structural failure, never an I/O or allocation failure. */
+struct q_io_zipfd;
+ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int mode, int* malformed);
 
 #endif /* Q_WIRE_H */

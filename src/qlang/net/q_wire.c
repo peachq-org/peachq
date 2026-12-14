@@ -20,7 +20,7 @@
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
 #include "store/serde.h"        /* fn-serde hook getters (serde mode ext 200) */
 #include "qlang/q_env.h"        /* q_env_resolve + the native table — wire fn names resolve in q, never rayfall */
-#include "qlang/io/q_io.h"       /* q_io_pread_all — a file source refills the window */
+#include "qlang/io/q_io.h"       /* q_io_pread_all, q_io_zipfd_pread */
 #include "lang/env.h"           /* ray_fn_name */
 #include <stdint.h>
 #include <stdlib.h>
@@ -524,7 +524,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
         ray_t** slots = (ray_t**)ray_data(x);
         if (q_provider_carrier_is(x)) {
             if (w_u8(b, 98) || w_u8(b, 0) || w_u8(b, 99)) goto out;
-        } else if (w_u8(b, q_attr_letter(x) == 's' ? 127 : 99))
+        } else if (w_u8(b, q_attr_letter(x) == 's' ? Q_WIRE_SORTED_DICT : 99))
             goto out;
         rc = (q_wire_write_obj(b, slots[0]) || q_wire_write_obj(b, slots[1])) ? -1 : 0;
         goto out;
@@ -716,6 +716,8 @@ typedef struct {
     int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
     int64_t foff;
     size_t  frem;
+    q_io_zipfd_t* zip;  /* borrowed for compressed files */
+    ray_t* zip_error;   /* owned block failure takes priority over decoder truncation */
     uint8_t* buf;
     size_t  cap;
 } rcur_t;
@@ -723,6 +725,16 @@ typedef struct {
 #define Q_WIRE_FILE_WINDOW ((size_t)1 << 20)
 
 static size_t r_left(const rcur_t* c) { return c->rem + c->frem; }
+
+static int r_pread(rcur_t* c, uint8_t* dst, size_t n) {
+    if (c->zip) {
+        c->zip_error = q_io_zipfd_read_all(c->zip, c->fd, dst, n, c->foff);
+        if (c->zip_error) return -1;
+    } else if (q_io_pread_all(c->fd, dst, n, c->foff)) return -1;
+    c->foff += (int64_t)n;
+    c->frem -= n;
+    return 0;
+}
 
 /* p/rem move to the window's start and hold at least n bytes; a byte a caller still points at before p is gone */
 static __attribute__((noinline, cold)) int r_fill(rcur_t* c, size_t n) {
@@ -735,11 +747,9 @@ static __attribute__((noinline, cold)) int r_fill(rcur_t* c, size_t n) {
         c->cap = cap;
     }
     size_t want = c->cap - c->rem < c->frem ? c->cap - c->rem : c->frem;
-    if (q_io_pread_all(c->fd, c->buf + c->rem, want, c->foff)) return 0;
+    if (r_pread(c, c->buf + c->rem, want)) return 0;
     c->p = c->buf;
     c->rem += want;
-    c->foff += (int64_t)want;
-    c->frem -= want;
     return 1;
 }
 
@@ -756,10 +766,7 @@ RAY_INLINE int r_take(rcur_t* c, uint8_t* dst, size_t n) {
     c->p += k;
     c->rem -= k;
     if (RAY_LIKELY(k == n)) return 0;
-    if (q_io_pread_all(c->fd, dst + k, n - k, c->foff)) return -1;
-    c->foff += (int64_t)(n - k);
-    c->frem -= n - k;
-    return 0;
+    return r_pread(c, dst + k, n - k);
 }
 
 static ray_t* rd_attr(rcur_t* c, ray_t* v, uint8_t byte) {
@@ -1234,15 +1241,18 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         int32_t count = r_i32(c);
         if (!nn || count < 0 || (uint64_t)count > r_left(c) / 4) return rd_malformed(c);
         size_t nb = (size_t)count * 4;
-        uint8_t* tmp = NULL;   /* indices widen 4 -> 8, so a file source's land in a staging copy of this column */
-        if (nb > c->rem && (!(tmp = (uint8_t*)malloc(nb)) || r_take(c, tmp, nb))) {
-            free(tmp);
-            return trunc_err("enum indices");
+        if (nb <= c->rem) {
+            ray_t* v = q_enum_from_indices(ray_sym_intern_runtime(name, nn), c->p, count, 4);
+            c->p += nb; c->rem -= nb;
+            return rd_attr(c, v, wattrs);
         }
-        ray_t* v = q_enum_from_indices(ray_sym_intern_runtime(name, nn), tmp ? tmp : c->p, count, 4);
-        if (tmp) free(tmp);
-        else { c->p += nb; c->rem -= nb; }
-        return rd_attr(c, v, wattrs);
+        /* Land i32 positions in the back half of their i64 result. Forward widening reads each position
+         * before the output reaches it. r_take never refills the window holding the domain name. */
+        ray_t* v = wire_fixed_new(RAY_I64, count);
+        if (RAY_IS_ERR(v)) return v;
+        uint8_t* indices = (uint8_t*)ray_data(v) + nb;
+        if (r_take(c, indices, nb)) { ray_release(v); return trunc_err("enum indices"); }
+        return rd_attr(c, q_enum_finish_indices(v, ray_sym_intern_runtime(name, nn), indices, 4), wattrs);
     }
 
     switch (t) {
@@ -1272,7 +1282,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         ray_release(l);
         return rd_attr(c, out, attrs);
     }
-    case 99: case 127: {                              /* dict / sorted dict */
+    case 99: case Q_WIRE_SORTED_DICT: {               /* dict / sorted dict */
         ray_t* k = rd_obj(c);
         if (!k || RAY_IS_ERR(k)) return k ? k : q_err(QE_DOMAIN);
         ray_t* v = rd_obj(c);
@@ -1289,9 +1299,9 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         }
         /* 127 marks the dict itself; the key carries its own byte, but a peer that sends only the tag
          * must not leave `attr` saying `s while the lookup refuses to step (ref/apply.md:308). */
-        if (t == 127) k = q_attr_stamp_trusted(k, 's');
+        if (t == Q_WIRE_SORTED_DICT) k = q_attr_stamp_trusted(k, 's');
         ray_t* d = ray_dict_new(k, v);                /* consumes both */
-        return t == 127 ? q_attr_stamp_trusted(d, 's') : d;
+        return t == Q_WIRE_SORTED_DICT ? q_attr_stamp_trusted(d, 's') : d;
     }
     case 98: {                                        /* table */
         if (!r_need(c, 2)) return trunc_err("table header");
@@ -1472,18 +1482,29 @@ ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
     return rd_top(&c, len, consumed, swap, mode, value_err);
 }
 
-ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode, int* malformed) {
-    *malformed = 0;
+ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int mode, int* malformed) {
+    if (malformed) *malformed = 0;
     rcur_t c = {0};
     c.cap = len < Q_WIRE_FILE_WINDOW ? len : Q_WIRE_FILE_WINDOW;
     c.buf = (uint8_t*)malloc(c.cap ? c.cap : 1);
     if (!c.buf) return q_err(QE_WSFULL);
     c.p = c.buf;
     c.fd = fd;
+    c.zip = zip;
     c.foff = off;
     c.frem = len;
     ray_t* r = rd_top(&c, len, consumed, 0, mode, NULL);
-    *malformed = c.malformed;
+    /* A corrupt block outranks a grammar or value error, even past the end of the decoded object. */
+    while (zip && !c.zip_error && c.frem) {
+        size_t n = c.frem < c.cap ? c.frem : c.cap;
+        if (r_pread(&c, c.buf, n)) break;
+    }
+    if (c.zip_error) {
+        if (r && RAY_IS_ERR(r)) { ray_error_free(r); q_err_drop(); }
+        else if (r) ray_release(r);
+        r = c.zip_error;
+    }
+    if (malformed) *malformed = !c.zip_error && c.malformed;
     free(c.buf);
     return r;
 }

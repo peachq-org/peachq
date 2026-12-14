@@ -172,6 +172,8 @@ ray_t*  q_enum_coerce(int64_t dom, ray_t* y);      /* values/enum/positions -> o
 ray_t*  q_enum_dollar(ray_t* x, ray_t* y);         /* `d$y  Enumerate (the one validator) */
 ray_t*  q_enum_extend_try(ray_t* x, ray_t* y);     /* `d?y  Enum Extend; NULL = not that shape */
 ray_t*  q_enum_ref(int64_t dom, ray_t* y);         /* `d!ints — env-blind reference construction (R2) */
+/* Consumes an exclusive i64 vector. Only i32 input may alias it, in the second half of its storage. */
+ray_t*  q_enum_finish_indices(ray_t* out, int64_t dom, const uint8_t* p, int w);
 ray_t*  q_enum_from_indices(int64_t dom, const uint8_t* p, int64_t n, int w);
 ray_t*  q_enum_cmp(ray_t* e, ray_t* y, int op);    /* position-space =/<>/in scan; NULL = not that shape */
 ray_t*  q_enum_keys(ray_t* e, ray_t* y);           /* sym/s -> owned positions, an index's keys; NULL = not that shape */

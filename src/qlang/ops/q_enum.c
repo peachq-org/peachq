@@ -740,8 +740,12 @@ ray_t* q_enum_from_indices(int64_t dom, const uint8_t* p, int64_t n, int w) {
     ray_t* out = ray_vec_new(RAY_I64, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
     out->len = n;
+    return q_enum_finish_indices(out, dom, p, w);
+}
+
+ray_t* q_enum_finish_indices(ray_t* out, int64_t dom, const uint8_t* p, int w) {
     int64_t* o = (int64_t*)ray_data(out);
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; i < out->len; i++) {
         if (w == 4) {
             int32_t v; memcpy(&v, p + i * 4, 4);
             o[i] = v == NULL_I32 ? NULL_I64 : (int64_t)v;

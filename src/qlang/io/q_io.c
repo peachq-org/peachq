@@ -458,7 +458,7 @@ ray_t* q_io_write_all(ray_t* pathstr, const void* bytes, size_t n) {
 /* ---- the reads ---------------------------------------------------------- */
 
 #define ZIP_MAGIC     "kxzipped"
-#define ZIP_MAGIC_LEN 8
+#define ZIP_MAGIC_LEN Q_IO_ZIP_MAGIC_LEN
 #define ZIP_HEAD_LEN  32   /* the tail's fixed head; then (len i32; alg i32) per block, then numBlocks i64 */
 #define ZIP_TAIL_LEN(nb) (ZIP_HEAD_LEN + 8 * (nb) + 8)
 
@@ -962,8 +962,12 @@ ray_t* q_io_resource_stream(ray_t* pathstr, int gzip, q_io_stream_t** out) {
     return q_io_gunzip_stream(s, out);
 }
 
+int q_io_zip_magic(const uint8_t* buf, size_t n) {
+    return n >= ZIP_MAGIC_LEN && memcmp(buf, ZIP_MAGIC, ZIP_MAGIC_LEN) == 0;
+}
+
 static int io_has_magic(ray_t* b) {
-    return q_count(b) >= ZIP_MAGIC_LEN && memcmp(ray_data(b), ZIP_MAGIC, ZIP_MAGIC_LEN) == 0;
+    return q_io_zip_magic((const uint8_t*)ray_data(b), (size_t)q_count(b));
 }
 
 /* does the object open with the kxzip magic?  1/0, or -1 with *err owned.  The magic alone: a truncated container
@@ -1447,21 +1451,10 @@ void q_io_zipmap_free(q_io_zipmap_t* zm) {
     zm->algs = NULL;
 }
 
-ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
-    memset(zm, 0, sizeof *zm);
-    const io_src_t* s = io_src(pathstr);
-    int64_t file_len = 0;
-    zip_hdr_t z;
-    int found = 0;
-    ray_t* tail = NULL;
-    ray_t* bad = io_stored_len(s, pathstr, &file_len);
-    if (!bad) bad = io_zip_hdr(s, pathstr, file_len, &z, &found, &tail);
-    if (bad) return bad;
-    if (!found) return q_err(QE_TYPE);
-    const uint8_t* t = (const uint8_t*)ray_data(tail);
+static ray_t* zip_map(q_io_zipmap_t* zm, zip_hdr_t z, const uint8_t* t) {
     int32_t log2bs = zip_log2(z.block_size);
     int sized = z.block_size == (int64_t)1 << log2bs && log2bs >= ZIP_LOG2_MIN && log2bs <= ZIP_LOG2_MAX;
-    bad = zip_codecs(t, z.num_blocks);
+    ray_t* bad = zip_codecs(t, z.num_blocks);
     if (!bad && (!sized || z.uncompressed / z.block_size + (z.uncompressed % z.block_size ? 1 : 0) > z.num_blocks))
         bad = q_err(QE_CORRUPT);
     size_t entry = sizeof(int64_t) + sizeof(int32_t);
@@ -1473,7 +1466,6 @@ ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
         zm->ends[k] = pos += zip_blen(t, k);
         zm->algs[k] = zip_balg(t, k);
     }
-    ray_release(tail);
     if (bad) return bad;
     int64_t mx = 0;
     for (int64_t k = 0; k < z.num_blocks; k++) {
@@ -1490,6 +1482,22 @@ ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
     zm->algorithm = z.algorithm;
     zm->level = z.level;
     return NULL;
+}
+
+ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
+    memset(zm, 0, sizeof *zm);
+    const io_src_t* s = io_src(pathstr);
+    int64_t file_len = 0;
+    zip_hdr_t z;
+    int found = 0;
+    ray_t* tail = NULL;
+    ray_t* bad = io_stored_len(s, pathstr, &file_len);
+    if (!bad) bad = io_zip_hdr(s, pathstr, file_len, &z, &found, &tail);
+    if (bad) return bad;
+    if (!found) return q_err(QE_TYPE);
+    bad = zip_map(zm, z, (const uint8_t*)ray_data(tail));
+    ray_release(tail);
+    return bad;
 }
 
 static int64_t zip_block_span(const q_io_zipmap_t* zm, int64_t k, int64_t* start) {
@@ -1543,15 +1551,40 @@ int q_io_zip_block_fd(int fd, const q_io_zipmap_t* zm, int64_t k,
     return zip_block_decode(zm->algs[k], scratch, (size_t)clen, dst, (size_t)plain, work);
 }
 
-ray_t* q_io_zipfd_open(q_io_zipfd_t* r, ray_t* pathstr) {
-    memset(r, 0, sizeof *r);
-    ray_t* bad = q_io_zip_open(pathstr, &r->zm);
-    if (bad) return bad;
+static ray_t* zipfd_alloc(q_io_zipfd_t* r) {
     size_t sc = q_io_zipmap_maxblock(&r->zm);
     r->scratch = (uint8_t*)malloc(sc ? sc : 1);
     r->blk = (uint8_t*)malloc((size_t)r->zm.block_size);
     r->blk_k = -1;
     return r->scratch && r->blk ? NULL : q_err(QE_OOM);
+}
+
+ray_t* q_io_zipfd_open(q_io_zipfd_t* r, ray_t* pathstr) {
+    memset(r, 0, sizeof *r);
+    ray_t* bad = q_io_zip_open(pathstr, &r->zm);
+    return bad ? bad : zipfd_alloc(r);
+}
+
+/* Read the index from the same descriptor as the blocks, even across a rename. Magic already checked. */
+ray_t* q_io_zipfd_image(q_io_zipfd_t* r, int fd, size_t size) {
+    memset(r, 0, sizeof *r);
+    uint8_t last[8];
+    if (size < ZIP_MAGIC_LEN + ZIP_TAIL_LEN(1)) return q_err(QE_CORRUPT);
+    if (q_io_pread_all(fd, last, sizeof last, (int64_t)size - 8)) return q_err(QE_IO);
+    int64_t nb = zip_nblocks(last, size);
+    if (!nb) return q_err(QE_CORRUPT);
+    size_t n = (size_t)ZIP_TAIL_LEN(nb);
+    uint8_t* tail = (uint8_t*)malloc(n);
+    if (!tail) return q_err(QE_OOM);
+    zip_hdr_t z;
+    ray_t* bad = q_io_pread_all(fd, tail, n, (int64_t)(size - n)) ? q_err(QE_IO) : zip_trailer(tail, nb, size, &z);
+    if (!bad) bad = zip_map(&r->zm, z, tail);
+    free(tail);
+    if (bad) return bad;
+    /* A whole image must consume every indexed block, including a partial final one. */
+    if (!z.uncompressed || (z.uncompressed - 1) / z.block_size + 1 != nb) return q_err(QE_CORRUPT);
+    if ((uint64_t)z.uncompressed > SIZE_MAX) return q_err(QE_OOM);
+    return zipfd_alloc(r);
 }
 
 void q_io_zipfd_close(q_io_zipfd_t* r) {
@@ -1578,6 +1611,11 @@ int64_t q_io_zipfd_pread(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_
         off += (int64_t)take;
     }
     return (int64_t)got;
+}
+
+ray_t* q_io_zipfd_read_all(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_t off) {
+    int64_t got = q_io_zipfd_pread(r, fd, dst, n, off);
+    return got == (int64_t)n ? NULL : q_err(got == -2 ? QE_IO : QE_CORRUPT);
 }
 
 /* blocks k0..k1 inflated into dst, their compressed bytes fetched in ONE read */

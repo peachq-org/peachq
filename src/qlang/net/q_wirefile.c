@@ -662,6 +662,30 @@ static ray_t* wf_read_folder(const char* dir, size_t n) {
     return r;
 }
 
+/* Table or dictionary with a table key (including sorted dictionaries). Other shapes keep the image reader. */
+static ray_t* wf_read_zip_table(int fd, size_t size) {
+    q_io_zipfd_t zip;
+    ray_t* r = q_io_zipfd_image(&zip, fd, size);
+    if (r) goto done;
+    size_t len = (size_t)zip.zm.uncompressed;
+    uint8_t h[4];
+    size_t n = len < sizeof h ? len : sizeof h;
+    r = q_io_zipfd_read_all(&zip, fd, h, n, 0);
+    if (r || n < 3 || wf_sniff(h, n) != WF_A) goto done;
+    if (h[2] != RAY_TABLE && !(n == 4 && (h[2] == RAY_DICT || h[2] == Q_WIRE_SORTED_DICT) && h[3] == RAY_TABLE))
+        goto done;
+
+    size_t consumed = 0;
+    r = q_wire_read_fd(fd, &zip, 2, len - 2, &consumed, Q_WIRE_READ_DISK, NULL);
+    if (r && !RAY_IS_ERR(r) && consumed != len - 2) {
+        ray_release(r);
+        r = q_err(QE_CORRUPT);
+    }
+done:
+    q_io_zipfd_close(&zip);
+    return r;
+}
+
 /* NULL asks for the image reader, including on an inconclusive file error.
  * A plain shape-A table has no append grammar. Keep its structural error
  * or reject trailing bytes here to avoid reading the entire image again. */
@@ -671,11 +695,19 @@ static ray_t* wf_read_file(ray_t* path) {
     int64_t size = 0;
     int fd = q_io_open_local(path, &size, &err);
     if (fd < 0) { ray_error_free(err); q_err_drop(); return NULL; }
+    if ((uint64_t)size > SIZE_MAX) { close(fd); return q_err(QE_OOM); }
     int malformed = 0;
-    uint8_t h[3];
+    uint8_t h[Q_IO_ZIP_MAGIC_LEN];
     size_t consumed = 0, len = (size_t)size;
-    ray_t* r = len > sizeof h && !q_io_pread_all(fd, h, sizeof h, 0) && wf_sniff(h, sizeof h) == WF_A && h[2] != RAY_SYM
-                   ? q_wire_read_fd(fd, 2, len - 2, &consumed, Q_WIRE_READ_DISK, &malformed) : NULL;
+    size_t n = len < sizeof h ? len : sizeof h;
+    if (len <= 3 || q_io_pread_all(fd, h, n, 0)) { close(fd); return NULL; }
+    if (q_io_zip_magic(h, n)) {
+        ray_t* r = wf_read_zip_table(fd, len);
+        close(fd);
+        return r;
+    }
+    ray_t* r = wf_sniff(h, n) == WF_A && h[2] != RAY_SYM
+                   ? q_wire_read_fd(fd, NULL, 2, len - 2, &consumed, Q_WIRE_READ_DISK, &malformed) : NULL;
     if (r && !RAY_IS_ERR(r) && h[2] == RAY_LIST && consumed != len - 2) {
         ray_release(r);
         r = q_log_records_fd(fd, size, 0);
@@ -866,7 +898,7 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out, int exact) {
     }
     close(fd);
     if (got < 2) return q_err(QE_CORRUPT);
-    if (got >= 8 && memcmp(buf, "kxzipped", 8) == 0) {
+    if (q_io_zip_magic(buf, got)) {
         /* container: inflate BLOCK 0 alone — the inner header (its zeroed
          * counts derived back from the plain length) costs one block */
         out->zipped = 1;

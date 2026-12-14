@@ -218,6 +218,9 @@ ssize_t q_io_read_fd(int fd, void* buf, size_t n);
 /* `path` opened read+append (created if requested) and write-locked, waiting: -1, or the ONE descriptor to read, write and close. */
 int q_io_open_locked(const char* path, int create);
 
+#define Q_IO_ZIP_MAGIC_LEN 8
+int q_io_zip_magic(const uint8_t* buf, size_t n);
+
 /* A kxzip container held whole in memory: NULL = none (buf IS the plaintext),
  * else owned plaintext bytes, or 'corrupt/'nyi.  q_io_zip_stats is `-21!x` —
  * an owned five-key dict, EMPTY when the file carries no container. */
@@ -272,13 +275,16 @@ int    q_io_zip_block_fd(int fd, const q_io_zipmap_t* zm, int64_t k,
 /* A container's plaintext read through an open fd, the last block kept.  open: NULL, 'type when the file is no
  * container, else as q_io_zip_open; close is safe on a zeroed or failed one.  pread: up to n bytes at off — the
  * count, short only at the end — or -1 'corrupt, -2 'io. */
-typedef struct {
+typedef struct q_io_zipfd {
     q_io_zipmap_t zm;
     uint8_t*      scratch;
     uint8_t*      blk;
     int64_t       blk_k;
 } q_io_zipfd_t;
 ray_t*  q_io_zipfd_open(q_io_zipfd_t* r, ray_t* pathstr);
+/* Whole local image with known magic and stored size. Close even on failure. A short exact read is corrupt. */
+ray_t*  q_io_zipfd_image(q_io_zipfd_t* r, int fd, size_t size);
+ray_t*  q_io_zipfd_read_all(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_t off);
 void    q_io_zipfd_close(q_io_zipfd_t* r);
 int64_t q_io_zipfd_pread(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_t off);
 
