@@ -156,8 +156,7 @@ int q_eval_apply_is_fnval(ray_t* v);
 int q_eval_apply_lifts_atomic(ray_t* fv, int64_t n);
 
 /* RAY_QFN carriers (lambda/projection/derived verb/composition): child
- * slots in ray_data, kind in aux[0]; serde/wire refuse them via totality
- * fallbacks.  NAMED so -Wswitch fails the build on a switch missing an arm. */
+ * slots in ray_data, kind in aux[0]. Named so -Wswitch catches missing arms. */
 typedef enum { Q_EVAL_CAR_NONE = 0, Q_EVAL_CAR_LAMBDA = 1, Q_EVAL_CAR_PROJ = 2,
                Q_EVAL_CAR_DERIV = 3, Q_EVAL_CAR_COMP = 4, Q_EVAL_CAR_ITER = 5,
                Q_EVAL_CAR_VIEW = 6, Q_EVAL_CAR_KFN = 7,

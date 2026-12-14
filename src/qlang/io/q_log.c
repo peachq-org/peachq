@@ -129,7 +129,7 @@ static ray_t* log_scan(log_cur_t* c, int64_t limit, int eval, ray_t** keep) {
         size_t used = 0;
         int value_err = 0;
         ray_t* v = off >= c->len ? NULL
-                 : q_wire_read_obj_ex(c->buf + off, c->len - off, &used, 0, keep ? Q_WIRE_READ_DISK : 0, &value_err);
+                 : q_wire_read_obj_ex(c->buf + off, c->len - off, &used, 0, keep != NULL, &value_err);
         if (keep && v && RAY_IS_ERR(v) && (value_err || q_err_is(v, QE_OOM) || q_err_is(v, QE_WSFULL)))
             return v;
         if (v && !RAY_IS_ERR(v) && used) {

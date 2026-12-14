@@ -2655,10 +2655,6 @@ static void ray_register_builtins(void) {
     /* String operations */
     register_binary("split",     RAY_FN_NONE, ray_split_fn);
 
-    /* Serialization */
-    register_unary("ser",        RAY_FN_NONE, ray_ser_fn);
-    register_unary("de",         RAY_FN_NONE, ray_de_fn);
-
     /* GUID generation */
     register_unary("guid",       RAY_FN_NONE, ray_guid_fn);
 
@@ -3002,9 +2998,8 @@ ray_t* ray_eval(ray_t* obj) {
             ray_t* result;
             RAY_ASSERT_VALUE(arg);
             if (RAY_IS_NULL(arg)) {
-                /* Only nil?/type/ser safely handle null */
-                result = (fn == (ray_unary_fn)ray_nil_fn || fn == (ray_unary_fn)ray_type_fn ||
-                          fn == (ray_unary_fn)ray_ser_fn) ? fn(arg) : ray_error("type", NULL);
+                result = (fn == (ray_unary_fn)ray_nil_fn || fn == (ray_unary_fn)ray_type_fn)
+                       ? fn(arg) : ray_error("type", NULL);
             } else if ((fn_attrs & RAY_FN_ATOMIC) && is_collection(arg))
                 result = atomic_map_unary(fn, arg);
             else

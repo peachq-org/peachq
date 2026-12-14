@@ -39,7 +39,6 @@
 #include "lang/eval.h"     /* RAY_FN_ATOMIC/SPECIAL_FORM/Q_LOWER — attrs stamped on built values */
 #include "lang/internal.h" /* ray_sym_str — name display */
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 — name interning */
-#include "store/serde.h"   /* ray_serde_set_fn_hooks — fn-value serde round-trip */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_iter_new — the iterator carriers */
 #include "qlang/base/q_type.h"  /* q_type_init — bakes the result-type matrix */
 #include "qlang/q_prim.h"       /* q_match_rec — carrier interning */
@@ -386,19 +385,7 @@ static ray_t* build_env(const char* env_name) {
 /* Bespoke wrapper: the manifest row carries the wrapper FUNCTION POINTER and
  * its binding shape (q_recipe_t arity/atomic) — no per-verb enum dispatch.
  * aux-name = the canonical rayfall lowering name; flagged RAY_FN_Q_LOWER so
- * the compiler/query DAG name-route it.
- *
- * SERDE LIMITATION (codex P1, deferred to 2b): generic function serialization
- * (src/store/serde.c) writes ray_fn_name and deserializes via ray_env_get, so a
- * serialized wrapper would come back as the plain like-named builtin (losing the
- * q string/arg-swap semantics), and `_`->"drop" has no env binding at all.  This
- * is NOT reachable in stage 2a: with no parser flip, wrapper VALUES never become
- * user-visible or serializable — they exist only inside the registry and the
- * transient AST the evaluator consumes.  (The pre-2a wrappers, named
- * "="/"#"/"_", were equally non-round-trippable — env has no such names.)  2b,
- * which makes value heads user-visible, must teach serde to recognise
- * RAY_FN_Q_LOWER and re-derive the wrapper from the registry; that fix has a
- * testable surface only once the parser embeds these values. */
+ * the compiler/query DAG name-route it. */
 static ray_t* build_wrapper(const q_recipe_t* r) {
     uint8_t attrs = (uint8_t)((r->atomic ? RAY_FN_ATOMIC : RAY_FN_NONE) | RAY_FN_Q_LOWER);
     switch (r->arity) {
@@ -476,8 +463,7 @@ static ray_err_t add_entry(const q_op_t* op, q_valence_t valence,
 
 /* A cell whose value is a structure, owned here (a q.q snapshot or a composition), with the kernel its recipe names.
  * It counts as a wrapper: the value is unique per cell, so pointer-identity provenance is exact
- * (q_registry_provenance).  Serde is UNTOUCHED by that: the `q!…` fn-hook fires only for RAY_FN_Q_LOWER function
- * values; carriers keep riding whatever generic carrier serde exists. */
+ * (q_registry_provenance). */
 static ray_err_t add_structure(const q_op_t* op, q_valence_t valence, const q_recipe_t* r, ray_t* val) {
     /* a primitive is never a structure, and one structure is one row: a duplicate would answer the earlier row */
     if ((r->fn && q_ops_kdb_op(op) >= 0) ||
@@ -512,36 +498,6 @@ static ray_err_t add_late_alias(const q_op_t* op, q_valence_t valence, const q_r
     if (r->kind != QK_ALIAS || row_entry(op, valence)) return RAY_OK;
     ray_err_t e = add_entry(op, valence, r, ray_sym_intern(op->name, strlen(op->name)));
     return e == RAY_OK && row_entry(op, valence) ? RAY_OK : RAY_ERR_DOMAIN;
-}
-
-/* ---- serde hooks: q wrappers round-trip through the registry -------------
- * A RAY_FN_Q_LOWER wrapper serialized by aux-name would deserialize as the
- * like-named env builtin (wrong arg order for `#`, no binding at all for
- * `_`->"drop"), silently losing q semantics.  The writer claims registry
- * wrappers with a `q!<spelling>!<valence>` wire name (fits the standard
- * 15-byte slot); the reader decodes it back to THE registry value.  Internal
- * spelling-less values (scan/list) have no provenance and fall through to
- * the env path — documented, not silently wrong (env scan/list exist). */
-
-static int serde_fn_writer(ray_t* fn, char out[16]) {
-    if (!fn || !(fn->attrs & RAY_FN_Q_LOWER)) return 0;
-    q_provenance_t pv;
-    if (!q_registry_provenance(fn, &pv) || !pv.is_wrapper) return 0;
-    int n = snprintf(out, 16, "q!%s!%d", pv.spelling, (int)pv.valence);
-    return n > 0 && n < 16;
-}
-
-static ray_t* serde_fn_reader(const char* name) {
-    if (!name || name[0] != 'q' || name[1] != '!') return NULL;
-    const char* sp = name + 2;
-    const char* bang = strrchr(sp, '!');
-    if (!bang || bang == sp) return NULL;
-    q_valence_t v = (q_valence_t)atoi(bang + 1);
-    if (v != Q_MONADIC && v != Q_DYADIC) return NULL;
-    ray_t* hit = q_registry_lookup_name(sp, (size_t)(bang - sp), v);
-    if (!hit) return NULL;      /* falls through to the env path -> name error */
-    ray_retain(hit);
-    return hit;                 /* owned, per the hook contract */
 }
 
 /* ---- API ---- */
@@ -619,7 +575,6 @@ ray_err_t q_registry_init(void) {
     if (!g_list_ctor) { g_building = false; q_registry_destroy(); return RAY_ERR_DOMAIN; }
     g_building = false;
     g_inited   = true;
-    ray_serde_set_fn_hooks(serde_fn_writer, serde_fn_reader);
     return RAY_OK;
 }
 
@@ -854,7 +809,6 @@ bool q_registry_provenance(const ray_t* value, q_provenance_t* out) {
 /* Idempotent; also serves as partial-cleanup on a failed init (guards on
  * g_count, not g_inited, so a half-built table is fully released). */
 void q_registry_destroy(void) {
-    ray_serde_set_fn_hooks(NULL, NULL);   /* hooks read g_entries — detach first */
     g_list_ctor = NULL;                   /* borrowed from an entry released below */
     for (int i = 0; i < g_count; i++) {
         if (g_entries[i].value) ray_release(g_entries[i].value);

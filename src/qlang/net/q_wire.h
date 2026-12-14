@@ -47,19 +47,16 @@
  *     contains sentinels (invariant 16.4, vec.h).
  *   - Attribute bytes carry kdb's letter (0 none, 1 `s, 2 `u, 3 `p, 4 `g) in
  *     BOTH directions, DERIVED through q_attr_letter rather than copied from
- *     the colliding attrs bitfield, and TRUSTED on read — no O(n) verify, no
- *     index build.  A sorted dict is the 0x7f TAG, not an attribute byte.
+ *     the colliding attrs bitfield. Indexed attributes rebuild their indexes.
+ *     A sorted dict uses the 0x7f tag.
  *   - Lambdas serialize their SOURCE text (the .q.lambda carrier's `src`);
  *     decoding re-evaluates it (q_parse → q_eval), so it
  *     requires a warm q registry (runtime-only, like the `value` wrapper).
  *   - A library native (a C binding under a namespace path) or a `2:`
  *     function travels as its closed `2:` call, a root 100h lambda the
  *     decoder hands back as the process's own value when it holds it (D501a).
- *   - Engine values with no kdb tag (builtin fn values, projections,
+ *   - Engine values with no kdb tag (unmapped builtins,
  *     RAY_INDEX, graph/HNSW handles, lazies) refuse the wire with 'nyi.
- *     Type-tag range 200..250 is RESERVED for journal-only extension
- *     records (serde v5, Phase B); the wire path never emits or accepts
- *     tags in that range.
  */
 #ifndef Q_WIRE_H
 #define Q_WIRE_H
@@ -72,27 +69,6 @@
 enum { Q_WIRE_ASYNC = 0, Q_WIRE_SYNC = 1, Q_WIRE_RESP = 2 };
 
 #define Q_WIRE_SORTED_DICT 127
-
-/* Serde-only extension tag band (Phase B).  UNSIGNED byte values 200..236:
- * everything >= 237 (0xed..0xff) is a kdb ATOM tag after the signed cast
- * (-19..-1) and 0x80/0x7f are error/sorted-dict — the band must stay clear
- * of them.  The WIRE path ((-8!/-9!, sockets) never emits these and rejects
- * them with 'domain; only serde mode (storage/journal) uses them:
- *   200  builtin fn      := 0xC8 valence(1: 101|102|103) name-cstr
- *   201  engine lambda   := 0xC9 attrs(1) obj(params) obj(body)
- *   202  str vector      := 0xCA attrs(1) count(int32) [len(int32) bytes]*
- *   203  quoted sym atom := 0xCB cstr
- *   204  typed-null atom := 0xCC type(int8)   ; read-only legacy: BOOL/U8 -> plain zero
- *   205  str atom        := 0xCD len(int32) bytes   ; internal -RAY_STR carrier
- * 206..236 reserved for future serde records. */
-#define Q_WIRE_EXT_TAG_FIRST 200
-#define Q_WIRE_EXT_TAG_LAST  236
-#define Q_WIRE_EXT_FN        200
-#define Q_WIRE_EXT_LAMBDA    201
-#define Q_WIRE_EXT_STRVEC    202
-#define Q_WIRE_EXT_QSYM      203
-#define Q_WIRE_EXT_TNULL     204
-#define Q_WIRE_EXT_STRATOM   205   /* serde-only: internal -RAY_STR atom (len+bytes) */
 
 /* Serialize x into a complete kdb IPC message (8-byte LE header + payload).
  * Returns an owned RAY_U8 vector, or a RAY_ERROR ('nyi for unwireable
@@ -130,7 +106,7 @@ ray_t* q_wire_uncompress_payload(const uint8_t* pl, size_t plen, int frame_be);
  * handler decodes kxzipped algorithm-1 blocks with it).  The uncompressed length, or -1 for a corrupt stream. */
 int64_t q_wire_uncompress_into(const uint8_t* pl, size_t plen, int frame_be, uint8_t* out, size_t cap);
 
-/* ---- payload-only entry points (Phase B serde v5 / Phase C ipc.c) ---- */
+/* Payload-only entry points. */
 
 /* Growable output buffer.  Zero-init, append via q_wire_write_obj, free
  * with q_wire_wbuf_free (safe after success or failure). */
@@ -138,9 +114,8 @@ typedef struct q_wire_wbuf {
     uint8_t* p;
     size_t   len, cap;
     ray_t*   err;      /* set on failure (owned RAY_ERROR) */
-    int      serde;    /* serde mode: ext tags on, list collapse off */
-    int      measure;  /* measure mode: len counts the bytes, none are written */
-    int      disk;     /* a table image bound for disk: a 20h vector keeps its domain (IPC sends its values) */
+    bool     measure;  /* measure mode: len counts the bytes, none are written */
+    bool     disk;     /* a table image bound for disk: a 20h vector keeps its domain (IPC sends its values) */
 } q_wire_wbuf_t;
 
 /* Append x's payload bytes (no message header).  0 on success; -1 on
@@ -167,29 +142,17 @@ ray_t* q_wire_read_obj(const uint8_t* buf, size_t len, size_t* consumed, int swa
  * big-endian.  Owned, with RAY_ATTR_HAS_NULLS set (invariant 16.4). */
 ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap);
 
-/* ---- serde mode (RAY_SERDE_WIRE_VERSION 5, storage/journal) ----
- * Same grammar as the wire PLUS the extension band above, MINUS the wire's
- * q-observable normalizations: boxed lists are never collapsed (engine
- * boxing roundtrips exactly), RAY_STR vectors keep their type (ext 202),
- * builtin fns / raw lambdas / quoted syms / BOOL-U8 typed nulls use their
- * ext records.  Vector/list attr bytes carry the engine attrs (HAS_NULLS /
- * QUOTED restored on read; SLICE never restored).  Payloads are always
- * emitted little-endian. */
-int    q_wire_write_obj_ex(q_wire_wbuf_t* b, ray_t* x, int serde);
-/* `mode` bits: Q_WIRE_READ_SERDE = the serde grammar above; Q_WIRE_READ_DISK = a shape-A image off disk, whose
- * attribute bytes are trusted as kdb trusts them (q_attr_stamp_disk: the index is built, the layout never
- * verified) — a live decode still drops a u or p its data contradicts.
+/* Disk reads decode enum domains and trust stored attributes. Live reads drop
+ * a unique or parted claim contradicted by the data.
  * *value_err (may be NULL) says an error result is the decoded value's own ('badfunc, an unknown
  * primitive's 'nyi, a projection that fails to apply), not a malformed structure. */
-#define Q_WIRE_READ_SERDE 1
-#define Q_WIRE_READ_DISK  2
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
-                          int swap, int mode, int* value_err);
+                          int swap, bool disk, int* value_err);
 /* The same decode of a little-endian object whose `len` bytes sit at `off` in an open file: a fixed-width payload
  * lands in its final vector. With a borrowed zip reader the range ends at plaintext EOF and every block is checked,
  * even when a malformed object stops the decode early.
  * *malformed (optional) marks a conclusive structural failure, never an I/O or allocation failure. */
 struct q_io_zipfd;
-ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int mode, int* malformed);
+ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int* malformed);
 
 #endif /* Q_WIRE_H */

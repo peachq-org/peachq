@@ -3,23 +3,15 @@
  * src/core/ipc.c is the TCP server/client (select/fd_set/struct timeval) and
  * does not compile under emscripten's wasm sysroot, so Makefile.wasm drops it
  * from the source set. A handful of TUs that ARE retained (syscmd.c, system.c,
- * repl.c, store/journal.c) reference a few ipc symbols along code paths the
+ * repl.c) reference a few ipc symbols along code paths the
  * browser q REPL never takes — there is no networking in a browser tab. These
  * stubs satisfy the linker and fail inertly (a handle open never succeeds, a
  * send returns an IPC error) so the reachable q eval/format path is unaffected.
  *
  * Kept in wasm/ so the native tree and the frozen base stay untouched. If the
- * retained graph ever references another ipc symbol, add its stub here.
- *
- * EXCEPTION: ray_ipc_decompress is NOT stubbed. Despite living in ipc.c it is a
- * pure RLE+delta decompressor with no networking, and src/store/journal.c calls
- * it to read compressed journal frames (.log.replay / .log.validate). Stubbing
- * it would silently treat every compressed journal as corrupt, so the real
- * implementation is preserved here verbatim from src/core/ipc.c. */
+ * retained graph ever references another ipc symbol, add its stub here. */
 #include "core/ipc.h"
-#include "mem/sys.h"     /* ray_sys_alloc / ray_sys_free (real decompress) */
 #include <rayforce.h>
-#include <string.h>      /* memset / memcpy (real decompress) */
 
 int64_t ray_ipc_current_handle(void) { return -1; }
 int64_t ray_ipc_current_fd(void) { return -1; }
@@ -100,47 +92,6 @@ int64_t ray_ws_client_register(ray_sock_t fd, void* ws_conn) {
 void ray_ipc_close_local(int64_t handle) { (void)handle; }
 void ray_ipc_set_hook_fd_fn(ray_ipc_hook_fd_fn fn) { (void)fn; }
 void ray_ipc_set_closed_fn(ray_ipc_closed_fn fn) { (void)fn; }
-
-/* Real RLE+delta decompressor, preserved verbatim from src/core/ipc.c so
- * compressed journal replay/validate works under WASM. Pure; no networking. */
-size_t ray_ipc_decompress(const uint8_t* src, size_t clen, uint8_t* dst,
-                          size_t dst_len) {
-    uint8_t* decoded = (uint8_t*)ray_sys_alloc(dst_len);
-    if (!decoded) return 0;
-
-    size_t si = 0;
-    size_t di = 0;
-
-    while (si < clen && di < dst_len) {
-        int8_t count = (int8_t)src[si++];
-        if (count > 0) {
-            if (si >= clen) { ray_sys_free(decoded); return 0; }
-            uint8_t val = src[si++];
-            size_t n = (size_t)count;
-            if (di + n > dst_len) { ray_sys_free(decoded); return 0; }
-            memset(decoded + di, val, n);
-            di += n;
-        } else {
-            size_t n = (size_t)(-(int)count);
-            if (si + n > clen || di + n > dst_len) {
-                ray_sys_free(decoded);
-                return 0;
-            }
-            memcpy(decoded + di, src + si, n);
-            si += n;
-            di += n;
-        }
-    }
-
-    /* Un-delta */
-    if (di == 0) { ray_sys_free(decoded); return 0; }
-    dst[0] = decoded[0];
-    for (size_t i = 1; i < di; i++)
-        dst[i] = (uint8_t)(decoded[i] + dst[i - 1]);
-
-    ray_sys_free(decoded);
-    return di;
-}
 
 /* The connection collector (q_conn.c) and the connection-context .z.u/.z.a
  * (q_dotz.c) ask the poll for live IPC sockets. A browser tab has none: zero

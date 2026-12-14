@@ -2253,7 +2253,7 @@ static ray_t* apply_inner(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n)
     }
     case Q_EVAL_CAR_NONE:
         if (!q_eval_apply_is_fnval(fv)) {
-            /* bare ENGINE lambda (rayfall-defined .rfl/serde values): base call */
+            /* bare ENGINE lambda (rayfall-defined .rfl values): base call */
             if (fv->type == RAY_LAMBDA) return call_lambda(fv, args, n);
             return noun_index(fv, args, n);
         }

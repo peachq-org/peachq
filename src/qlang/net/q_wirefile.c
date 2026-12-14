@@ -172,7 +172,7 @@ static ray_t* wf_read_a(const uint8_t* buf, size_t len) {
     if (buf[2] == RAY_SYM)
         return q_attr_stamp_disk(wf_syms_to_eof(buf + WF_A_OFF, len - WF_A_OFF), buf[3]);
     size_t consumed = 0;
-    ray_t* v = q_wire_read_obj_ex(buf + 2, len - 2, &consumed, 0, Q_WIRE_READ_DISK, NULL);
+    ray_t* v = q_wire_read_obj_ex(buf + 2, len - 2, &consumed, 0, true, NULL);
     if (v && !RAY_IS_ERR(v) && consumed != len - 2) {
         ray_release(v);
         return buf[2] == RAY_LIST ? q_log_records(buf, len) : q_err(QE_CORRUPT);
@@ -683,7 +683,7 @@ static ray_t* wf_read_zip_table(int fd, size_t size) {
         goto done;
 
     size_t consumed = 0;
-    r = q_wire_read_fd(fd, &zip, 2, len - 2, &consumed, Q_WIRE_READ_DISK, NULL);
+    r = q_wire_read_fd(fd, &zip, 2, len - 2, &consumed, NULL);
     if (r && !RAY_IS_ERR(r) && consumed != len - 2) {
         ray_release(r);
         r = q_err(QE_CORRUPT);
@@ -714,7 +714,7 @@ static ray_t* wf_read_file(ray_t* path) {
         return r;
     }
     ray_t* r = wf_sniff(h, n) == WF_A && h[2] != RAY_SYM
-                   ? q_wire_read_fd(fd, NULL, 2, len - 2, &consumed, Q_WIRE_READ_DISK, &malformed) : NULL;
+                   ? q_wire_read_fd(fd, NULL, 2, len - 2, &consumed, &malformed) : NULL;
     if (r && !RAY_IS_ERR(r) && h[2] == RAY_LIST && consumed != len - 2) {
         ray_release(r);
         r = q_log_records_fd(fd, size, 0);

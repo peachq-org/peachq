@@ -8,7 +8,7 @@
 #include "qlang/q_prim.h"
 #include "qlang/base/q_err.h"      /* q_err / q_err_text — full error text on the wire */
 #include "qlang/base/q_type.h"     /* Q_HOLE_OBJ — the projection hole, 101h 0xff */
-#include "qlang/eval/q_eval.h"  /* q_eval_apply_lambda_src / q_eval — lambda serde;
+#include "qlang/eval/q_eval.h"  /* q_eval_apply_lambda_src / q_eval — lambda serialization;
                                  * q_eval_apply_concrete — the IPC boundary force */
 #include "qlang/q_registry.h"   /* the kdb_op identity pair, provenance and lookup by name — keyword wire forms */
 #include "qlang/io/q_splay.h"   /* a mapped splay travels as 98 over (99: cols; `:dir/) and re-opens */
@@ -18,18 +18,13 @@
 #include "lang/eval.h"          /* ray_eval_remote_value_installed — the string-C3 dialect probe */
 #include "table/sym.h"          /* ray_sym_vec_cell */
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
-#include "store/serde.h"        /* fn-serde hook getters (serde mode ext 200) */
-#include "qlang/q_env.h"        /* q_env_resolve + the native table — wire fn names resolve in q, never rayfall */
+#include "qlang/q_env.h"        /* the native table — wire fn names resolve in q, never rayfall */
 #include "qlang/io/q_io.h"       /* q_io_pread_all, q_io_zipfd_pread */
-#include "lang/env.h"           /* ray_fn_name */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Nesting ceiling shared by writer and reader — mirrors serde.c's
- * RAY_DE_MAX_DEPTH so a crafted frame (or a pathological value) errors
- * instead of overflowing the C stack.  Thread-local: codec may run on
- * worker threads in later phases. */
+/* Shared nesting limit for writing values and reading frames on each thread. */
 #define Q_WIRE_MAX_DEPTH 512
 static _Thread_local int g_wire_depth = 0;
 
@@ -278,19 +273,10 @@ int q_wire_write_enum32(q_wire_wbuf_t* b, ray_t* x) {
 
 int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
     if (b->err) return -1;
-    /* serde mode: a C-NULL slot (v4 wrote marker 126, read back as the null
-     * singleton) maps to (::) — identical to RAY_NULL_OBJ, matching v4's
-     * read-side conflation.  The wire path refuses C NULL outright. */
-    if (!x) {
-        if (b->serde) return w_prim(b, 101, 0);
-        return wbuf_fail(b, q_err(QE_TYPE));
-    }
+    if (!x) return wbuf_fail(b, q_err(QE_TYPE));
     if (g_wire_depth >= Q_WIRE_MAX_DEPTH)
         return wbuf_fail(b, q_err(QE_LIMIT));
-    /* "Enumerations are automatically converted to values before sending
-     * through IPC" (kb/serialization.md:361) — wire type 20 is never emitted,
-     * serde included (an image must not depend on a session global).  A
-     * reference/unbound domain sends the bare positions (R7). */
+    /* IPC sends enum values (basics/ipc.md:391). An unbound domain sends positions. */
     if (b->disk && x->type == RAY_ENUM) return w_disk_enum(b, x);
     if (q_enum_is(x)) {
         ray_t* r = q_enum_val_image(x);
@@ -323,29 +309,28 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
      * as c.java reads it, `+[1]` two), composition 105h and derived function
      * 106h+adv ref/value.md's read-out, framed as K.java's KArrayBase writes
      * it — a BARE int32 count, no attrs byte — with an Adverb's lone operand
-     * needing no count at all.  Serde still
-     * refuses every carrier: its records are a separately versioned format. */
+     * needing no count at all. */
     if (x->type == RAY_QFN) {
         q_valence_t pval = Q_DYADIC;
-        int pcode = b->serde ? -1 : q_registry_kdb_op_of(x, &pval);   /* a q.q-hosted primitive (`wsum`) */
+        int pcode = q_registry_kdb_op_of(x, &pval);   /* a q.q-hosted primitive (`wsum`) */
         if (pcode >= 0) {
             rc = w_prim(b, pval == Q_MONADIC ? 101 : 102, (uint8_t)pcode);
             goto out;
         }
         int adv = q_eval_apply_iter_id(x);
-        if (!b->serde && adv >= 0) {
+        if (adv >= 0) {
             rc = w_prim(b, 103, (uint8_t)adv);
             goto out;
         }
         ray_t* src = q_eval_apply_lambda_src(x);      /* borrowed */
-        if (!b->serde && src) {
+        if (src) {
             ray_t* lctx = NULL;
             q_eval_apply_lambda_parts(x, NULL, NULL, &lctx);
             rc = (w_u8(b, 100) || w_lambda_ctx(b, lctx) ||
                   w_charvec(b, ray_str_ptr(src), (int64_t)ray_str_len(src), 0)) ? -1 : 0;
             goto out;
         }
-        q_car_kind_t kind = b->serde ? Q_EVAL_CAR_NONE : q_eval_apply_carrier_kind(x);
+        q_car_kind_t kind = q_eval_apply_carrier_kind(x);
         switch (kind) {
         case Q_EVAL_CAR_PROJ: {
             int64_t n = q_eval_apply_proj_nslots(x);
@@ -376,7 +361,6 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
             rc = w_dl_call(b, lib, sym, rank);
             goto out;
         }
-        /* serde mode, and the kinds with no wire encoding, fall to 'nyi */
         case Q_EVAL_CAR_NONE: case Q_EVAL_CAR_LAMBDA: case Q_EVAL_CAR_ITER:
         case Q_EVAL_CAR_VIEW: case Q_EVAL_CAR_FOREIGN: break;
         }
@@ -388,7 +372,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
 
     /* fn values, wire mode: 101h/102h from the manifest row's kdb_op column; a library native with no code travels
      * as its `2:` call, a keyword native as kdb writes it (q_wire_keyword_lambda). */
-    if (!b->serde && (t == RAY_UNARY || t == RAY_BINARY || t == RAY_VARY)) {
+    if (t == RAY_UNARY || t == RAY_BINARY || t == RAY_VARY) {
         q_valence_t val = Q_DYADIC;
         int code = q_registry_kdb_op_of(x, &val);
         char kt[Q_WIRE_KW_LAMBDA_CAP];
@@ -402,59 +386,6 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
            : nat       ? w_dl_call(b, ray_sym_intern_runtime("pq", 2), nat, rank)
                        : wbuf_fail(b, q_err(QE_NYI));
         goto out;
-    }
-
-    /* ---- serde-mode extension records (storage/journal; q_wire.h) ---- */
-    if (b->serde) {
-        if (t == RAY_UNARY || t == RAY_BINARY || t == RAY_VARY) {
-            /* ext 200: builtin fn by name — writer hook first, then a native's full name, then aux name */
-            char scratch[16];
-            const char* name = NULL;
-            size_t nlen = 0;
-            int rank = 0;
-            int64_t nat = 0;
-            ray_serde_fn_writer_t wh = ray_serde_fn_writer_hook();
-            if (wh && wh(x, scratch)) name = scratch;
-            else if ((nat = q_env_native_name(x, &rank))) {
-                ray_t* s = ray_sym_str(nat);          /* borrowed */
-                if (s && !RAY_IS_ERR(s)) { name = ray_str_ptr(s); nlen = ray_str_len(s); }
-            } else name = ray_fn_name(x);
-            if (name && !nlen) nlen = strlen(name);
-            rc = (w_u8(b, Q_WIRE_EXT_FN) || w_u8(b, (uint8_t)t) ||
-                  w_cstr(b, name ? name : "", nlen)) ? -1 : 0;
-            goto out;
-        }
-        if (t == RAY_LAMBDA) {
-            /* ext 201: raw engine lambda — attrs + params + body (v4 shape) */
-            ray_t** slots = (ray_t**)ray_data(x);
-            rc = (w_u8(b, Q_WIRE_EXT_LAMBDA) || w_u8(b, x->attrs) ||
-                  q_wire_write_obj(b, slots[0]) ||
-                  q_wire_write_obj(b, slots[1])) ? -1 : 0;
-            goto out;
-        }
-        if (t == -RAY_SYM && (x->attrs & ATTR_QUOTED)) {
-            /* ext 203: quoted sym atom */
-            rc = w_u8(b, Q_WIRE_EXT_QSYM) ? -1 : 0;
-            if (rc == 0) rc = w_sym(b, ray_sym_str(x->i64)) ? -1 : 0;
-            goto out;
-        }
-        if (t == RAY_STR) {
-            /* ext 202: string COLUMN keeps its type */
-            if (w_u8(b, Q_WIRE_EXT_STRVEC) ||
-                w_u8(b, x->attrs & RAY_ATTR_HAS_NULLS) ||
-                w_count(b, q_count(x))) goto out;
-            rc = 0;
-            for (int64_t i = 0; i < q_count(x) && rc == 0; i++) {
-                size_t n = 0;
-                const char* s = ray_str_vec_get(x, i, &n);
-                if (n > INT32_MAX) {
-                    rc = wbuf_fail(b, q_err(QE_LIMIT));
-                    break;
-                }
-                rc = (w_i32(b, (int32_t)n) || w_raw(b, s ? s : "", n)) ? -1 : 0;
-            }
-            goto out;
-        }
     }
 
     /* ---- atoms (negative type; no attrs byte) ---- */
@@ -475,17 +406,6 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
         case RAY_STR: {
             size_t n = ray_str_len(x);
             const char* p = ray_str_ptr(x);
-            if (b->serde) {
-                /* SERDE: an internal STR atom (lambda-source carrier) must
-                 * come back -RAY_STR, not charv — its own ext record. */
-                if (n > INT32_MAX) {
-                    rc = wbuf_fail(b, q_err(QE_LIMIT));
-                    goto out;
-                }
-                rc = (w_u8(b, Q_WIRE_EXT_STRATOM) || w_i32(b, (int32_t)n) ||
-                      w_raw(b, p, n)) ? -1 : 0;
-                goto out;
-            }
             /* wire: len 1 -> char atom (kdb "a"); else char vector.  q_wire.h. */
             if (n == 1) rc = (w_u8(b, 0xf6) || w_u8(b, (uint8_t)p[0])) ? -1 : 0;
             else        rc = w_charvec(b, p, (int64_t)n, 0);
@@ -562,11 +482,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
     case RAY_TIMESTAMP: case RAY_DATE: case RAY_TIME:
     case RAY_MONTH: case RAY_MINUTE: case RAY_SECOND: case RAY_TIMESPAN:
     case RAY_DATETIME: {
-        /* fixed-width payloads are bit-identical to kdb on LE hosts.
-         * serde mode carries HAS_NULLS (the reader rescans sentinel types,
-         * but GUID nulls — all-zero payload — are only knowable from the
-         * flag); wire mode spends the same byte on kdb's attribute. */
-        uint8_t vattrs = b->serde ? (uint8_t)(x->attrs & RAY_ATTR_HAS_NULLS) : q_attr_byte(x);
+        uint8_t vattrs = q_attr_byte(x);
         if (w_u8(b, (uint8_t)t) || w_u8(b, vattrs) || w_count(b, q_count(x))) goto out;
         uint8_t esz = ray_type_sizes[(uint8_t)t];
         const uint8_t* d = (const uint8_t*)ray_data(x);
@@ -609,11 +525,9 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
         /* WIRE mode: kdb has no boxed homogeneous-atom lists — they ARE
          * typed vectors (a kdb (2i;3i) is 2 3i).  Engine ops (dict vals,
          * map results) box such runs; collapse so the bytes match kdb's
-         * canonical form.  SERDE mode: engine boxing is value state —
-         * never collapse, and carry the engine attrs byte (QUOTED lists
-         * are journaled expression trees). */
+         * canonical form. */
         /* a list of dicts goes as the list q sees (a stored table column); a run of rows that IS a table is one */
-        if (!b->serde && !q_type_is_row_list(x)) {
+        if (!q_type_is_row_list(x)) {
             ray_t* cx = q_list_collapse(x);
             if (cx && !RAY_IS_ERR(cx) && cx->type != RAY_LIST) {
                 rc = q_wire_write_obj(b, cx);
@@ -622,7 +536,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
             }
             if (cx && !RAY_IS_ERR(cx)) ray_release(cx);
         }
-        uint8_t attrs = b->serde ? (uint8_t)(x->attrs & ~RAY_ATTR_SLICE) : q_attr_byte(x);
+        uint8_t attrs = q_attr_byte(x);
         if (w_u8(b, 0) || w_u8(b, attrs) || w_count(b, q_count(x))) goto out;
         ray_t** e = (ray_t**)ray_data(x);
         rc = 0;
@@ -709,8 +623,7 @@ typedef struct {
     int    swap;        /* frame byte order != host byte order */
     int    top_err_ok;  /* the TOP-LEVEL object decoded as a wire -128h error */
     int    depth0;      /* g_wire_depth at cursor creation (top-level marker) */
-    int    serde;       /* serde mode: ext band on, list collapse off */
-    int    disk;        /* an image off disk: its attribute bytes are trusted, as kdb trusts them */
+    bool   disk;        /* an image off disk: its attribute bytes are trusted, as kdb trusts them */
     ray_t* verr;        /* the first error that is a value's own, not the structure's (D0731b) */
     int    malformed;   /* a grammar check failed or a request exceeds the image */
     int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
@@ -902,9 +815,6 @@ static ray_t* wire_fixed_finish(ray_t* v, int swap) {
         for (int64_t i = 0; i < count; i++) if (e[i] != e[i]) { has_nulls = true; break; } } break;
     case RAY_F64: RAY_TEMPORALF_CASES: { double* e = (double*)d;
         for (int64_t i = 0; i < count; i++) if (e[i] != e[i]) { has_nulls = true; break; } } break;
-    /* no in-band sentinel: bool/byte have no null; GUID's all-zero-payload null
-     * is only knowable from the serde attrs flag (restored below).  CHARV's
-     * blank "null" is an ordinary byte and never sets the flag. */
     case RAY_BOOL: case RAY_BYTE_ONLY: case RAY_GUID: case RAY_CHARV: break;
     /* never reach here: STR/SYM decode on their own paths; LIST is not fixed. */
     case RAY_LIST: case RAY_STR: case RAY_SYM: break;
@@ -920,8 +830,6 @@ ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap) {
     return wire_fixed_finish(v, swap);
 }
 
-/* Fixed-width vector body: attrs count payload — the byte means the kdb attribute on the wire and
- * peachq's HAS_NULLS in serde mode, so the two modes read it apart. */
 static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
     if (!r_need(c, 5)) return trunc_err("vector header");
     uint8_t wattrs = r_u8(c);
@@ -933,107 +841,7 @@ static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
     if (!v || RAY_IS_ERR(v)) return v;
     if (r_take(c, (uint8_t*)ray_data(v), (size_t)count * esz)) { ray_release(v); return trunc_err("vector payload"); }
     v = wire_fixed_finish(v, c->swap);
-    /* serde mode: the flag also covers nulls the scan can't see (GUID
-     * all-zero sentinel) — restore it from the frame. */
-    if (c->serde) {
-        if (wattrs & RAY_ATTR_HAS_NULLS) v->attrs |= RAY_ATTR_HAS_NULLS;
-        return v;
-    }
     return rd_attr(c, v, wattrs);                     /* owned exclusive; consumes v */
-}
-
-/* serde-mode extension records (q_wire.h band 200..236) */
-static ray_t* rd_ext(rcur_t* c, uint8_t tag) {
-    switch (tag) {
-    case Q_WIRE_EXT_FN: {                 /* valence byte + name cstr */
-        if (!r_need(c, 1)) return trunc_err("builtin valence");
-        uint8_t valence = r_u8(c);
-        if (valence != RAY_UNARY && valence != RAY_BINARY && valence != RAY_VARY)
-            return q_err(QE_DOMAIN);
-        const char* name; size_t n;       /* r_cstr found the NUL, so name is a C string in place */
-        if (r_cstr(c, &name, &n, 0)) return trunc_err("builtin name");
-        ray_serde_fn_reader_t rh = ray_serde_fn_reader_hook();
-        if (rh) {
-            ray_t* hooked = rh(name);
-            if (hooked) return hooked;    /* owned by contract */
-        }
-        ray_t* nat = q_env_native_get(name, n, -1);   /* borrowed */
-        if (nat) { ray_retain(nat); return nat; }
-        /* q's surface only: the registry cell at the WIRE VALENCE (a QK_ENV
-         * snapshot IS the base value, so `+` round-trips pointer-identical),
-         * then the q env.  A rayfall-only name — e.g. a peer-supplied
-         * `.idx.bloom` — must NOT materialize. */
-        ray_t* fn = NULL;
-        if (valence != RAY_VARY)
-            fn = q_registry_lookup_name(name, n,                  /* borrowed */
-                     valence == RAY_UNARY ? Q_MONADIC : Q_DYADIC);
-        if (fn && fn->type == valence) { ray_retain(fn); return fn; }
-        fn = q_env_resolve(ray_sym_intern(name, n));              /* owned */
-        return fn ? fn : q_err(QE_NAME);
-    }
-    case Q_WIRE_EXT_LAMBDA: {             /* attrs + params + body (v4 shape) */
-        if (!r_need(c, 1)) return trunc_err("lambda attrs");
-        uint8_t attrs = r_u8(c);
-        ray_t* params = rd_obj(c);
-        if (!params || RAY_IS_ERR(params)) return params ? params : q_err(QE_DOMAIN);
-        ray_t* body = rd_obj(c);
-        if (!body || RAY_IS_ERR(body)) { ray_release(params); return body ? body : q_err(QE_DOMAIN); }
-        ray_t* lam = ray_alloc(7 * sizeof(ray_t*));
-        if (!lam || RAY_IS_ERR(lam)) { ray_release(params); ray_release(body); return lam ? lam : q_err(QE_WSFULL); }
-        lam->type  = RAY_LAMBDA;
-        lam->attrs = attrs & (uint8_t)~RAY_ATTR_SLICE;
-        lam->len   = 0;
-        memset(ray_data(lam), 0, 7 * sizeof(ray_t*));
-        ((ray_t**)ray_data(lam))[0] = params;
-        ((ray_t**)ray_data(lam))[1] = body;
-        return lam;
-    }
-    case Q_WIRE_EXT_STRVEC: {             /* attrs + count + [len bytes]* */
-        if (!r_need(c, 5)) return trunc_err("str vector header");
-        uint8_t attrs = r_u8(c);
-        int32_t count = r_i32(c);
-        /* every cell needs at least its 4-byte length prefix */
-        if (count < 0 || (uint64_t)count * 4 > r_left(c))
-            return q_err(QE_DOMAIN);
-        ray_t* v = ray_vec_new(RAY_STR, count);
-        if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
-        for (int32_t i = 0; i < count; i++) {
-            if (!r_need(c, 4)) { ray_release(v); return trunc_err("str cell length"); }
-            int32_t n = r_i32(c);
-            if (n < 0 || !r_need(c, (size_t)n)) { ray_release(v); return q_err(QE_DOMAIN); }
-            v = ray_str_vec_append(v, (const char*)c->p, (size_t)n);
-            if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
-            c->p += (size_t)n; c->rem -= (size_t)n;
-        }
-        if (attrs & RAY_ATTR_HAS_NULLS) v->attrs |= RAY_ATTR_HAS_NULLS;
-        return v;
-    }
-    case Q_WIRE_EXT_QSYM: {               /* quoted sym atom */
-        const char* s; size_t n;
-        if (r_cstr(c, &s, &n, 0)) return trunc_err("quoted sym");
-        ray_t* v = ray_sym(ray_sym_intern(s, n));
-        if (v && !RAY_IS_ERR(v)) v->attrs |= ATTR_QUOTED;
-        return v;
-    }
-    case Q_WIRE_EXT_STRATOM: {            /* serde-internal STR atom: len + bytes */
-        if (!r_need(c, 4)) return trunc_err("str atom length");
-        int32_t n = r_i32(c);
-        if (n < 0 || !r_need(c, (size_t)n))
-            return q_err(QE_DOMAIN);
-        ray_t* s = ray_str((const char*)c->p, (size_t)n);
-        c->p += (size_t)n; c->rem -= (size_t)n;
-        return s;
-    }
-    case Q_WIRE_EXT_TNULL: {              /* legacy BOOL/U8 typed null: now the plain zero */
-        if (!r_need(c, 1)) return trunc_err("typed null");
-        int8_t nt = (int8_t)r_u8(c);
-        if (nt != -RAY_BOOL && nt != -RAY_BYTE_ONLY)
-            return q_err(QE_DOMAIN);
-        return ray_typed_null(nt);
-    }
-    default:
-        return q_err(QE_DOMAIN);
-    }
 }
 
 static int dl_lit(const char** p, const char* end, const char* lit) {
@@ -1127,10 +935,6 @@ static ray_t* rd_lambda_text(rcur_t* c, int64_t ns, const char* sp, size_t n) {
 static ray_t* rd_obj_inner(rcur_t* c) {
     if (!r_need(c, 1)) return trunc_err("type tag");
     uint8_t raw = r_u8(c);
-    if (raw >= Q_WIRE_EXT_TAG_FIRST && raw <= Q_WIRE_EXT_TAG_LAST) {
-        if (c->serde) return rd_ext(c, raw);
-        return rd_malformed(c);
-    }
     int8_t t = (int8_t)raw;
 
     /* ---- atoms ---- */
@@ -1165,9 +969,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         case RAY_CHARV: {                             /* wire -10 -> char atom */
             if (!r_need(c, 1)) return trunc_err("char");
             uint8_t ch = r_u8(c);
-            /* legacy dialect (WIRE mode only — serde must preserve value
-             * types): a pure-rayfall process keeps 1-char string atoms */
-            if (!c->serde && !ray_eval_remote_value_installed()) {
+            if (!ray_eval_remote_value_installed()) {
                 char cc = (char)ch;
                 return ray_str(&cc, 1);
             }
@@ -1197,8 +999,8 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         /* tag 10 (char vector) rides the generic rd_fixed_vec default (esz 1,
          * no in-band null scan) — a true charv value (string-C3 1b) — EXCEPT
          * on the live WIRE into a pure-rayfall process (no q runtime), which
-         * keeps its legacy string atoms; serde always preserves value types. */
-        if (t == RAY_CHARV && !c->serde && !ray_eval_remote_value_installed()) {
+         * keeps its legacy string atoms. */
+        if (t == RAY_CHARV && !ray_eval_remote_value_installed()) {
             if (!r_need(c, 5)) return trunc_err("char vector header");
             (void)r_u8(c);
             int32_t count = r_i32(c);
@@ -1270,12 +1072,6 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             l = ray_list_append(l, e);
             ray_release(e);
             if (!l || RAY_IS_ERR(l)) return l ? l : q_err(QE_WSFULL);
-        }
-        if (c->serde) {
-            /* engine boxing is value state: no collapse; restore the engine
-             * attrs (QUOTED expression trees) minus the slice bit. */
-            l->attrs |= attrs & (uint8_t)~RAY_ATTR_SLICE;
-            return l;
         }
         if (q_type_is_row_list(l)) return rd_attr(c, l, attrs);   /* the writer's list of dicts */
         ray_t* out = q_list_collapse(l);              /* owned; parser-identical shape */
@@ -1462,12 +1258,11 @@ static ray_t* rd_obj(rcur_t* c) {
 }
 
 /* public contract: `swap` = frame is big-endian (see q_wire.h) */
-static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, int mode, int* value_err) {
+static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, bool disk, int* value_err) {
     c->frame_be = (swap != 0);
     c->swap = (swap != 0) != (Q_WIRE_HOST_BE != 0);
     c->depth0 = g_wire_depth;
-    c->serde = (mode & Q_WIRE_READ_SERDE) != 0;
-    c->disk = (mode & Q_WIRE_READ_DISK) != 0;
+    c->disk = disk;
     ray_t* r = rd_obj(c);
     if (consumed) *consumed = len - r_left(c);
     if (value_err) *value_err = c->verr && !(r && RAY_IS_ERR(r));
@@ -1475,14 +1270,14 @@ static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, int mode
 }
 
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
-                          int swap, int mode, int* value_err) {
+                          int swap, bool disk, int* value_err) {
     rcur_t c = {0};
     c.p = buf;
     c.rem = len;
-    return rd_top(&c, len, consumed, swap, mode, value_err);
+    return rd_top(&c, len, consumed, swap, disk, value_err);
 }
 
-ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int mode, int* malformed) {
+ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int* malformed) {
     if (malformed) *malformed = 0;
     rcur_t c = {0};
     c.cap = len < Q_WIRE_FILE_WINDOW ? len : Q_WIRE_FILE_WINDOW;
@@ -1493,7 +1288,7 @@ ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, s
     c.zip = zip;
     c.foff = off;
     c.frem = len;
-    ray_t* r = rd_top(&c, len, consumed, 0, mode, NULL);
+    ray_t* r = rd_top(&c, len, consumed, 0, true, NULL);
     /* A corrupt block outranks a grammar or value error, even past the end of the decoded object. */
     while (zip && !c.zip_error && c.frem) {
         size_t n = c.frem < c.cap ? c.frem : c.cap;
@@ -1510,12 +1305,7 @@ ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, s
 }
 
 ray_t* q_wire_read_obj(const uint8_t* buf, size_t len, size_t* consumed, int swap) {
-    return q_wire_read_obj_ex(buf, len, consumed, swap, 0, NULL);
-}
-
-int q_wire_write_obj_ex(q_wire_wbuf_t* b, ray_t* x, int serde) {
-    b->serde = serde;
-    return q_wire_write_obj(b, x);
+    return q_wire_read_obj_ex(buf, len, consumed, swap, false, NULL);
 }
 
 /* ===== Phase F: compression codec ========================================

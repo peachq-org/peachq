@@ -169,8 +169,7 @@ typedef enum {
                              * verb; future query plan): len ray_t* child slots
                              * in ray_data (C-NULL = projection hole), kind in
                              * aux[0].  104 is RAY_LAZY (ops/ops.h).  Opaque to
-                             * the engine except the release walk; serde/wire
-                             * refuse it via their totality fallbacks. */
+                             * the engine except the release walk. */
 #define RAY_ERROR     127   /* Error object: 8-byte packed ASCII code in sdata */
 #define RAY_NULL      126   /* Null / void — singleton static object */
 
@@ -234,7 +233,7 @@ typedef union ray_t {
              *   - slices use both 0-7 and 8-15, but slice headers do not
              *     store a domain — ray_sym_vec_domain follows
              *     slice_parent, mirroring ray_data_fn's slice walk.
-             * The pointer is runtime-only state: serde strips aux. */
+             * The pointer is runtime-only state: the wire omits aux. */
             struct { uint8_t _aux_sym_lo[8];     struct ray_sym_domain_s* sym_domain; };
             /* RAY_ATTR_HAS_INDEX (vectors): ray_t* of type RAY_INDEX
              * carrying the accelerator payload and the saved aux

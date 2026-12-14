@@ -28,7 +28,6 @@
 #include "ops/ops.h"    /* ray_is_lazy, ray_lazy_materialize */
 #include "mem/heap.h"
 #include "mem/sys.h"
-#include "store/serde.h"
 #include "core/ipc.h"
 #include "core/poll.h"
 #include "core/rand.h"  /* ray_rand_u64 — the guid bits */
@@ -54,18 +53,8 @@ void* ray_runtime_get_sys_args(void);
 #endif
 
 /* ══════════════════════════════════════════
- * Serialization / storage
+ * Storage
  * ══════════════════════════════════════════ */
-
-/* (ser val) -> serialize to U8 vector with IPC header */
-ray_t* ray_ser_fn(ray_t* val) {
-    return ray_ser(val);
-}
-
-/* (de bytes) -> deserialize from U8 vector */
-ray_t* ray_de_fn(ray_t* val) {
-    return ray_de(val);
-}
 
 /* Helper: extract null-terminated path from a STR atom into a stack buffer.
  * Returns pointer to buf on success, NULL on failure. */
@@ -721,9 +710,6 @@ ray_t* ray_hsend_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.send expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
     int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
-    /* Wire-serializability (kdb frames, q_wire) is the send path's call:
-     * serde-expressible values (builtin fns, ext-band records) are NOT
-     * wire-expressible, so no ray_serde_size precheck here (Phase C). */
     return ray_ipc_send(h, msg);
 }
 
@@ -735,7 +721,6 @@ ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
     int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
-    /* No serde-size precheck (Phase C) — see ray_hsend_fn above. */
     ray_err_t rc = ray_ipc_send_async(h, msg);
     if (rc != RAY_OK)
         return ray_error(ray_err_code_str(rc), "ipc async send failed");

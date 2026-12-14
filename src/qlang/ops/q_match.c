@@ -34,8 +34,6 @@ static int match_carrier(int tol, ray_t* a, ray_t* b) {
         if (!match_go(tol, ca, cb)) return 0;
         ray_t* sa = q_eval_apply_lambda_src(a);
         ray_t* sb = q_eval_apply_lambda_src(b);
-        /* a source-less carrier (built by serde, not parsed) falls back to
-         * the parts the source would have produced */
         if (sa && sb) return match_go(tol, sa, sb);
         return match_go(tol, pa, pb) && match_go(tol, ba, bb);
     }

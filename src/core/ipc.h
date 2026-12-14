@@ -27,21 +27,6 @@
 #include <rayforce.h>
 #include "core/poll.h"
 #include "core/sock.h"
-#include "store/serde.h"
-
-/* ===== Compression =====
- *
- * WIRE-DEAD since Phase C: the kdb wire never compresses in either
- * direction (compression is deferred — Phase F; a compressed inbound
- * frame is refused).  Exported API, kept for out-of-tree readers of
- * Phase-B-era frames. */
-
-#define RAY_IPC_COMPRESS_THRESHOLD 2000
-
-size_t ray_ipc_compress(const uint8_t* src, size_t len,
-                        uint8_t* dst, size_t dst_cap);
-size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
-                          uint8_t* dst, size_t dst_len);
 
 /* ===== Message types ===== */
 
@@ -49,13 +34,6 @@ size_t ray_ipc_decompress(const uint8_t* src, size_t clen,
 #define RAY_IPC_MSG_SYNC   1
 #define RAY_IPC_MSG_RESP   2
 
-#define RAY_IPC_FLAG_COMPRESSED 0x01
-#define RAY_IPC_FLAG_RESTRICTED 0x02
-/* NB: both flags name bits of ray_ipc_header_t's flags byte, which no
- * live path writes or reads — the kdb socket wire (Phase C) has no
- * flags byte at all (its 8-byte header carries endian/msgtype/
- * compressed only), and the write-ahead journal that persisted the
- * 16-byte header as its frame envelope is gone. */
 #define RAY_IPC_MAX_CONNS 256
 
 /* ===== Connection hooks (.z.p*) ===== */
