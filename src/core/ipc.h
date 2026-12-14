@@ -34,8 +34,6 @@
 #define RAY_IPC_MSG_SYNC   1
 #define RAY_IPC_MSG_RESP   2
 
-#define RAY_IPC_MAX_CONNS 256
-
 /* ===== Connection hooks (.z.p*) ===== */
 
 /* Current connection handle, readable from Rayfall via the `.ipc.handle`
@@ -52,7 +50,7 @@ int64_t ray_ipc_current_handle(void);
  * -1 when no connection is on the stack. */
 int64_t ray_ipc_current_fd(void);
 
-/* ===== Poll-based IPC (new API) ===== */
+/* ===== IPC listener ===== */
 
 /* Register IPC listener on poll. Returns selector id or -1. */
 int64_t ray_ipc_listen(ray_poll_t* poll, uint16_t port);
@@ -62,39 +60,6 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, uint32_t ip, uint16_t port, bool reu
 /* The kdb `-u`/`-U` password file (user:password per line; plain or md5/sha1 hex).  Process-wide.  0, or -1 + errno. */
 int ray_ipc_auth_file_load(const char* path);
 bool ray_ipc_auth_file_loaded(void);
-
-/* ===== Legacy server API (wraps poll internally for tests) ===== */
-
-typedef struct ray_ipc_conn {
-    ray_sock_t        fd;
-    uint8_t*          rx_buf;
-    size_t            rx_len;
-    size_t            rx_need;
-    uint8_t           phase;
-    /* current kdb frame (8-byte header already parsed) */
-    uint8_t           msgtype;
-    uint8_t           swap;       /* frame is big-endian */
-    uint8_t           zip;        /* frame is compressed */
-    uint32_t          plen;       /* payload length (excl. header) */
-    /* handshake creds accumulator ("user:pass" + cap byte, NUL-terminated
-     * on the wire; stored without the NUL) */
-    uint8_t           hs[512];
-    uint16_t          hs_len;
-} ray_ipc_conn_t;
-
-typedef struct ray_ipc_server {
-    ray_sock_t        listen_fd;
-    int               poll_fd;
-    ray_ipc_conn_t    conns[RAY_IPC_MAX_CONNS];
-    uint32_t          n_conns;
-    bool              running;
-    char              auth_secret[256]; /* password from -u/-U */
-    bool              restricted;       /* -u mode */
-} ray_ipc_server_t;
-
-ray_err_t ray_ipc_server_init(ray_ipc_server_t* srv, uint16_t port);
-void      ray_ipc_server_destroy(ray_ipc_server_t* srv);
-int       ray_ipc_poll(ray_ipc_server_t* srv, int timeout_ms);
 
 /* ===== Connection-handle API =====
  *

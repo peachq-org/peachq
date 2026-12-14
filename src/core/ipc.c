@@ -88,14 +88,6 @@
   #include <netinet/in.h>   /* sockaddr_in/in6 + ntohl — peer-identity capture */
 #endif
 
-#if defined(__linux__)
-  #include <sys/epoll.h>
-  #define RAY_IPC_MAX_EVENTS 64
-#elif defined(__APPLE__)
-  #include <sys/event.h>
-  #define RAY_IPC_MAX_EVENTS 64
-#endif
-
 #include "core/runtime.h"
 #include "lang/eval.h"
 #include "lang/env.h"
@@ -415,8 +407,7 @@ static ray_t* hook_handle_arg(ray_t* fn, int64_t h) {
  * Errors are logged and swallowed — a buggy logging hook must never
  * wedge connection teardown.  `poll` is the poll the connection lives
  * in, exposed thread-locally so the hook body can use the handle with
- * `.ipc.post` / `.ipc.send` / `.ipc.close`; the legacy server path
- * passes NULL (its conn-index handles are not selector ids). */
+ * `.ipc.post` / `.ipc.send` / `.ipc.close`. */
 static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle, int64_t fd, int64_t stamp) {
     ray_t* fn = hook_lookup(idx);
     if (!fn) return;
@@ -425,7 +416,7 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle, int64
     if (!arg || RAY_IS_ERR(arg)) { if (arg) ray_release(arg); return; }
     int64_t prev = ipc_ctx_handle();
     ray_poll_t* prev_poll = ipc_ctx_poll();
-    ipc_ctx_set(handle, poll ? poll : prev_poll);
+    ipc_ctx_set(handle, poll);
     ray_t* r = hook_fire_swallowed(fn, &arg, 1);
     ipc_ctx_set(prev, prev_poll);
     if (r && RAY_IS_ERR(r))
@@ -627,15 +618,6 @@ static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result,
     else                                                    ray_poll_tx_drain(poll, sel);
 }
 
-/* The legacy fixture server (ray_ipc_server_t) has no poll and no queue: its replies are written. */
-static void send_response(ray_sock_t fd, ray_t* result)
-{
-    ray_t* frame = resp_frame(result);
-    if (!frame) return;
-    ray_sock_send(fd, ray_data(frame), (size_t)frame->len);
-    ray_release(frame);
-}
-
 /* Decode one inbound payload (exactly one object, whole-buffer).
  * *is_wire_err is set when the payload is a well-formed top-level -128h
  * error — the REMOTE's error object, a valid response value.  *value_err
@@ -666,14 +648,8 @@ static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
     return v;
 }
 
-/* Dispatch one inbound request frame (msgtype 0/1) — shared by the poll
- * path and the legacy server path so the two cannot drift.  The caller
- * has already set the restricted flag + ipc ctx for this connection.
- * Returns 0 with *out_result owned (never NULL; RAY_NULL_OBJ for "no
- * result"), or -1 for protocol corruption — the caller must close the
- * connection and send nothing.  Only the poll path fires `.z.bm` /
- * answers 'badmsg on -1; the legacy server (C-fixture-only) keeps the
- * plain silent close. */
+/* Dispatch one inbound request (msgtype 0/1) with the connection context set.
+ * On success the caller owns *out_result. On corruption return -1 for .z.bm. */
 static int ipc_dispatch(uint8_t msgtype, uint8_t* payload, size_t plen,
                         int swap, ray_t** out_result)
 {
@@ -976,40 +952,6 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     return NULL;
 }
 
-/* Shared handshake completion: parse [user:pass][capbyte?] out of the
- * accumulated creds line, authenticate, and either reply with the common
- * capability byte (accept) or signal reject (kdb closes silently).
- * Returns true on accept. */
-/* out_common (nullable) receives the negotiated capability byte we reply
- * with — its >= 1 bit is the peer's compression eligibility (basics/ipc.md
- * capability table). */
-static bool kdb_handshake_complete(ray_poll_t* poll, int64_t handle,
-                                   ray_sock_t fd, ray_ipc_conn_data_t* cd,
-                                   const uint8_t* hs, size_t hs_len,
-                                   bool auth_required, const char* secret,
-                                   uint8_t* out_common)
-{
-    uint8_t cap = 0;
-    size_t  clen = hs_len;
-    /* Capability byte: last pre-NUL byte when <= 6; older clients omit it
-     * (creds are ASCII, so a control byte can only be the capability). */
-    if (clen >= 1 && hs[clen - 1] <= 6) { cap = hs[clen - 1]; clen--; }
-
-    /* Mark the userid span before ANY hook fires.  cd==NULL: legacy fixture server. */
-    if (cd) {
-        const char* user; size_t ulen; const char* pw; size_t plen;
-        cred_split(hs, clen, &user, &ulen, &pw, &plen);
-        cd->user_len = (uint16_t)ulen;
-        cd->user_ok  = 1;
-    }
-
-    if (!creds_ok(poll, handle, hs, clen, auth_required, secret)) return false;   /* kdb rejects by closing */
-
-    uint8_t common = cap < KDB_CAPABILITY ? cap : KDB_CAPABILITY;
-    if (out_common) *out_common = common;
-    ray_sock_send(fd, &common, 1);
-    return true;
-}
 
 /* ===== Same-port HTTP (kb/http.md: the IPC listening port doubles as the
  * webserver).  An IPC handshake is "user:pass\0" — consumed at its NUL — so a
@@ -1169,15 +1111,25 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
-    uint8_t neg_cap = 0;
-    if (!kdb_handshake_complete(poll, sel->id, (ray_sock_t)sel->fd, cd,
-                                cd->hs, cd->hs_len,
-                                cd->auth_required, poll->auth_secret,
-                                &neg_cap)) {
+    /* The optional capability byte precedes the NUL. Older clients omit it. */
+    size_t clen = cd->hs_len;
+    uint8_t cap = 0;
+    if (clen && cd->hs[clen - 1] <= 6) cap = cd->hs[--clen];
+
+    /* Publish the userid span before any hook fires. */
+    const char* user; size_t ulen; const char* pw; size_t plen;
+    cred_split(cd->hs, clen, &user, &ulen, &pw, &plen);
+    cd->user_len = (uint16_t)ulen;
+    cd->user_ok = 1;
+    ray_sock_t fd = (ray_sock_t)sel->fd;
+    if (!creds_ok(poll, sel->id, cd->hs, clen, cd->auth_required, poll->auth_secret)) {
         ray_poll_deregister(poll, sel->id);
         return NULL;
     }
-    cd->peer_zip = (neg_cap >= 1);            /* emit-compression eligibility */
+
+    uint8_t common = cap < KDB_CAPABILITY ? cap : KDB_CAPABILITY;
+    ray_sock_send(fd, &common, 1);
+    cd->peer_zip = (common >= 1);
 
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
@@ -1457,356 +1409,6 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, uint32_t ip, uint16_t port, bool reu
         return -1;
     }
     return id;
-}
-
-/* ======================================================================
- * Server API (legacy — wraps its own poll; used by C test fixtures)
- * ====================================================================== */
-
-static void conn_close(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
-{
-    /* `.z.pc` fires only for conns that were actually opened —
-     * a slot whose phase never advanced past HANDSHAKE was never
-     * announced via on.open and so shouldn't be announced via on.close.
-     * Keeps the pair balanced for the user. */
-    if (c->phase == RAY_IPC_PHASE_HEADER ||
-        c->phase == RAY_IPC_PHASE_PAYLOAD) {
-        hook_call_lifecycle(NULL, IPC_HOOK_CLOSE, (int64_t)(c - srv->conns), (int64_t)c->fd, 0);
-    }
-
-#if defined(__linux__)
-    epoll_ctl(srv->poll_fd, EPOLL_CTL_DEL, c->fd, NULL);
-#elif defined(__APPLE__)
-    struct kevent kev;
-    EV_SET(&kev, c->fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    kevent(srv->poll_fd, &kev, 1, NULL, 0, NULL);
-#else
-    (void)srv;
-#endif
-
-    ray_sock_close(c->fd);
-    if (c->rx_buf) ray_sys_free(c->rx_buf);
-    c->fd      = RAY_INVALID_SOCK;
-    c->rx_buf  = NULL;
-    c->rx_len  = 0;
-    c->rx_need = 0;
-    c->hs_len  = 0;
-
-    uint32_t idx = (uint32_t)(c - srv->conns);
-    if (idx + 1 < srv->n_conns)
-        srv->conns[idx] = srv->conns[srv->n_conns - 1];
-    if (srv->n_conns > 0) srv->n_conns--;
-}
-
-/* One handshake byte at a time (see the poll path): accumulate into
- * c->hs until the NUL terminator, then authenticate + reply/close. */
-static void conn_on_handshake(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
-{
-    uint8_t b = c->rx_buf[0];
-    c->rx_len = 0;                       /* reuse the 1-byte buffer */
-
-    if (b != 0x00) {
-        if (c->hs_len >= KDB_HS_MAX) { conn_close(srv, c); return; }
-        c->hs[c->hs_len++] = b;
-        return;
-    }
-
-    bool auth_req = (srv->auth_secret[0] != '\0') || g_auth_file;
-    /* Legacy C-fixture server (ray_ipc_conn_t): this struct tracks neither
-     * peer capability nor locality, so it cannot compute
-     * the emit-compression policy — by design it never compresses (see the
-     * send_response call below).  An intentional limitation of the legacy
-     * path, not an assumed invariant; the negotiated capability is unused. */
-    if (!kdb_handshake_complete(NULL, (int64_t)(c - srv->conns), c->fd, NULL,
-                                c->hs, c->hs_len, auth_req,
-                                srv->auth_secret, NULL)) {
-        conn_close(srv, c);
-        return;
-    }
-
-    ray_sys_free(c->rx_buf);
-    c->rx_buf  = NULL;
-    c->rx_len  = 0;
-    c->rx_need = KDB_HDR_LEN;
-    c->phase   = RAY_IPC_PHASE_HEADER;
-    hook_call_lifecycle(NULL, IPC_HOOK_OPEN, (int64_t)(c - srv->conns), (int64_t)c->fd, 0);
-}
-
-static void conn_on_header(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
-{
-    uint8_t msgtype; int swap; uint8_t zip; uint32_t plen;
-    if (kdb_hdr_parse(c->rx_buf, &msgtype, &swap, &zip, &plen) != 0) {
-        conn_close(srv, c);
-        return;
-    }
-    c->msgtype = msgtype;
-    c->swap    = (uint8_t)swap;
-    c->zip     = zip;
-    c->plen    = plen;
-
-    ray_sys_free(c->rx_buf);
-    c->rx_buf = (uint8_t*)ray_sys_alloc((size_t)plen);
-    if (!c->rx_buf) { conn_close(srv, c); return; }
-    c->rx_len  = 0;
-    c->rx_need = (size_t)plen;
-    c->phase   = RAY_IPC_PHASE_PAYLOAD;
-}
-
-static void conn_on_payload(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
-{
-    /* Compressed frame (Phase F): decompress before dispatch, mirroring
-     * the poll path.  Corrupt frames close the connection. */
-    uint8_t* pdata = c->rx_buf;
-    size_t   pdlen = c->rx_len;
-    ray_t*   uz    = NULL;
-    if (c->zip) {
-        uz = q_wire_uncompress_payload(c->rx_buf, c->rx_len, c->swap);
-        if (!uz || RAY_IS_ERR(uz)) {
-            if (uz) ray_error_free(uz);
-            conn_close(srv, c);
-            return;
-        }
-        pdata = (uint8_t*)ray_data(uz);
-        pdlen = (size_t)uz->len;
-    }
-
-    bool prev = ray_eval_get_restricted();
-    ray_eval_set_restricted(srv->restricted);
-
-    /* Conn-array index doubles as the handle on the legacy path —
-     * stable for the connection's lifetime, distinct across active
-     * connections, freed back to the pool on close.  Mirrored shape
-     * of the poll path's sel->id. */
-    int64_t prev_handle = ipc_ctx_handle();
-    ray_poll_t* prev_poll = ipc_ctx_poll();
-    ipc_ctx_set((int64_t)(c - srv->conns), prev_poll);
-
-    ray_t* result = NULL;
-    int rc = ipc_dispatch(c->msgtype, pdata, pdlen, c->swap, &result);
-
-    ipc_ctx_set(prev_handle, prev_poll);
-    ray_eval_set_restricted(prev);
-    if (uz) ray_release(uz);
-
-    if (rc != 0) { conn_close(srv, c); return; }   /* protocol corruption */
-
-    if (c->msgtype == RAY_IPC_MSG_SYNC)
-        send_response(c->fd, result);   /* legacy path: no emit compression (see conn_on_handshake) */
-    if (RAY_IS_ERR(result)) ray_error_free(result);
-    else if (result != RAY_NULL_OBJ) ray_release(result);
-
-    ray_sys_free(c->rx_buf);
-    c->rx_buf  = NULL;
-    c->rx_len  = 0;
-    c->rx_need = KDB_HDR_LEN;
-    c->phase   = RAY_IPC_PHASE_HEADER;
-}
-
-static void conn_on_readable(ray_ipc_server_t* srv, ray_ipc_conn_t* c)
-{
-    if (!c->rx_buf) {
-        c->rx_buf = (uint8_t*)ray_sys_alloc(c->rx_need);
-        if (!c->rx_buf) { conn_close(srv, c); return; }
-    }
-
-    int64_t n = ray_sock_recv(c->fd, c->rx_buf + c->rx_len,
-                              c->rx_need - c->rx_len);
-    if (n <= 0) { conn_close(srv, c); return; }
-    c->rx_len += (size_t)n;
-
-    if (c->rx_len < c->rx_need) return;
-
-    switch (c->phase) {
-    case RAY_IPC_PHASE_HANDSHAKE: conn_on_handshake(srv, c); break;
-    case RAY_IPC_PHASE_HEADER:    conn_on_header(srv, c);    break;
-    case RAY_IPC_PHASE_PAYLOAD:   conn_on_payload(srv, c);   break;
-    }
-}
-
-ray_err_t ray_ipc_server_init(ray_ipc_server_t* srv, uint16_t port)
-{
-    memset(srv, 0, sizeof(*srv));
-    srv->listen_fd = ray_sock_listen(port);
-    if (srv->listen_fd == RAY_INVALID_SOCK) return RAY_ERR_IO;
-    ray_sock_set_nonblocking(srv->listen_fd);
-
-#if defined(__linux__)
-    srv->poll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (srv->poll_fd < 0) {
-        ray_sock_close(srv->listen_fd);
-        return RAY_ERR_IO;
-    }
-    struct epoll_event ev = { .events = EPOLLIN, .data.fd = srv->listen_fd };
-    epoll_ctl(srv->poll_fd, EPOLL_CTL_ADD, srv->listen_fd, &ev);
-#elif defined(__APPLE__)
-    srv->poll_fd = kqueue();
-    if (srv->poll_fd < 0) {
-        ray_sock_close(srv->listen_fd);
-        return RAY_ERR_IO;
-    }
-    struct kevent kev;
-    EV_SET(&kev, srv->listen_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    kevent(srv->poll_fd, &kev, 1, NULL, 0, NULL);
-#else
-    srv->poll_fd = -1;
-#endif
-
-    srv->running = true;
-    return RAY_OK;
-}
-
-void ray_ipc_server_destroy(ray_ipc_server_t* srv)
-{
-    for (uint32_t i = 0; i < srv->n_conns; i++) {
-        ray_ipc_conn_t* c = &srv->conns[i];
-        if (c->fd != RAY_INVALID_SOCK) {
-            if (c->rx_buf) ray_sys_free(c->rx_buf);
-            ray_sock_close(c->fd);
-        }
-    }
-    srv->n_conns = 0;
-
-    ray_sock_close(srv->listen_fd);
-    srv->listen_fd = RAY_INVALID_SOCK;
-
-    if (srv->poll_fd >= 0) {
-#ifndef RAY_OS_WINDOWS
-        close(srv->poll_fd);
-#endif
-    }
-    srv->poll_fd = -1;
-    srv->running = false;
-}
-
-int ray_ipc_poll(ray_ipc_server_t* srv, int timeout_ms)
-{
-    int ready = 0;
-
-#if defined(__linux__)
-    struct epoll_event events[RAY_IPC_MAX_EVENTS];
-    int nfds = epoll_wait(srv->poll_fd, events, RAY_IPC_MAX_EVENTS, timeout_ms);
-    if (nfds < 0) return (errno == EINTR) ? 0 : -1;
-
-    for (int i = 0; i < nfds; i++) {
-        int fd = events[i].data.fd;
-
-        if (fd == srv->listen_fd) {
-            ray_sock_t new_fd = ray_sock_accept(srv->listen_fd);
-            if (new_fd == RAY_INVALID_SOCK) continue;
-            ray_sock_set_nonblocking(new_fd);
-            if (srv->n_conns >= RAY_IPC_MAX_CONNS) {
-                ray_sock_close(new_fd);
-                continue;
-            }
-            ray_ipc_conn_t* c = &srv->conns[srv->n_conns++];
-            memset(c, 0, sizeof(*c));
-            c->fd      = new_fd;
-            c->rx_need = 1;                     /* handshake: byte-at-a-time */
-            c->phase   = RAY_IPC_PHASE_HANDSHAKE;
-            struct epoll_event cev = { .events = EPOLLIN, .data.fd = new_fd };
-            epoll_ctl(srv->poll_fd, EPOLL_CTL_ADD, new_fd, &cev);
-        } else {
-            bool found = false;
-            for (uint32_t j = 0; j < srv->n_conns; j++) {
-                if (srv->conns[j].fd == fd) {
-                    conn_on_readable(srv, &srv->conns[j]);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) ready++;
-        }
-    }
-
-#elif defined(__APPLE__)
-    struct kevent events[RAY_IPC_MAX_EVENTS];
-    struct timespec ts;
-    struct timespec* tsp = NULL;
-    if (timeout_ms >= 0) {
-        ts.tv_sec  = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-        tsp = &ts;
-    }
-    int nfds = kevent(srv->poll_fd, NULL, 0, events, RAY_IPC_MAX_EVENTS, tsp);
-    if (nfds < 0) return (errno == EINTR) ? 0 : -1;
-
-    for (int i = 0; i < nfds; i++) {
-        int fd = (int)events[i].ident;
-
-        if (fd == srv->listen_fd) {
-            ray_sock_t new_fd = ray_sock_accept(srv->listen_fd);
-            if (new_fd == RAY_INVALID_SOCK) continue;
-            ray_sock_set_nonblocking(new_fd);
-            if (srv->n_conns >= RAY_IPC_MAX_CONNS) {
-                ray_sock_close(new_fd);
-                continue;
-            }
-            ray_ipc_conn_t* c = &srv->conns[srv->n_conns++];
-            memset(c, 0, sizeof(*c));
-            c->fd      = new_fd;
-            c->rx_need = 1;                     /* handshake: byte-at-a-time */
-            c->phase   = RAY_IPC_PHASE_HANDSHAKE;
-            struct kevent kev;
-            EV_SET(&kev, new_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-            kevent(srv->poll_fd, &kev, 1, NULL, 0, NULL);
-        } else {
-            bool found = false;
-            for (uint32_t j = 0; j < srv->n_conns; j++) {
-                if (srv->conns[j].fd == fd) {
-                    conn_on_readable(srv, &srv->conns[j]);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) ready++;
-        }
-    }
-
-#else  /* Windows: select-based fallback */
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(srv->listen_fd, &rfds);
-    ray_sock_t maxfd = srv->listen_fd;
-    for (uint32_t i = 0; i < srv->n_conns; i++) {
-        FD_SET(srv->conns[i].fd, &rfds);
-        if (srv->conns[i].fd > maxfd) maxfd = srv->conns[i].fd;
-    }
-
-    struct timeval tv;
-    struct timeval* tvp = NULL;
-    if (timeout_ms >= 0) {
-        tv.tv_sec  = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        tvp = &tv;
-    }
-
-    int nfds = select((int)(maxfd + 1), &rfds, NULL, NULL, tvp);
-    if (nfds < 0) return (errno == EINTR) ? 0 : -1;
-
-    if (FD_ISSET(srv->listen_fd, &rfds)) {
-        ray_sock_t new_fd = ray_sock_accept(srv->listen_fd);
-        if (new_fd != RAY_INVALID_SOCK) {
-            ray_sock_set_nonblocking(new_fd);
-            if (srv->n_conns >= RAY_IPC_MAX_CONNS) {
-                ray_sock_close(new_fd);
-            } else {
-                ray_ipc_conn_t* c = &srv->conns[srv->n_conns++];
-                memset(c, 0, sizeof(*c));
-                c->fd      = new_fd;
-                c->rx_need = 1;                 /* handshake: byte-at-a-time */
-                c->phase   = RAY_IPC_PHASE_HANDSHAKE;
-            }
-        }
-    }
-
-    for (uint32_t i = srv->n_conns; i > 0; ) {
-        --i;
-        if (srv->conns[i].fd != RAY_INVALID_SOCK && FD_ISSET(srv->conns[i].fd, &rfds))
-            conn_on_readable(srv, &srv->conns[i]);
-    }
-#endif
-
-    return ready;
 }
 
 /* ===== Connection-handle API =====
