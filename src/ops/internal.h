@@ -712,7 +712,6 @@ typedef struct {
 
 #define RADIX_SORT_THRESHOLD 4096  /* switch from comparison to radix sort */
 #define SMALL_POOL_THRESHOLD 8192  /* skip pool dispatch below this size */
-#define NEARLY_SORTED_FRAC   0.05  /* threshold for nearly-sorted detection */
 #define MK_PRESCAN_MAX_KEYS  8     /* max sort keys for stack allocation */
 
 typedef struct {
@@ -867,7 +866,8 @@ void sort_merge_recursive(const sort_cmp_ctx_t* ctx,
 void sort_phase1_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end);
 void sort_merge_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end);
 void key_introsort(uint64_t* keys, int64_t* idx, int64_t n);
-double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n);
+typedef enum { KEY_ORDER_NONE, KEY_ORDER_ASC, KEY_ORDER_DESC } key_order_t;  /* DESC: strictly descending */
+key_order_t detect_key_order(ray_pool_t* pool, const uint64_t* keys, int64_t n);
 uint8_t compute_key_nbytes(ray_pool_t* pool, const uint64_t* keys,
                             int64_t n, uint8_t type_max);
 int64_t* radix_sort_run(ray_pool_t* pool, uint64_t* keys, int64_t* indices,

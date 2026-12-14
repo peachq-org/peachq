@@ -224,63 +224,39 @@ void key_introsort(uint64_t* keys, int64_t* idx, int64_t n) {
     key_introsort_impl(keys, idx, n, depth);
 }
 
-/* --------------------------------------------------------------------------
- * Adaptive pre-sort detection.
- *
- * Scans encoded keys to detect already-sorted and nearly-sorted data.
- * Returns a sortedness metric: fraction of out-of-order pairs [0.0, 1.0].
- *   0.0 = perfectly sorted → skip sort entirely
- *   small = nearly sorted → prefer comparison-based sort (adaptive mergesort)
- *   large = random → use radix sort
- * -------------------------------------------------------------------------- */
+enum { KEY_FALL = 1, KEY_HOLD = 2 };  /* some pair (i-1, i) descends / does not strictly descend */
 
 typedef struct {
     const uint64_t* keys;
-    int64_t*        pw_unsorted; /* per-worker out-of-order count */
-} sortedness_ctx_t;
+    uint8_t*        pw_seen;
+} key_order_ctx_t;
 
-/* Each task counts the pairs (i-1, i) for i in its own range, so every pair is counted once whatever ranges the pool
- * hands out. */
-static void sortedness_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
-    sortedness_ctx_t* c = (sortedness_ctx_t*)arg;
-    const uint64_t* keys = c->keys;
-    int64_t unsorted = 0;
-    for (int64_t i = start > 0 ? start : 1; i < end; i++) {
-        if (keys[i] < keys[i - 1]) unsorted++;
-    }
-    c->pw_unsorted[wid] += unsorted;
+/* Each task owns the pairs (i-1, i) for i in its range and writes nothing shared, so no pair is missed or read twice
+ * whatever ranges the pool hands out; a worker that has seen both kinds of pair knows the answer and stops. */
+static void key_order_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
+    key_order_ctx_t* c = (key_order_ctx_t*)arg;
+    const uint64_t* k = c->keys;
+    uint8_t seen = c->pw_seen[wid];
+    for (int64_t i = start > 0 ? start : 1; i < end && seen != (KEY_FALL | KEY_HOLD); i++)
+        seen |= k[i] < k[i - 1] ? KEY_FALL : KEY_HOLD;
+    c->pw_seen[wid] = seen;
 }
 
-/* Detect sortedness of encoded keys.  Returns fraction of out-of-order pairs.
- * If the result is 0.0, data is already sorted and sort can be skipped.
- * If < threshold (e.g. 0.05), comparison sort is faster than radix. */
-double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n) {
-    if (n <= 1) return 0.0;
-
-    int64_t total_unsorted;
-    if (pool && n > ray_pardbg_min(SMALL_POOL_THRESHOLD)) {
-        uint32_t nw = ray_pool_total_workers(pool);
-        int64_t pw[nw];
-        memset(pw, 0, (size_t)nw * sizeof(int64_t));
-        sortedness_ctx_t ctx = { .keys = keys, .pw_unsorted = pw };
-        ray_pool_dispatch(pool, sortedness_fn, &ctx, n);
-
-        total_unsorted = 0;
-        for (uint32_t t = 0; t < nw; t++)
-            total_unsorted += pw[t];
-    } else {
-        total_unsorted = 0;
-        for (int64_t i = 1; i < n; i++) {
-            if (keys[i] < keys[i - 1]) total_unsorted++;
-        }
-    }
-
-    return (double)total_unsorted / (double)(n - 1);
+/* Strictly descending keys have no ties, so reversing them is a stable grade. */
+key_order_t detect_key_order(ray_pool_t* pool, const uint64_t* keys, int64_t n) {
+    uint32_t nw = pool && n > ray_pardbg_min(SMALL_POOL_THRESHOLD) ? ray_pool_total_workers(pool) : 1;
+    uint8_t pw_seen[nw];
+    memset(pw_seen, 0, sizeof pw_seen);
+    key_order_ctx_t ctx = { .keys = keys, .pw_seen = pw_seen };
+    if (nw > 1)
+        ray_pool_dispatch(pool, key_order_fn, &ctx, n);
+    else
+        key_order_fn(&ctx, 0, 0, n);
+    uint8_t seen = 0;
+    for (uint32_t w = 0; w < nw; w++)
+        seen |= pw_seen[w];
+    return !(seen & KEY_FALL) ? KEY_ORDER_ASC : !(seen & KEY_HOLD) ? KEY_ORDER_DESC : KEY_ORDER_NONE;
 }
-
-/* Threshold: if fewer than 5% of pairs are out of order, data is
- * "nearly sorted" and adaptive comparison sort beats radix. */
-/* NEARLY_SORTED_FRAC, radix_key_bytes defined in exec_internal.h */
 
 /* Scan encoded keys to compute actual significant byte count from data range.
  * Eliminates histogram passes for bytes that are uniform across all keys. */
@@ -636,30 +612,18 @@ uint64_t* packed_radix_sort_run(ray_pool_t* pool,
     return src;
 }
 
-/* Fused pack + sortedness count for packed radix sort.  Packs out[i] = keys[i] | (i << key_bits) out of place, so
- * reading keys[i-1] never meets another task's write, and counts the descending pairs (i-1, i) for i in the task's
- * range: 0 is sorted, n-1 is strictly descending (no ties, so reversing it is a stable grade). */
+/* Packs keys[i] = (keys[i] & key_mask) | (i << key_bits) in place for the packed radix sort. */
 typedef struct {
-    const uint64_t* keys;
-    uint64_t* out;
+    uint64_t* keys;
     uint8_t   key_bits;
-    uint64_t  key_mask;       /* mask for significant key bytes */
-    int64_t*  pw_unsorted;
-} packed_detect_ctx_t;
+    uint64_t  key_mask;
+} packed_pack_ctx_t;
 
-static void packed_detect_fn(void* arg, uint32_t wid,
-                              int64_t start, int64_t end) {
-    packed_detect_ctx_t* c = (packed_detect_ctx_t*)arg;
-    const uint64_t* k = c->keys;
-    uint8_t kb = c->key_bits;
-    uint64_t km = c->key_mask;
-    int64_t unsorted = 0;
-    for (int64_t i = start; i < end; i++) {
-        uint64_t cur = k[i] & km;
-        unsorted += cur < (k[i - (i > 0)] & km);
-        c->out[i] = cur | ((uint64_t)i << kb);
-    }
-    c->pw_unsorted[wid] += unsorted;
+static void packed_pack_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    packed_pack_ctx_t* c = (packed_pack_ctx_t*)arg;
+    for (int64_t i = start; i < end; i++)
+        c->keys[i] = (c->keys[i] & c->key_mask) | ((uint64_t)i << c->key_bits);
 }
 
 /* Parallel unpack: extract indices (and optionally sorted keys) from
@@ -2576,6 +2540,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                      * ASC → nulls first, DESC → nulls last. */
                     bool nf = nulls_first ? nulls_first[0] : !desc;
                     bool serial = nrows > RADIX_SORT_THRESHOLD && sort_is_serial(nrows);
+                    key_order_t order;
                     radix_encode_ctx_t enc = {
                         .keys = keys, .indices = serial ? NULL : indices,
                         .data = ray_data(cols[0]),
@@ -2600,6 +2565,12 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                         key_introsort(keys, indices, nrows);
                         sorted_idx = indices;
                         radix_done = true;
+                    } else if ((order = detect_key_order(sk_pool, keys, nrows)) != KEY_ORDER_NONE) {
+                        if (order == KEY_ORDER_DESC)
+                            for (int64_t i = 0; i < nrows; i++)
+                                indices[i] = nrows - 1 - i;
+                        sorted_idx = indices;
+                        radix_done = true;
                     } else {
                         /* Data-range-adaptive byte count: scan encoded keys
                          * to skip bytes that are uniform across all values,
@@ -2621,104 +2592,75 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                             uint64_t* ptmp = (uint64_t*)scratch_alloc(&ptmp_hdr,
                                                 (size_t)nrows * sizeof(uint64_t));
                             if (ptmp) {
-                                uint32_t pd_nw = sk_pool ? ray_pool_total_workers(sk_pool) : 1;
-                                int64_t pd_pw[pd_nw];
-                                memset(pd_pw, 0, (size_t)pd_nw * sizeof(int64_t));
-                                uint64_t key_mask_pd =
-                                    (key_bits < 64) ? ((1ULL << key_bits) - 1) : ~0ULL;
-                                packed_detect_ctx_t pd_ctx = {
-                                    .keys = keys, .out = ptmp, .key_bits = key_bits,
-                                    .key_mask = key_mask_pd,
-                                    .pw_unsorted = pd_pw,
+                                packed_pack_ctx_t pk = {
+                                    .keys = keys, .key_bits = key_bits,
+                                    .key_mask = (1ULL << key_bits) - 1,
                                 };
-
                                 if (sk_pool)
-                                    ray_pool_dispatch(sk_pool, packed_detect_fn, &pd_ctx, nrows);
+                                    ray_pool_dispatch(sk_pool, packed_pack_fn, &pk, nrows);
                                 else
-                                    packed_detect_fn(&pd_ctx, 0, 0, nrows);
+                                    packed_pack_fn(&pk, 0, 0, nrows);
 
-                                int64_t total_unsorted = 0;
-                                for (uint32_t t = 0; t < pd_nw; t++)
-                                    total_unsorted += pd_pw[t];
-                                if (total_unsorted == 0) {
-                                    /* Already sorted - identity permutation */
+                                /* Packed radix sort - half the memory traffic */
+                                uint64_t* sorted = packed_radix_sort_run(
+                                    sk_pool, keys, ptmp, nrows, key_nbytes);
+
+                                if (sorted) {
+                                    uint64_t idx_mask =
+                                        (idx_bits < 64) ? ((1ULL << idx_bits) - 1) : ~0ULL;
+
+                                    /* Packed path: keys are truncated to key_bits,
+                                     * not full 64-bit encoded keys — can't decode. */
+                                    packed_unpack_ctx_t up = {
+                                        .sorted = sorted, .indices = indices,
+                                        .keys_out = NULL,
+                                        .key_bits = key_bits,
+                                        .idx_mask = idx_mask, .key_mask = 0,
+                                        .extract_keys = false,
+                                    };
+                                    if (sk_pool)
+                                        ray_pool_dispatch(sk_pool, packed_unpack_fn, &up, nrows);
+                                    else
+                                        packed_unpack_fn(&up, 0, 0, nrows);
+
                                     sorted_idx = indices;
                                     radix_done = true;
-                                } else if (total_unsorted == nrows - 1) {
-                                    for (int64_t i = 0; i < nrows; i++)
-                                        indices[i] = nrows - 1 - i;
-                                    sorted_idx = indices;
-                                    radix_done = true;
-                                } else {
-                                    /* Packed radix sort - half the memory traffic */
-                                    uint64_t* sorted = packed_radix_sort_run(
-                                        sk_pool, ptmp, keys, nrows, key_nbytes);
-
-                                    if (sorted) {
-                                        uint64_t idx_mask =
-                                            (idx_bits < 64) ? ((1ULL << idx_bits) - 1) : ~0ULL;
-
-                                        /* Packed path: keys are truncated to key_bits,
-                                         * not full 64-bit encoded keys — can't decode. */
-                                        packed_unpack_ctx_t up = {
-                                            .sorted = sorted, .indices = indices,
-                                            .keys_out = NULL,
-                                            .key_bits = key_bits,
-                                            .idx_mask = idx_mask, .key_mask = 0,
-                                            .extract_keys = false,
-                                        };
-                                        if (sk_pool)
-                                            ray_pool_dispatch(sk_pool, packed_unpack_fn, &up, nrows);
-                                        else
-                                            packed_unpack_fn(&up, 0, 0, nrows);
-
-                                        sorted_idx = indices;
-                                        radix_done = true;
-                                    }
                                 }
                             }
                             scratch_free(ptmp_hdr);
                         } else {
-                            /* Non-packed path: detect sortedness first */
-                            double us_frac2 = detect_sortedness(sk_pool, keys, nrows);
-                            if (us_frac2 == 0.0) {
-                                sorted_idx = indices;
-                                radix_done = true;
-                            }
                             /* Standard dual-array radix sort */
-                            if (!radix_done) {
-                                ray_t *ktmp_hdr, *itmp_hdr;
-                                uint64_t* ktmp = (uint64_t*)scratch_alloc(&ktmp_hdr,
-                                                    (size_t)nrows * sizeof(uint64_t));
-                                int64_t*  itmp = (int64_t*)scratch_alloc(&itmp_hdr,
-                                                    (size_t)nrows * sizeof(int64_t));
-                                if (ktmp && itmp) {
-                                    bool want_sk = sorted_keys_out
-                                        && !RAY_IS_SYM(cols[0]->type);
-                                    uint64_t* sk_out = NULL;
-                                    sorted_idx = msd_radix_sort_run(sk_pool, keys, indices,
-                                                                     ktmp, itmp, nrows,
-                                                                     key_nbytes,
-                                                                     want_sk ? &sk_out : NULL);
-                                    radix_done = (sorted_idx != NULL);
-                                    if (radix_done && want_sk && sk_out) {
-                                        *sorted_keys_out = sk_out;
-                                        if (sk_out == ktmp) {
-                                            *keys_hdr_out = ktmp_hdr;
-                                            ktmp_hdr = NULL;
-                                        } else {
-                                            /* Even number of radix passes:
-                                             * sorted keys ended up in the
-                                             * original keys buffer. */
-                                            *keys_hdr_out = keys_hdr;
-                                            keys_hdr = NULL;
-                                        }
+                            ray_t *ktmp_hdr, *itmp_hdr;
+                            uint64_t* ktmp = (uint64_t*)scratch_alloc(&ktmp_hdr,
+                                                (size_t)nrows * sizeof(uint64_t));
+                            int64_t*  itmp = (int64_t*)scratch_alloc(&itmp_hdr,
+                                                (size_t)nrows * sizeof(int64_t));
+                            if (ktmp && itmp) {
+                                bool want_sk = sorted_keys_out
+                                    && !RAY_IS_SYM(cols[0]->type);
+                                uint64_t* sk_out = NULL;
+                                sorted_idx = msd_radix_sort_run(sk_pool, keys, indices,
+                                                                 ktmp, itmp, nrows,
+                                                                 key_nbytes,
+                                                                 want_sk ? &sk_out : NULL);
+                                radix_done = (sorted_idx != NULL);
+                                if (radix_done && want_sk && sk_out) {
+                                    *sorted_keys_out = sk_out;
+                                    if (sk_out == ktmp) {
+                                        *keys_hdr_out = ktmp_hdr;
+                                        ktmp_hdr = NULL;
+                                    } else {
+                                        /* Even number of radix passes:
+                                         * sorted keys ended up in the
+                                         * original keys buffer. */
+                                        *keys_hdr_out = keys_hdr;
+                                        keys_hdr = NULL;
                                     }
                                 }
-                                if (ktmp_hdr) scratch_free(ktmp_hdr);
-                                if (sorted_idx != itmp) scratch_free(itmp_hdr);
-                                else radix_itmp_hdr = itmp_hdr;
                             }
+                            if (ktmp_hdr) scratch_free(ktmp_hdr);
+                            if (sorted_idx != itmp) scratch_free(itmp_hdr);
+                            else radix_itmp_hdr = itmp_hdr;
                         }
                     }
                 }
@@ -3000,9 +2942,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                             iota_done = true;
 
                             /* Adaptive: detect sortedness */
-                            double unsorted_frac = detect_sortedness(mk_pool, keys, nrows);
-
-                            if (unsorted_frac == 0.0) {
+                            if (detect_key_order(mk_pool, keys, nrows) == KEY_ORDER_ASC) {
                                 /* Already sorted */
                                 sorted_idx = indices;
                                 radix_done = true;
