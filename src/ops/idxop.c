@@ -2465,9 +2465,9 @@ static bool codes_own(ray_index_t* ix) {
 
 /* The writable slots of row i's id in v, its page allocated as the build would have; NULL for an id outside v's
  * domain, or OOM. */
-static int64_t* codes_slots_at(ray_index_t* ix, ray_t* v, int64_t i) {
+static int64_t* codes_slots_at(ray_index_t* ix, ray_t* v, int64_t i, int64_t limit) {
     int64_t id = ray_read_sym(ray_data(v), i, RAY_SYM, v->attrs);
-    if (id < 0 || id >= ray_sym_domain_count(ray_sym_vec_domain(v))) return NULL;
+    if (id < 0 || id >= limit) return NULL;
     int64_t p = id >> RAY_CODES_PAGE_LOG2;
     while (ix->u.codes.dir->len <= p)
         if (!i64_push(&ix->u.codes.dir, 0)) return NULL;
@@ -2485,15 +2485,21 @@ static int64_t* codes_slots_at(ray_index_t* ix, ray_t* v, int64_t i) {
 static int codes_extend(ray_index_t* ix, ray_t* v, int64_t from) {
     int per_id = ix->u.codes.layout;
     if (per_id == RAY_CODES_PARTED || !codes_own(ix)) return -1;
+    /* codes_own made the links private. When the run fits, start all new
+     * chains empty together. Otherwise let i64_push grow them as usual. */
+    bool padded = per_id == RAY_CODES_GROUPED && ray_vec_try_pad_i64(ix->u.codes.next, v->len - from);
+    /* The input already holds all its ids. Snapshot the bound once instead
+     * of locking the symbol table for every row. */
+    int64_t limit = ray_sym_domain_count(ray_sym_vec_domain(v));
     for (int64_t i = from; i < v->len; i++) {
-        int64_t* s = codes_slots_at(ix, v, i);
+        int64_t* s = codes_slots_at(ix, v, i, limit);
         if (!s) return -1;
         if (per_id == RAY_CODES_UNIQUE) {
             if (s[0]) return 0;
             s[0] = i + 1;
             continue;
         }
-        if (!i64_push(&ix->u.codes.next, 0)) return -1;
+        if (!padded && !i64_push(&ix->u.codes.next, 0)) return -1;
         int64_t* nx = (int64_t*)ray_data(ix->u.codes.next);
         if (s[0] == 0) { s[0] = s[1] = i + 1; s[2] = 1; }
         else { nx[s[1] - 1] = i + 1; s[1] = i + 1; s[2]++; }
@@ -2617,7 +2623,7 @@ static bool hash_link(ray_index_t* ix, ray_t* v, int64_t i) {
 
 /* Row i out of its id's chain, mending head, tail and count. */
 static bool codes_unlink(ray_index_t* ix, ray_t* v, int64_t i) {
-    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i) : NULL;
+    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i, ray_sym_domain_count(ray_sym_vec_domain(v))) : NULL;
     if (!s) return false;
     int64_t* nx = (int64_t*)ray_data(ix->u.codes.next);
     int64_t prev = -1, r = s[0] - 1;
@@ -2632,7 +2638,7 @@ static bool codes_unlink(ray_index_t* ix, ray_t* v, int64_t i) {
 
 /* Row i into its id's chain, after every lower row. */
 static bool codes_link(ray_index_t* ix, ray_t* v, int64_t i) {
-    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i) : NULL;
+    int64_t* s = codes_own(ix) ? codes_slots_at(ix, v, i, ray_sym_domain_count(ray_sym_vec_domain(v))) : NULL;
     if (!s) return false;
     int64_t* nx = (int64_t*)ray_data(ix->u.codes.next);
     int64_t prev = -1, r = s[0] - 1;

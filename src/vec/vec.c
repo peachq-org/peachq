@@ -287,6 +287,14 @@ fail:
     return ray_error("oom", NULL);
 }
 
+bool ray_vec_try_pad_i64(ray_t* dst, int64_t n) {
+    if (n < 0 || !dst || dst->type != RAY_I64 || n > vec_capacity(dst) - dst->len)
+        return false;
+    memset((int64_t*)ray_data(dst) + dst->len, 0, (size_t)n * sizeof(int64_t));
+    dst->len += n;
+    return true;
+}
+
 /* One copy for a run of ordinary cells. Keep growth, width conversion and null handling on the
  * scalar path so the block size, error and sentinel rules remain the same. */
 bool ray_vec_try_extend(ray_t* dst, ray_t* src) {

@@ -34,6 +34,10 @@
 
 #include <rayforce.h>
 
+/* Append n zeroes. Caller supplies a live, sole-owned, unsliced I64 heap vector without attributes or an index.
+ * Return false without writing if the run does not fit. */
+bool ray_vec_try_pad_i64(ray_t* dst, int64_t n);
+
 /* Append a matching fixed-width vector into spare capacity. Both arguments must be live, non-error
  * objects. Caller supplies a sole-owned heap destination with no slice, link, index or sorted marker
  * and matching symbol domain. False leaves dst untouched. */

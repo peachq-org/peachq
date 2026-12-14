@@ -291,7 +291,8 @@ int ray_index_torn(void);
 
 /* A standalone copy of a block: children shared by retain, a SYM parent's domain ref taken once more. */
 ray_t* ray_index_clone(ray_t* blk);
-/* Rows [old_len, len) of vec into a DETACHED block built for old_len: 1 extended (attach-ready), 0 a UNIQUE repeat, -1 declined/OOM. */
+/* Rows [old_len, len) of vec into a DETACHED block built for old_len: 1 extended (attach-ready), 0 a UNIQUE repeat, -1 declined/OOM.
+ * Release the block on failure. Its children can already reflect part or all of the new run. */
 int ray_index_extend(ray_t* idx, ray_t* vec, int64_t old_len);
 /* Row `row` of vec rewritten in place, on a DETACHED grouped block (HASH, ITEMS or GROUPED CODES) built for vec:
  * unlink, before the write, takes the row out under its old key; link, after it, puts the row in under its new
