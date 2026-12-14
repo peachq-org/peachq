@@ -287,6 +287,19 @@ fail:
     return ray_error("oom", NULL);
 }
 
+/* One copy for a run of ordinary cells. Keep growth, width conversion and null handling on the
+ * scalar path so the block size, error and sentinel rules remain the same. */
+bool ray_vec_try_extend(ray_t* dst, ray_t* src) {
+    if (!ray_is_vec(dst) || dst->type == RAY_STR || dst->type != src->type ||
+        (src->attrs & (RAY_ATTR_HAS_NULLS | RAY_ATTR_SLICE)) || src->len > vec_capacity(dst) - dst->len)
+        return false;
+    uint8_t esz = ray_sym_elem_size(dst->type, dst->attrs);
+    if (esz != ray_sym_elem_size(src->type, src->attrs)) return false;
+    memcpy((char*)ray_data(dst) + dst->len * esz, ray_data(src), (size_t)src->len * esz);
+    dst->len += src->len;
+    return true;
+}
+
 /* --------------------------------------------------------------------------
  * ray_vec_set
  * -------------------------------------------------------------------------- */

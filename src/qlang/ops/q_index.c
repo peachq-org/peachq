@@ -1573,9 +1573,9 @@ ray_t* q_index_assign_wrap(ray_t* x, ray_t* y) {
     return y;
 }
 
-/* Amend Entire with `,` on a vector or general list the writer owns outright: the cells go in through
- * ray_vec_append / ray_list_append, inside the slack the buddy block already holds, where base concat allocates
- * na+nb and copies.  What base concat does and append does NOT is why the guard exists: a sym id is translated to
+/* Amend Entire with `,` on a vector or general list the writer owns outright: copy a matching run
+ * into spare capacity or append its cells one by one through ray_vec_append / ray_list_append. Base concat
+ * allocates na+nb and copies.  What base concat does and append does NOT is why the guard exists: a sym id is translated to
  * the column's domain and widened (append memcpy's esz bytes — so the domain must match and every id fit);
  * HAS_NULLS is derived from the result (so it is OR'd in here); a STR column merges pools.  A general list takes
  * each item of a list or typed vector as one cell and never collapses (an append is additive: owner 2026-09-14);
@@ -1610,7 +1610,9 @@ ray_t* q_index_grow(ray_t** px, ray_t* y) {
     uint8_t esz = ray_sym_elem_size(y->type, y->attrs), xesz = ray_sym_elem_size(x->type, x->attrs);
     int nulls = x->type == RAY_ENUM && (y->attrs & RAY_ATTR_HAS_NULLS);
     x->attrs &= (uint8_t)~RAY_ATTR_SORTED;               /* append keeps attrs; the law re-derives s */
-    for (int64_t i = 0, n = q_count(y); i < n; i++) {
+    int64_t n = q_count(y);
+    int64_t copied = n > 1 && ray_vec_try_extend(x, y) ? n : 0;
+    for (int64_t i = copied; i < n; i++) {
         ray_t* nv;
         if (x->type == RAY_LIST) {
             ray_t* cell = q_index_elem_at(y, i);

@@ -34,6 +34,11 @@
 
 #include <rayforce.h>
 
+/* Append a matching fixed-width vector into spare capacity. Both arguments must be live, non-error
+ * objects. Caller supplies a sole-owned heap destination with no slice, link, index or sorted marker
+ * and matching symbol domain. False leaves dst untouched. */
+bool ray_vec_try_extend(ray_t* dst, ray_t* src);
+
 /* Copy null bits from src to dst (sentinel-based). dst and src must have
  * the same length. Internal helper. */
 ray_err_t ray_vec_copy_nulls(ray_t* dst, const ray_t* src);
