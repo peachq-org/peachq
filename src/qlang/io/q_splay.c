@@ -562,7 +562,7 @@ static ray_t* splay_col_ready(splay_ent* e, int64_t i) {
     ray_t* err = NULL;
     if (!c->probed || !known || memcmp(&now, &c->st, sizeof now)) {
         c->probed = 0;
-        err = q_wirefile_probe(cp, &c->h);
+        err = q_wirefile_probe(cp, &c->h, 1);
         if (!err && known) { c->st = now; c->probed = 1; }
     }
     ray_release(cp);
@@ -963,7 +963,7 @@ ray_t* q_splay_deferred_col(ray_t* t, int64_t name) {
  * flat reader. */
 static ray_t* splay_vec_file(ray_t* path) {
     q_wf_colhdr h;
-    ray_t* bad = q_wirefile_probe(path, &h);
+    ray_t* bad = q_wirefile_probe(path, &h, 0);
     if (bad) { ray_error_free(bad); return NULL; }
     return h.mappable ? splay_read(path, &h) : NULL;
 }

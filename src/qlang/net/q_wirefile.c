@@ -663,7 +663,7 @@ static ray_t* wf_read_folder(const char* dir, size_t n) {
 }
 
 /* A plain local shape-A file other than a sym vector, decoded from the file itself; NULL = read it as an image, which
- * any failure also does, so its error, its log records and its trailing-byte law are the image's by construction. */
+ * decoding failures also do. A general list that runs past its count uses the same log walker as an image. */
 static ray_t* wf_read_file(ray_t* path) {
     if (!q_io_resource_chunkable(path)) return NULL;
     ray_t* err;
@@ -674,6 +674,12 @@ static ray_t* wf_read_file(ray_t* path) {
     size_t consumed = 0, len = (size_t)size;
     ray_t* r = len > sizeof h && !q_io_pread_all(fd, h, sizeof h, 0) && wf_sniff(h, sizeof h) == WF_A && h[2] != RAY_SYM
                    ? q_wire_read_fd(fd, 2, len - 2, &consumed, Q_WIRE_READ_DISK) : NULL;
+    if (r && !RAY_IS_ERR(r) && h[2] == RAY_LIST && consumed != len - 2) {
+        ray_release(r);
+        r = q_log_records_fd(fd, size, 0);
+        close(fd);
+        return r;
+    }
     close(fd);
     if (r && RAY_IS_ERR(r)) { ray_error_free(r); q_err_drop(); return NULL; }
     if (r && consumed != len - 2) { ray_release(r); return NULL; }
@@ -818,7 +824,7 @@ static ray_t* wf_probe_classify(const uint8_t* buf, size_t got, size_t fsz,
     return q_err(QE_TYPE);
 }
 
-ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out) {
+ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out, int exact) {
     memset(out, 0, sizeof *out);
     out->count = -1;
     const char* p = ray_str_ptr(pathstr);
@@ -838,6 +844,17 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out) {
         ssize_t r = read(fd, buf + got, sizeof buf - got);
         if (r <= 0) break;
         got += (size_t)r;
+    }
+    /* A populated zero-count list is a valid log. A splay needs its actual
+     * length to validate sibling columns and avoid retyping it as empty. */
+    if (exact && fsz > WF_A_OFF && got >= WF_A_OFF && wf_sniff(buf, got) == WF_A &&
+        buf[2] == RAY_LIST && !wf_u32(buf + 4)) {
+        ray_t* items = q_log_records_fd(fd, (int64_t)fsz, 1);
+        close(fd);
+        if (!items || RAY_IS_ERR(items)) return items ? items : q_err(QE_OOM);
+        out->count = items->i64;
+        ray_release(items);
+        return NULL;
     }
     close(fd);
     if (got < 2) return q_err(QE_CORRUPT);
@@ -1439,29 +1456,56 @@ static ray_t* wf_append_bytes(ray_t* path, const void* p, size_t n, long coff, c
     return bad ? q_err(QE_IO) : NULL;
 }
 
-/* A plain shape-A general list: the new items' wire bodies at EOF and the
- * int32 count at byte 4 bumped — O(1) per message, the tickerplant law
- * (kb/logging.md).  A list's or vector's elements are the items; anything
- * else (an atom, a dict, a table) is one item, as `,` onto a list treats it. */
-static ray_t* wf_append_a_list(ray_t* path, ray_t* y, int32_t count) {
+#ifndef RAY_OS_WINDOWS
+static int wf_log_header(int fd) {
+    uint8_t hdr[WF_A_OFF];
+    return !q_io_pread_all(fd, hdr, sizeof hdr, 0) && wf_sniff(hdr, sizeof hdr) == WF_A &&
+           hdr[2] == RAY_LIST && !hdr[3] && !wf_u32(hdr + 4);
+}
+
+#endif
+
+/* A descriptor may still name a retired file. Check after serialization,
+ * at the point where a path append would reopen the file. */
+static int wf_log_current(int fd, const char* path) {
+#ifdef RAY_OS_WINDOWS
+    return 0;   /* CRT st_ino cannot distinguish files */
+#else
+    struct stat a, b;
+    return fstat(fd, &a) == 0 && stat(path, &b) == 0 && S_ISREG(a.st_mode) &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino && !access(path, R_OK | W_OK) && wf_log_header(fd);
+#endif
+}
+
+/* Append serialized items at EOF. A handle to a zero-count plain list
+ * leaves that count alone (test/data/kdb/tplog.tsv, uqfTradeLog). Path
+ * appends and counted files keep the four-byte patch. */
+static ray_t* wf_append_a_list(ray_t* path, ray_t* y, int64_t count, int* fd) {
     int items = y->type == RAY_LIST || ray_is_vec(y) || y->type == RAY_ENUM;
     int64_t n = items ? q_count(y) : 1;
-    if (n > INT32_MAX - count) return q_err(QE_LIMIT);
+    ray_t* bad = count < 0 || n > INT32_MAX - count ? q_err(QE_LIMIT) : NULL;
     q_wire_wbuf_t b = {0};
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; !bad && i < n; i++) {
         ray_t* it = items ? q_index_elem_at(y, i) : (ray_retain(y), y);
-        if (!it || RAY_IS_ERR(it)) { q_wire_wbuf_free(&b); return it ? it : q_err(QE_OOM); }
+        if (!it || RAY_IS_ERR(it)) { bad = it ? it : q_err(QE_OOM); break; }
         int rc = q_wire_write_obj(&b, it);
         ray_release(it);
         if (rc) {
-            ray_t* e = b.err ? b.err : q_err(QE_TYPE);
+            bad = b.err ? b.err : q_err(QE_TYPE);
             b.err = NULL;
-            q_wire_wbuf_free(&b);
-            return e;
         }
     }
-    int32_t nc = count + (int32_t)n;
-    ray_t* bad = wf_append_bytes(path, b.p, b.len, 4, &nc, 4);
+    if (fd && !wf_log_current(*fd, ray_str_ptr(path))) {
+        /* Even a serialization error belongs to the old file's format.
+         * Decline before the first write. Never retry a partial write. */
+        if (bad) { ray_error_free(bad); q_err_drop(); bad = NULL; }
+        *fd = -1;
+    } else if (!bad && fd) {
+        if (q_io_write_fd(*fd, b.p, b.len) < 0) bad = q_err(QE_IO);
+    } else if (!bad) {
+        int32_t nc = (int32_t)(count + n);
+        bad = wf_append_bytes(path, b.p, b.len, 4, &nc, 4);
+    }
     q_wire_wbuf_free(&b);
     return bad;
 }
@@ -1560,11 +1604,19 @@ static ray_t* wf_append_enum(ray_t* path, ray_t* y, const q_wf_colhdr* h) {
     return bad;
 }
 
-static ray_t* wf_append_path(ray_t* path, ray_t* y) {
+static ray_t* wf_append_path(ray_t* path, ray_t* y, int fd) {
     if (!y) return q_err(QE_TYPE);
     ray_retain(y);
     y = q_eval_apply_concrete(y);
     if (!y || RAY_IS_ERR(y)) return y ? y : q_err(QE_TYPE);
+    /* The append fd is borrowed. Path replacement, an unsupported format
+     * or revoked permissions fall through to the usual probe and errors. */
+#ifndef RAY_OS_WINDOWS
+    if (fd >= 0 && !q_enum_is(y) && wf_log_header(fd)) {
+        ray_t* err = wf_append_a_list(path, y, 0, &fd);
+        if (err || fd >= 0) { ray_release(y); return err; }
+    }
+#endif
     struct stat st;
     errno = 0;
     int have = stat(ray_str_ptr(path), &st) == 0;
@@ -1581,7 +1633,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
         return bad;
     }
     q_wf_colhdr h;
-    ray_t* e = q_wirefile_probe(path, &h);
+    ray_t* e = q_wirefile_probe(path, &h, 1);
     if (e) { ray_release(y); return e; }
     if (h.anymap || h.is_enum) {                     /* an anymap has no in-place form: its trio is rewritten */
         bad = h.anymap ? wf_append_rewrite(path, y, &h) : wf_append_enum(path, y, &h);
@@ -1605,7 +1657,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y) {
         if (fp) fclose(fp);
         bad = plain ? wf_append_syms(path, y) : wf_append_rewrite(path, y, &h);
     } else if (!h.zipped && h.tag == 0 && h.count >= 0) {
-        bad = wf_append_a_list(path, y, (int32_t)h.count);
+        bad = wf_append_a_list(path, y, h.count, NULL);
     } else if (!h.zipped && h.mappable && h.layout == 'B' && !h.is_enum && h.disk_attr == 0 &&
                (int64_t)st.st_size ==
                    WF_B_OFF + h.count * (int64_t)ray_type_sizes[(uint8_t)h.tag]) {
@@ -1632,16 +1684,16 @@ ray_t* q_wirefile_append(ray_t* x, ray_t* y) {
     ray_t* path = q_io_file_path(x);
     if (!path) return q_err(QE_TYPE);
     ray_t* bad = q_io_guard_write(ray_str_ptr(path), ray_str_len(path));
-    if (!bad) bad = wf_append_path(path, y);
+    if (!bad) bad = wf_append_path(path, y, -1);
     ray_release(path);
     if (bad) return bad;
     ray_retain(x);
     return x;
 }
 
-ray_t* q_wirefile_append_path(ray_t* pathstr, ray_t* y) {
+ray_t* q_wirefile_append_path(ray_t* pathstr, ray_t* y, int fd) {
     ray_t* bad = q_io_guard_write(ray_str_ptr(pathstr), ray_str_len(pathstr));
-    return bad ? bad : wf_append_path(pathstr, y);
+    return bad ? bad : wf_append_path(pathstr, y, fd);
 }
 
 /* ---- the domain-append primitive (enumeration's only trace) ------------- */
@@ -2082,7 +2134,7 @@ typedef struct {
 } wf_sa_col;
 
 static ray_t* wf_sa_probe(wf_sa_col* c) {
-    ray_t* e = q_wirefile_probe(c->path, &c->h);
+    ray_t* e = q_wirefile_probe(c->path, &c->h, 1);
     if (e) return e;
     const q_wf_colhdr* h = &c->h;
     c->size = c->end = wf_size(ray_str_ptr(c->path));
@@ -2209,7 +2261,7 @@ static ray_t* wf_sa_write(wf_sa_col* c, ray_t* cells) {
         ray_t* dompath = NULL;
         return wf_write_col(c->path, cells, NULL, &dompath, 0, 0, 0);
     }
-    if (c->kind == 'A') return wf_append_a_list(c->path, cells, (int32_t)c->h.count);
+    if (c->kind == 'A') return wf_append_a_list(c->path, cells, c->h.count, NULL);
     if (c->kind == 'Z') return wf_append_rewrite(c->path, cells, &c->h);   /* a container is rewritten with its codec */
     ray_t* bad = c->end < c->size ? q_io_truncate(ray_str_ptr(c->path), c->end) : NULL;
     if (!bad && c->kind == 'N') bad = wf_sa_nested(c, cells);
@@ -2396,7 +2448,7 @@ ray_t* q_wirefile_amend(ray_t** args, int64_t n, int dot) {
     if (!bad && (!r || RAY_IS_ERR(r))) bad = r ? r : q_err(QE_TYPE);
     if (!bad) {
         q_wf_colhdr h;
-        ray_t* e = q_wirefile_probe(path, &h);
+        ray_t* e = q_wirefile_probe(path, &h, 0);
         if (e) { ray_error_free(e); q_err_drop(); }
         ray_t* dompath = NULL;
         bad = !e && h.nested && !h.anymap ? wf_write_col(path, r, NULL, &dompath, 0, 0, 0)

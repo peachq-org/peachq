@@ -9,6 +9,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "qlang/q_count.h"
 #include "qlang/io/q_log.h"
+#include "qlang/io/q_splay.h"     /* q_splay_contained — a list item */
+#include "qlang/q_prim.h"         /* q_list_collapse_atoms */
 #include "qlang/io/q_io.h"        /* q_io_file_path, q_io_pread, q_io_read_fd, q_io_zipfd_* */
 #include "qlang/io/q_handles.h"   /* q_handles_console_eval — the handle-0 door */
 #include "qlang/net/q_wire.h"     /* q_wire_read_obj_ex — one chunk, bytes consumed */
@@ -116,6 +118,7 @@ static ray_t* log_pair(int64_t chunks, int64_t valid) {
  * instead of counting them: `get` of a general-list file, where a torn tail is 'corrupt and each chunk is an item of
  * a file, read through the disk door as the items inside the header count are. */
 static ray_t* log_scan(log_cur_t* c, int64_t limit, int eval, ray_t** keep) {
+    /* A null accumulator inside keep requests only the strict disk count. */
     int64_t r = 0;
     while (c->len < LOG_HDR && (r = log_fill(c)) > 0) {}
     if (c->len < LOG_HDR) return r < 0 ? log_fill_err(r) : q_err(QE_CORRUPT);
@@ -124,29 +127,32 @@ static ray_t* log_scan(log_cur_t* c, int64_t limit, int eval, ray_t** keep) {
     int64_t n = 0, valid = LOG_HDR;
     while (limit < 0 || n < limit) {
         size_t used = 0;
+        int value_err = 0;
         ray_t* v = off >= c->len ? NULL
-                 : q_wire_read_obj_ex(c->buf + off, c->len - off, &used, 0, keep ? Q_WIRE_READ_DISK : 0, NULL);
+                 : q_wire_read_obj_ex(c->buf + off, c->len - off, &used, 0, keep ? Q_WIRE_READ_DISK : 0, &value_err);
+        if (keep && v && RAY_IS_ERR(v) && (value_err || q_err_is(v, QE_OOM) || q_err_is(v, QE_WSFULL)))
+            return v;
         if (v && !RAY_IS_ERR(v) && used) {
             if (eval) {
                 ray_t* res = q_handles_console_eval(v);
                 ray_release(v);
                 if (!res || RAY_IS_ERR(res)) return res ? res : q_err(QE_OOM);
                 ray_release(res);
-            } else {
-                if (keep) *keep = ray_list_append(*keep, v);
+            } else if (keep && *keep) {
+                v = q_splay_contained(v);
+                if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_OOM);
+                ray_t* grown = ray_list_append(*keep, v);
                 ray_release(v);
-                if (keep && (!*keep || RAY_IS_ERR(*keep))) {
-                    ray_t* e = *keep;
-                    *keep = NULL;
-                    return e ? e : q_err(QE_OOM);
-                }
-            }
+                if (!grown || RAY_IS_ERR(grown)) return grown ? grown : q_err(QE_OOM);
+                *keep = grown;
+            } else ray_release(v);
             off += used;
             n++;
             valid = c->pos + (int64_t)off;
             continue;
         }
-        if (v) ray_release(v);
+        if (v && RAY_IS_ERR(v)) { ray_error_free(v); q_err_drop(); }
+        else if (v) ray_release(v);
         if (c->whole) {
             if (off == c->len) break;
             return keep ? q_err(QE_CORRUPT) : eval ? q_err(QE_BADTAIL) : log_pair(n, (int64_t)off);
@@ -193,12 +199,31 @@ ray_t* q_log_replay(ray_t* y) {
     return res;
 }
 
-ray_t* q_log_records(const uint8_t* img, size_t len) {
+static ray_t* log_collect(log_cur_t* c) {
     ray_t* out = ray_list_new(0);
     if (!out || RAY_IS_ERR(out)) return out ? out : q_err(QE_OOM);
-    log_cur_t c = { .fd = -1, .size = (int64_t)len, .buf = (uint8_t*)(uintptr_t)img, .cap = len, .len = len, .whole = 1 };
-    ray_t* res = log_scan(&c, -1, 0, &out);
-    if (res && !RAY_IS_ERR(res)) { ray_release(res); return out; }
+    ray_t* res = log_scan(c, -1, 0, &out);
+    if (res && !RAY_IS_ERR(res)) {
+        ray_release(res);
+        ray_t* value = q_list_collapse_atoms(out);
+        ray_release(out);
+        return value;
+    }
     if (out) ray_release(out);
     return res ? res : q_err(QE_OOM);
+}
+
+ray_t* q_log_records(const uint8_t* img, size_t len) {
+    log_cur_t c = { .fd = -1, .size = (int64_t)len, .buf = (uint8_t*)(uintptr_t)img, .cap = len, .len = len, .whole = 1 };
+    return log_collect(&c);
+}
+
+ray_t* q_log_records_fd(int fd, int64_t size, int count_only) {
+    size_t cap = size < (int64_t)LOG_WINDOW ? (size_t)size : LOG_WINDOW;
+    log_cur_t c = { .fd = fd, .size = size, .cap = cap, .buf = (uint8_t*)malloc(cap) };
+    if (!c.buf) return q_err(QE_OOM);
+    ray_t* discard = NULL;
+    ray_t* r = count_only ? log_scan(&c, -1, 0, &discard) : log_collect(&c);
+    free(c.buf);
+    return r;
 }

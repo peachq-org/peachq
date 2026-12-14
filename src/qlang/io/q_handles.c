@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>           /* isalpha — a drive letter in a hopen path */
+#include <sys/stat.h>       /* existing regular files may also be read for the log header */
 #include <fcntl.h>           /* open — file/fifo transport handles */
 #include <unistd.h>          /* close — raw handle IO */
 #ifdef RAY_OS_WINDOWS
@@ -325,7 +326,15 @@ ray_t* q_handles_open(const char* path, size_t plen, int is_fifo) {
 #ifndef RAY_OS_WINDOWS
     if (is_fifo == 2) flags |= O_NONBLOCK;
 #endif
-    int fd = open(p, flags, 0666);
+    int fd = -1;
+#ifndef RAY_OS_WINDOWS
+    /* Read the log header on the same append handle. Never require read
+     * access for hopen, or change the opening mode of a device or FIFO. */
+    struct stat st;
+    if (!is_fifo && stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 8)
+        fd = open(p, O_BINARY | O_CLOEXEC | O_RDWR | O_APPEND);
+#endif
+    if (fd < 0) fd = open(p, flags, 0666);
     if (fd < 0) { ray_t* e = q_err_os(p, plen); free(p); return e; }
 #ifndef RAY_OS_WINDOWS
     /* read1.md:65-75: the open returns with no writer, the read then blocks until EOF */
@@ -513,7 +522,7 @@ ray_t* q_handles_apply(ray_t* h, ray_t* y) {
             ray_t* p = ray_str((const char*)ray_data(oa),
                                (size_t) q_count(oa));
             if (!p) return q_err(QE_OOM);
-            ray_t* bad = q_wirefile_append_path(p, y);
+            ray_t* bad = q_wirefile_append_path(p, y, (int)afd);
             ray_release(p);
             return echo(h, bad);
         }

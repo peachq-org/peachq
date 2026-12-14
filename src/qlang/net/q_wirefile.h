@@ -36,9 +36,9 @@ ray_t* q_wirefile_write_zip(ray_t* x, ray_t* y, int lbs, int alg, int lvl);
  * a plain 64-bit enum column and a plain shape-A general list (the log-file record append),
  * read-`,`-rewrite otherwise (container state preserved), write-if-absent.
  * q_wirefile_append takes the file symbol and returns it (or an error), a directory handle going to the
- * splay append (q_wirefile_splay_append); the _path form borrows a RAY_STR path and answers NULL on success. */
+ * splay append (q_wirefile_splay_append); the _path form borrows a file handle fd and a RAY_STR path and answers NULL on success. */
 ray_t* q_wirefile_append(ray_t* x, ray_t* y);
-ray_t* q_wirefile_append_path(ray_t* pathstr, ray_t* y);
+ray_t* q_wirefile_append_path(ray_t* pathstr, ray_t* y, int fd);
 ray_t* q_wirefile_write_splay(ray_t* dirsym, ray_t* domsym, ray_t* y,
                               int lbs, int alg, int lvl);
 /* `(dir;dic) set t` (ref/get.md:200-205): each column under dic's triple for its name, else the null symbol's, else `.z.zd`. */
@@ -90,10 +90,10 @@ typedef struct {
  * letter dropped when that is no p# trailer.  layout 'B'/'C'/'D' as at the definition; w the width on disk. */
 void q_wirefile_parted_adopt(ray_t* v, const uint8_t* tail, size_t len, char layout, uint8_t w);
 
-/* Probe `pathstr` (owned by caller, RAY_STR).  NULL on success with *out
+/* Probe `pathstr` (owned by caller, RAY_STR).  Set exact for splay columns to count a populated zero-count list. NULL on success with *out
  * filled; else an owned error: 'io unreadable, 'type unrecognized magic or
  * tag, 'corrupt inconsistent lengths, 'nyi recognized-but-deferred layouts. */
-ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out);
+ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out, int exact);
 
 /* Rows [lo, lo+n) of the column *h describes, read alone; NULL = no row address, read it whole (see the definition). */
 ray_t* q_wirefile_read_rows(ray_t* pathstr, const q_wf_colhdr* h, int64_t lo, int64_t n);

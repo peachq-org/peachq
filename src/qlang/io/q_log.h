@@ -9,7 +9,10 @@
 ray_t* q_log_replay(ray_t* y);
 
 /* `get` of a general-list file whose items run past its header count (a log): every item to the end of the image
- * already in hand, decoded by the same walker as a replay.  Owned list, or an error — 'corrupt for a torn tail. */
+ * already in hand, decoded by the same walker as a replay.  Owned q value, or an error — 'corrupt for a torn tail. */
 ray_t* q_log_records(const uint8_t* img, size_t len);
+/* Same collection from a borrowed regular file with at least the log header, using a sliding window.
+ * count_only returns the owned long count and still rejects a torn tail. */
+ray_t* q_log_records_fd(int fd, int64_t size, int count_only);
 
 #endif
