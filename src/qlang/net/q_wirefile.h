@@ -81,7 +81,7 @@ typedef struct {
     uint8_t mappable;
     uint16_t payload;
     int64_t count;
-    char    layout;        /* 'B' or 'D', for q_wirefile_parted_adopt */
+    char    layout;        /* 'B', 'C' or 'D', else zero */
     uint64_t tail;         /* a mappable file's bytes after its elements: a p# column's index trailer */
     char    domain[256];   /* enum domain name, else "" */
 } q_wf_colhdr;

@@ -144,6 +144,10 @@ typedef struct q_wire_wbuf {
 /* Append x's payload bytes (no message header).  0 on success; -1 on
  * failure with b->err set. */
 int  q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x);
+/* Append only the signed 32-bit positions of an concrete enum atom or vector. */
+int  q_wire_write_enum32(q_wire_wbuf_t* b, ray_t* x);
+/* Transfer the error after a failed write, defaulting to 'type. */
+ray_t* q_wire_wbuf_take_err(q_wire_wbuf_t* b);
 void q_wire_wbuf_free(q_wire_wbuf_t* b);
 
 /* A keyword native with no kdb primitive code travels as the root lambda that calls it, spelled by rank: writes

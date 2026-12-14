@@ -25,7 +25,7 @@
 #include <errno.h>   /* ENOENT — append's write-if-absent arm */
 #include <limits.h>  /* INT_MAX — one read's ceiling */
 #include <sys/stat.h>
-#include <unistd.h>  /* read, close — probe and locked domain descriptor */
+#include <unistd.h>  /* read, close — probe and locked append */
 
 #ifndef O_BINARY
 #define O_BINARY 0   /* only Windows has a text mode to opt out of */
@@ -771,7 +771,8 @@ static ray_t* wf_probe_classify(const uint8_t* buf, size_t got, size_t fsz,
         size_t coff = 0;
         if (!wf_c_count_off(buf, got, fsz, derive, &coff, &out->disk_attr)) return q_err(QE_CORRUPT);
         size_t nn = strlen((const char*)buf + 1);
-        if (nn >= sizeof out->domain) return q_err(QE_CORRUPT);
+        if (nn >= sizeof out->domain || !wf_leaf_name((const char*)buf + 1, nn)) return q_err(QE_CORRUPT);
+        out->layout = 'C';
         memcpy(out->domain, buf + 1, nn);
         out->is_enum = 1;
         out->tag = RAY_SYM;
@@ -1060,8 +1061,7 @@ static ray_t* wf_write_b(ray_t* x, uint8_t disk) {
 static ray_t* wf_write_a(ray_t* x) {
     q_wire_wbuf_t b = { .disk = x->type == RAY_TABLE || q_type_is_keyed(x) };
     if (q_wire_write_obj(&b, x)) {
-        ray_t* e = b.err ? b.err : q_err(QE_TYPE);
-        b.err = NULL;
+        ray_t* e = q_wire_wbuf_take_err(&b);
         q_wire_wbuf_free(&b);
         return e;
     }
@@ -1349,8 +1349,7 @@ static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray
     q_wire_wbuf_t b = { 0 };
     int32_t cnt = -1;
     if (q_wire_write_obj(&b, x)) {
-        *bad = b.err ? b.err : q_err(QE_TYPE);
-        b.err = NULL;
+        *bad = q_wire_wbuf_take_err(&b);
         q_wire_wbuf_free(&b);
         return 1;
     }
@@ -1491,10 +1490,7 @@ static ray_t* wf_append_a_list(ray_t* path, ray_t* y, int64_t count, int* fd) {
         if (!it || RAY_IS_ERR(it)) { bad = it ? it : q_err(QE_OOM); break; }
         int rc = q_wire_write_obj(&b, it);
         ray_release(it);
-        if (rc) {
-            bad = b.err ? b.err : q_err(QE_TYPE);
-            b.err = NULL;
-        }
+        if (rc) bad = q_wire_wbuf_take_err(&b);
     }
     if (fd && !wf_log_current(*fd, ray_str_ptr(path))) {
         /* Even a serialization error belongs to the old file's format.
@@ -1586,17 +1582,52 @@ static ray_t* wf_append_rewrite(ray_t* path, ray_t* y, const q_wf_colhdr* h) {
     return bad;
 }
 
+/* Shape C: only a short domain leaves the attribute byte unambiguous (format doc, trap 6).
+ * A rewrite would silently promote the column to D. */
+static int wf_enum_appendable(const q_wf_colhdr* h) {
+    return h->layout == 'D' || (h->layout == 'C' && !h->disk_attr && !h->zipped &&
+                                strlen(h->domain) + 1 < WF_C_ATTR);
+}
+
+/* The earlier probe chose the append path. Check again under the lock: even the file itself
+ * may have changed. Roll back a partial write on this descriptor. A splay has its own multi-column undo. */
+static ray_t* wf_append_c(ray_t* path, const char* domain, const q_wire_wbuf_t* b) {
+    int fd = q_io_open_locked(ray_str_ptr(path), 0);
+    if (fd < 0) return q_err_os(ray_str_ptr(path), ray_str_len(path));
+    struct stat st;
+    uint8_t head[WF_C_MIN + 8];
+    q_wf_colhdr h = {0};
+    ray_t* bad = NULL;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || q_io_pread_all(fd, head, sizeof head, 0))
+        bad = q_err(QE_IO);
+    else if (wf_sniff(head, sizeof head) != WF_C)
+        bad = q_err(QE_TYPE);
+    else
+        bad = wf_probe_classify(head, sizeof head, (size_t)st.st_size, 0, &h);
+    if (!bad && (!wf_enum_appendable(&h) || strcmp(domain, h.domain))) bad = q_err(QE_TYPE);
+    if (!bad && q_io_write_fd(fd, b->p, b->len))
+        bad = q_io_truncate_fd(fd, st.st_size) ? q_err_os(ray_str_ptr(path), ray_str_len(path)) : q_err(QE_IO);
+    if (close(fd) && !bad) bad = q_err(QE_IO);
+    return bad;
+}
+
 /* An enum column file takes positions at EOF and nothing else (ref/upsert.md:135-148) — its domain was extended
  * first, by `?` on the sym file.  An attributed one is read and rewritten whole (kb/file-compression.md:130), and so
  * is a compressed one, with its codec (kdbx file-compression.md:193: the file stays compressed; the user-reported
  * kdb 4.1 differential suite appends to one, where the 3.0 block of kb/file-compression.md:134 is gone).  Only an
  * enum over the file's own domain is taken: a plain symbol or another domain has no evidence either way, and 'type
- * beats writing intern ids.  A 32-bit one is Dvvddq. */
+ * beats writing intern ids. Plain shape C keeps its existing 32-bit width. */
 static ray_t* wf_append_enum(ray_t* path, ray_t* y, const q_wf_colhdr* h) {
-    if (h->layout != 'D') return q_err(QE_NYI);
+    if (!wf_enum_appendable(h)) return q_err(QE_NYI);
     if (!q_enum_is(y) || q_enum_domain(y) != ray_sym_intern_runtime(h->domain, strlen(h->domain)))
         return q_err(QE_TYPE);
     if (h->disk_attr || h->zipped) return wf_append_rewrite(path, y, h);
+    if (h->layout == 'C') {
+        q_wire_wbuf_t b = {0};
+        ray_t* bad = q_wire_write_enum32(&b, y) ? q_wire_wbuf_take_err(&b) : wf_append_c(path, h->domain, &b);
+        q_wire_wbuf_free(&b);
+        return bad;
+    }
     ray_t* pos = q_enum_positions(y);
     if (!pos || RAY_IS_ERR(pos)) return pos ? pos : q_err(QE_OOM);
     ray_t* bad = pos->type < 0 ? wf_append_bytes(path, &pos->i64, 8, 0, NULL, 0)
@@ -1785,10 +1816,10 @@ ray_t* q_wirefile_domain_extend(ray_t* dompathstr, ray_t* symv, ray_t** position
     if (!symv || symv->type != RAY_SYM) return q_err(QE_TYPE);
     ray_t* refused = q_io_guard_write(ray_str_ptr(dompathstr), ray_str_len(dompathstr));
     if (refused) return refused;
-    int fd = q_io_open_locked(ray_str_ptr(dompathstr));
+    int fd = q_io_open_locked(ray_str_ptr(dompathstr), 1);
     if (fd < 0 && errno == ENOENT) {                 /* a new db root: its directories first */
         q_io_mkdir_parents(ray_str_ptr(dompathstr), ray_str_len(dompathstr));
-        fd = q_io_open_locked(ray_str_ptr(dompathstr));
+        fd = q_io_open_locked(ray_str_ptr(dompathstr), 1);
     }
     if (fd < 0) return q_err_os(ray_str_ptr(dompathstr), ray_str_len(dompathstr));
     ray_t *dom = NULL, *fresh = NULL, *pos = NULL;
@@ -2124,6 +2155,7 @@ typedef struct {
     ray_t*      arena;    /* `<col>#`, where a nested column (or a rewrite to one) keeps its elements */
     ray_t*      arena_saved;   /* a compressed nested column's arena as stored, for the undo of its rewrite */
     q_wf_colhdr h;
+    q_wire_wbuf_t pos32; /* shape C positions prepared before any column changes */
     char        kind;     /* 'B' fixed width, 'E' enum, 'N' nested, 'A' general list; rewritten: 'R' an empty
                            * general list, 'Z' a container */
     int64_t     size;
@@ -2141,17 +2173,17 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     c->size = c->end = wf_size(ray_str_ptr(c->path));
     c->attr_at = -1;
     c->hlen = h->payload;
-    if (h->anymap || (h->is_enum && h->layout != 'D')) return q_err(QE_NYI);   /* Dlwoab, Dvvddq */
+    if (h->anymap || (h->is_enum && !wf_enum_appendable(h))) return q_err(QE_NYI);   /* Dlwoab, Dvvddq */
     if (h->zipped) c->kind = 'Z';
     else if (h->nested) c->kind = 'N';
-    else if (h->is_enum && h->mappable) c->kind = 'E';
+    else if (h->is_enum && (h->mappable || h->layout == 'C')) c->kind = 'E';
     else if (h->mappable && h->layout) c->kind = 'B';
     else if (!h->payload && !h->tag && h->count >= 0) c->kind = h->count ? 'A' : 'R';
     else return q_err(QE_NYI);                       /* a legacy or typed shape-A file */
     if (c->kind == 'A') c->hlen = 8;
     if (c->kind == 'R' || c->kind == 'Z') c->hlen = (size_t)c->size;
     if (c->kind == 'B' || c->kind == 'E') c->end -= (int64_t)h->tail;
-    if (h->layout && c->kind != 'Z') c->attr_at = (h->layout == 'D' ? WF_D_DESC : 0) + 3;
+    if (h->disk_attr && h->layout && c->kind != 'Z') c->attr_at = (h->layout == 'D' ? WF_D_DESC : 0) + 3;
     if (c->kind == 'N' || c->kind == 'R' || h->nested) {
         c->arena = wf_join(ray_str_ptr(c->path), ray_str_len(c->path), "#", 1);
         if (!c->arena) return q_err(QE_OOM);
@@ -2198,7 +2230,7 @@ static int wf_sa_sorted(ray_t* last, ray_t* cells) {
 
 /* Can `cells` go on the end of this column as they are?  Decides the attribute too: `s` stays while the column is
  * still sorted (the stored last cell and the new ones, owner 2026-11-15), every other letter is dropped. */
-static ray_t* wf_sa_check(wf_sa_col* c, ray_t* last, ray_t* cells) {
+static ray_t* wf_sa_prepare(wf_sa_col* c, ray_t* last, ray_t* cells) {
     const q_wf_colhdr* h = &c->h;
     int ok = 1;
     if (h->is_enum) ok = q_enum_is(cells) && q_enum_domain(cells) == ray_sym_intern_runtime(h->domain, strlen(h->domain));
@@ -2212,7 +2244,8 @@ static ray_t* wf_sa_check(wf_sa_col* c, ray_t* last, ray_t* cells) {
         if (e && !RAY_IS_ERR(e)) ray_release(e);
     }
     if (!ok) return q_err(QE_TYPE);
-    if (!h->disk_attr || c->attr_at < 0 || (h->disk_attr == 1 && wf_sa_sorted(last, cells))) c->attr_at = -1;
+    if (h->layout == 'C' && q_wire_write_enum32(&c->pos32, cells)) return q_wire_wbuf_take_err(&c->pos32);
+    if (c->attr_at >= 0 && h->disk_attr == 1 && wf_sa_sorted(last, cells)) c->attr_at = -1;
     return NULL;
 }
 
@@ -2262,6 +2295,7 @@ static ray_t* wf_sa_write(wf_sa_col* c, ray_t* cells) {
         ray_t* dompath = NULL;
         return wf_write_col(c->path, cells, NULL, &dompath, 0, 0, 0);
     }
+    if (c->h.layout == 'C') return wf_append_bytes(c->path, c->pos32.p, c->pos32.len, 0, NULL, 0);
     if (c->kind == 'A') return wf_append_a_list(c->path, cells, c->h.count, NULL);
     if (c->kind == 'Z') return wf_append_rewrite(c->path, cells, &c->h);   /* a container is rewritten with its codec */
     ray_t* bad = c->end < c->size ? q_io_truncate(ray_str_ptr(c->path), c->end) : NULL;
@@ -2378,7 +2412,7 @@ static ray_t* wf_splay_append_dir(ray_t* dir, ray_t* y, int law, int create, int
     }
     int64_t k = add ? q_count(add) : 0;
     for (int64_t i = 0; !bad && k && i < nc; i++)
-        bad = wf_sa_check(&cols[i], ray_table_get_col_idx(tmpl, i), ray_table_get_col_idx(add, i));
+        bad = wf_sa_prepare(&cols[i], ray_table_get_col_idx(tmpl, i), ray_table_get_col_idx(add, i));
     for (int64_t i = 0; !bad && k && i < nc; i++) bad = wf_sa_save(&cols[i]);
     for (int64_t i = 0; !bad && k && i < nc; i++) {
         bad = wf_sa_write(&cols[i], ray_table_get_col_idx(add, i));
@@ -2389,6 +2423,7 @@ static ray_t* wf_splay_append_dir(ray_t* dir, ray_t* y, int law, int create, int
         if (cols[i].path) ray_release(cols[i].path);
         if (cols[i].arena) ray_release(cols[i].arena);
         if (cols[i].arena_saved && !RAY_IS_ERR(cols[i].arena_saved)) ray_release(cols[i].arena_saved);
+        q_wire_wbuf_free(&cols[i].pos32);
         free(cols[i].saved);
     }
     free(cols);

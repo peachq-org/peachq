@@ -359,9 +359,15 @@ static int io_truncate_aside(const char* path, int64_t len) {
 }
 #endif
 
+int q_io_truncate_fd(int fd, int64_t len) {
+    int r;
+    do r = ftruncate(fd, (off_t)len); while (r && errno == EINTR);
+    return r;
+}
+
 ray_t* q_io_truncate(const char* path, int64_t len) {
     FILE* fp = q_io_fopen(path, "r+b");
-    int bad = !fp || ftruncate(fileno(fp), (off_t)len) != 0;
+    int bad = !fp || q_io_truncate_fd(fileno(fp), len) != 0;
     if (fp && fclose(fp) != 0) bad = 1;
 #ifdef RAY_OS_WINDOWS
     if (bad && fp) bad = io_truncate_aside(path, len);
@@ -407,8 +413,8 @@ ssize_t q_io_read_fd(int fd, void* buf, size_t n) {
 
 /* A POSIX record lock, so a kdb writer's lockf waits on it and it on lockf.  The open-file-description form is
  * dropped by this descriptor's close alone; the classic form by any close of the file, hence the one descriptor. */
-int q_io_open_locked(const char* path) {
-    int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_BINARY | O_CLOEXEC, 0666);
+int q_io_open_locked(const char* path, int create) {
+    int fd = open(path, O_RDWR | (create ? O_CREAT : 0) | O_APPEND | O_BINARY | O_CLOEXEC, 0666);
     if (fd < 0) return -1;
 #ifdef RAY_OS_WINDOWS
     /* a Windows lock is MANDATORY over its range: on the file's own bytes it fails every other reader, so the one

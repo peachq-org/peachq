@@ -54,6 +54,12 @@ static int wbuf_reserve(q_wire_wbuf_t* b, size_t need) {
     return 0;
 }
 
+ray_t* q_wire_wbuf_take_err(q_wire_wbuf_t* b) {
+    ray_t* err = b->err;
+    b->err = NULL;
+    return err ? err : q_err(QE_TYPE);
+}
+
 void q_wire_wbuf_free(q_wire_wbuf_t* b) {
     if (b->p) ray_free_raw(b->p);
     if (b->err) ray_error_free(b->err);
@@ -258,8 +264,12 @@ static int w_disk_enum(q_wire_wbuf_t* b, ray_t* x) {
     if (w_u8(b, Q_WIRE_DISK_ENUM) || w_raw(b, ray_str_ptr(nm), ray_str_len(nm)) || w_u8(b, 0) ||
         w_u8(b, q_attr_byte(x)) || w_i32(b, (int32_t)n))
         return -1;
-    const int64_t* pos = (const int64_t*)ray_data(x);
-    for (int64_t i = 0; i < n; i++) {
+    return q_wire_write_enum32(b, x);
+}
+
+int q_wire_write_enum32(q_wire_wbuf_t* b, ray_t* x) {
+    const int64_t* pos = x->type == -RAY_ENUM ? &x->i64 : (const int64_t*)ray_data(x);
+    for (int64_t i = 0, n = q_count(x); i < n; i++) {
         if (pos[i] != NULL_I64 && (pos[i] < 0 || pos[i] > INT32_MAX)) return wbuf_fail(b, q_err(QE_LIMIT));
         if (w_i32(b, pos[i] == NULL_I64 ? NULL_I32 : (int32_t)pos[i])) return -1;
     }
@@ -643,8 +653,7 @@ ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) {
     /* 8-byte header placeholder: endian=LE, msgtype, uncompressed, pad, len */
     uint8_t hdr[8] = { 0x01, msgtype, 0x00, 0x00, 0, 0, 0, 0 };
     if (w_raw(&b, hdr, 8) || q_wire_write_obj(&b, x)) {
-        ray_t* e = b.err ? b.err : q_err(QE_TYPE);
-        b.err = NULL;
+        ray_t* e = q_wire_wbuf_take_err(&b);
         q_wire_wbuf_free(&b);
         ray_release(x);
         return e;
@@ -669,8 +678,7 @@ ray_t* q_wire_serialize_len(ray_t* x) {
     int rc = q_wire_write_obj(&b, x);
     ray_release(x);
     if (rc) {
-        ray_t* e = b.err ? b.err : q_err(QE_TYPE);
-        b.err = NULL;
+        ray_t* e = q_wire_wbuf_take_err(&b);
         q_wire_wbuf_free(&b);
         return e;
     }

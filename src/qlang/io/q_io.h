@@ -203,6 +203,8 @@ char* q_io_stage_name(const char* path);
 
 /* `path` cut (or grown) to len bytes in place: NULL, or an owned 'io. */
 ray_t* q_io_truncate(const char* path, int64_t len);
+/* Truncate without releasing an append lock. Returns 0 or -1 with errno set. */
+int q_io_truncate_fd(int fd, int64_t len);
 
 /* THE descriptor write: all n bytes, retrying short writes and EINTR (a fifo or a large payload takes fewer bytes
  * than asked without erroring).  0, or -1 on an error. */
@@ -213,8 +215,8 @@ int q_io_write_fd(int fd, const void* bytes, size_t n);
  * errno EINTR for 'stop and anything else for 'io. */
 ssize_t q_io_read_fd(int fd, void* buf, size_t n);
 
-/* `path` opened read+append (created if absent) and write-locked, waiting: -1, or the ONE descriptor to read, write and close. */
-int q_io_open_locked(const char* path);
+/* `path` opened read+append (created if requested) and write-locked, waiting: -1, or the ONE descriptor to read, write and close. */
+int q_io_open_locked(const char* path, int create);
 
 /* A kxzip container held whole in memory: NULL = none (buf IS the plaintext),
  * else owned plaintext bytes, or 'corrupt/'nyi.  q_io_zip_stats is `-21!x` —
