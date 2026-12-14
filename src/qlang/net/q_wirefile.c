@@ -18,13 +18,18 @@
 #include "qlang/q_registry.h"   /* the `,` value the append fallback composes on; `distinct` for an anymap's `##`; a verb's row */
 #include "qlang/q_ops.h"        /* q_ops_find — the `:` row a column amend writes whole by */
 #include "store/fileio.h"     /* ray_file_rename — THE platform-armed replace-by-rename */
-#include <stdio.h>   /* fopen/fread — the header probe reads raw prefix bytes */
+#include <stdio.h>
+#include <fcntl.h>   /* open — a fresh binary descriptor for the header probe */
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>   /* ENOENT — append's write-if-absent arm */
 #include <limits.h>  /* INT_MAX — one read's ceiling */
 #include <sys/stat.h>
-#include <unistd.h>  /* read, close — the domain file's one locked descriptor */
+#include <unistd.h>  /* read, close — probe and locked domain descriptor */
+
+#ifndef O_BINARY
+#define O_BINARY 0   /* only Windows has a text mode to opt out of */
+#endif
 
 static int64_t wf_i64(const uint8_t* p) { int64_t v; memcpy(&v, p, 8); return v; }
 static uint32_t wf_u32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -824,10 +829,17 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out) {
     if (!S_ISREG(st.st_mode)) return q_err(QE_CORRUPT);
     size_t fsz = (size_t)st.st_size;
     uint8_t buf[WF_D_OFF];
-    FILE* fp = q_io_fopen(p, "rb");
-    if (!fp) return q_err_os(p, ray_str_len(pathstr));
-    size_t got = fread(buf, 1, sizeof buf, fp);
-    fclose(fp);
+    /* Read directly into the prefix buffer. As with fread, keep a short prefix on EOF or error.
+     * Retain the separate read-only open: a later append rechecks the path and write access. */
+    int fd = open(p, O_RDONLY | O_BINARY | O_CLOEXEC);
+    if (fd < 0) return q_err_os(p, ray_str_len(pathstr));
+    size_t got = 0;
+    while (got < sizeof buf) {
+        ssize_t r = read(fd, buf + got, sizeof buf - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
     if (got < 2) return q_err(QE_CORRUPT);
     if (got >= 8 && memcmp(buf, "kxzipped", 8) == 0) {
         /* container: inflate BLOCK 0 alone — the inner header (its zeroed
@@ -1410,13 +1422,17 @@ static ray_t* wf_write_flat(ray_t* x, ray_t* y, int lbs, int alg, int lvl) {
  * kb/performance-tips.md:151).  A typed target takes only its own element
  * type; only an untyped shape-A list/atom file delegates to the join home. */
 
-/* Bytes at EOF; then, for a general list alone (`cw` > 0), its count field — the tickerplant law.  A column file's
- * header is never touched: kdb's append leaves it and the reader counts the payload.  A tear leaves a partial
- * element ('corrupt on read) or a shape-A tail -11!(-2;x) names.  Best-effort ordering, like every writer here (no
- * fsync). */
+/* Bytes at EOF followed by an optional header patch: a general list's count, a nested column's count
+ * or a cleared attribute. A tear leaves a partial element ('corrupt on read) or a shape-A tail -11!(-2;x)
+ * names. Best-effort ordering, like every writer here (no fsync). */
 static ray_t* wf_append_bytes(ray_t* path, const void* p, size_t n, long coff, const void* cnt, size_t cw) {
     FILE* fp = q_io_fopen(ray_str_ptr(path), "r+b");
     if (!fp) return q_err_os(ray_str_ptr(path), ray_str_len(path));
+#ifdef __GLIBC__
+    /* glibc's buffered seeks to EOF and the shape-A count can read both pages for each record.
+     * If setvbuf fails the original buffered write still works. */
+    if (cw == sizeof(int32_t)) setvbuf(fp, NULL, _IONBF, 0);
+#endif
     int bad = fseek(fp, 0, SEEK_END) != 0 || q_io_fwrite(fp, p, n) != 0;
     if (!bad && cw) bad = fflush(fp) != 0 || fseek(fp, coff, SEEK_SET) != 0 || fwrite(cnt, cw, 1, fp) != 1;
     if (fclose(fp) != 0) bad = 1;
