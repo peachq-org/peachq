@@ -984,8 +984,9 @@ static bool hopen_is_self(const char* s, size_t n, bool uds) {
  * kdb's "OS reports:" form (basics/ipc.md:180).  `d` is the normalized descriptor: only its host:port is shown.
  * A TLS-layer failure (-8) is 'conn (kb/ssl.md:296), `why` its class word. */
 static ray_t* hopen_fail(int64_t code, const char* why, const char* d, size_t n, int64_t tmo) {
-    const char* os = strerror(errno);
     if (code == -7) return q_err(QE_DOMAIN);
+    if (ray_interrupted()) return q_err(QE_STOP);
+    const char* os = strerror(errno);
     if (code == -8 && why && strcmp(why, "conn")) return q_err_from_text(why, strlen(why));
     q_err_e cls = code == -3 ? QE_ACCESS : code == -5 ? QE_TIMEOUT : code == -8 ? QE_CONN : QE_HOP;
     const char* c = memchr(d, ':', n);

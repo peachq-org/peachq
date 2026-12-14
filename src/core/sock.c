@@ -326,7 +326,6 @@ void ray_sock_shutdown_send(ray_sock_t s)
 }
 
 #define SOCK_SLICE_MS 100   /* a blocking wait sees the interrupt at least this often */
-static int sock_wait_stoppable(ray_sock_t s, short ev, int timeout_ms);
 
 /* Connect an already-created socket `fd` to one resolved address: non-blocking, polled in slices that end on the
  * interrupt (errno EINTR) or after timeout_ms (ETIMEDOUT; 0 waits as long as the OS does).  With timeout_ms > 0 the
@@ -343,7 +342,7 @@ static int sock_connect_one(ray_sock_t fd, const struct sockaddr* addr,
         int e = sock_errno();
         int in_progress = (e == EINPROGRESS || e == EWOULDBLOCK);
         if (!in_progress) return -1;
-        int pr = sock_wait_stoppable(fd, POLLOUT, timeout_ms);
+        int pr = ray_sock_wait_stoppable(fd, true, timeout_ms > 0 ? ray_time_now_ms() + timeout_ms : 0);
         if (pr <= 0) return -1;
         /* Writable: harvest the pending connect result via SO_ERROR
          * (a winsock SO_ERROR is a WSA code — map it for callers). */
@@ -665,10 +664,9 @@ static int sock_wait(ray_sock_t s, short ev, int timeout_ms)
 }
 
 /* sock_wait cut into slices so the interrupt is seen while a peer stalls: 1 ready, 0 timed out (errno ETIMEDOUT),
- * -1 error or interrupted (errno EINTR).  timeout_ms 0 = no bound. */
-static int sock_wait_stoppable(ray_sock_t s, short ev, int timeout_ms)
+ * -1 error or interrupted (errno EINTR).  end 0 = no bound. */
+int ray_sock_wait_stoppable(ray_sock_t s, bool write, int64_t end)
 {
-    int64_t end = timeout_ms > 0 ? ray_time_now_ms() + timeout_ms : 0;
     for (;;) {
         if (ray_interrupted()) { errno = EINTR; return -1; }
         int slice = SOCK_SLICE_MS;
@@ -677,12 +675,12 @@ static int sock_wait_stoppable(ray_sock_t s, short ev, int timeout_ms)
             if (left <= 0) { errno = ETIMEDOUT; return 0; }
             if (left < slice) slice = (int)left;
         }
-        int w = sock_wait(s, ev, slice);
+        int w = sock_wait(s, write ? POLLOUT : POLLIN, slice);
         if (w != 0) return w;
     }
 }
 
-int ray_sock_wait_recv(ray_sock_t s)
+int64_t ray_sock_recv_deadline(ray_sock_t s)
 {
     int ms;
 #ifdef RAY_OS_WINDOWS
@@ -694,7 +692,7 @@ int ray_sock_wait_recv(ray_sock_t s)
     socklen_t      len = sizeof(tv);
     ms = getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0 ? (int)(tv.tv_sec * 1000 + tv.tv_usec / 1000) : 0;
 #endif
-    return sock_wait_stoppable(s, POLLIN, ms);
+    return ms > 0 ? ray_time_now_ms() + ms : 0;
 }
 
 int ray_sock_wait_readable(ray_sock_t s, int timeout_ms) { return sock_wait(s, POLLIN,  timeout_ms); }

@@ -81,7 +81,6 @@
 #include "mem/sys.h"
 #include <string.h>
 #include <errno.h>
-#include <limits.h>   /* INT_MAX — timer-deadline clamp (C3) */
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>   /* WSAStartup / WSABUF / WSARecv / WSAPoll; pulls in
@@ -331,6 +330,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->generation = ++poll->generation;
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -581,60 +581,6 @@ static bool iocp_arm_probe(iocp_sel_t* is)
     return false;
 }
 
-/* The readable branch of epoll.c's ray_poll_run.  Recovers `sel` from the
- * selector table by id after every callback (a read_fn/data_fn may deregister
- * it).  This is what runs ipc.c's recv_fn/read_fn state machine, which
- * fires .z.pg/.z.ps/.z.pw and queues replies. */
-static void iocp_service_readable(ray_poll_t* poll, iocp_sel_t* is)
-{
-    ray_selector_t* sel = &is->base;
-    uint64_t id = (uint64_t)sel->id;
-
-    for (;;) {
-        /* Fill rx buffer */
-        if (sel->rx.recv_fn && sel->rx.buf) {
-            while (sel->rx.buf->offset < sel->rx.buf->size) {
-                int64_t nr = sel->rx.recv_fn(
-                    sel->fd,
-                    sel->rx.buf->data + sel->rx.buf->offset,
-                    sel->rx.buf->size - sel->rx.buf->offset);
-                if (nr <= 0) {
-                    if (nr < 0 && errno == EINTR) continue;
-                    if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                        break;
-                    /* Error or peer closed mid-read */
-                    if (sel->error_fn) sel->error_fn(poll, sel);
-                    else ray_poll_deregister(poll, sel->id);
-                    return;
-                }
-                sel->rx.buf->offset += nr;
-            }
-        }
-
-        /* Not enough data for current phase */
-        if (sel->rx.buf && sel->rx.buf->offset < sel->rx.buf->size)
-            break;
-
-        /* Advance state machine */
-        if (!sel->rx.read_fn) break;
-        ray_t* obj = sel->rx.read_fn(poll, sel);
-
-        /* Re-validate: read_fn may have deregistered this selector */
-        if (id >= poll->n_sels || !poll->sels[id]) return;
-        sel = poll->sels[id];
-
-        if (obj && sel->data_fn)
-            sel->data_fn(poll, sel, obj);
-
-        if (id >= poll->n_sels || !poll->sels[id]) return;
-        sel = poll->sels[id];
-
-        if (!sel->rx.buf) break;
-        if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
-        /* Otherwise try reading more (may EWOULDBLOCK → break above) */
-    }
-}
-
 /* Bounded WSAPoll(0ms) accept probe over every listener; drives ipc_accept
  * (which owns the accept() syscall).  Re-fetches the listener from the table
  * each turn because ipc_accept registers a new selector and may realloc the
@@ -689,7 +635,8 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
     OVERLAPPED_ENTRY entries[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
-        ray_poll_tx_drain_all(poll);
+        int bound = ray_poll_prepare(poll);
+        if (poll->code >= 0) break;
 
         /* 1. Arm a readiness probe on every data socket with none in flight.
          *    Covers freshly-accepted sockets and re-arms after a drain. */
@@ -761,24 +708,7 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
         else if (has_listener || stdin_polled || tx_retry) wait_ms = RAY_LISTENER_POLL_MS;
         else                                   wait_ms = INFINITE;
 
-        /* C3: bound the wait by the next timer deadline so an idle reactor
-         * still wakes to fire `.z.ts` on time (mirrors epoll.c's deadline bound —
-         * clamp negative deltas to 0, cap at INT_MAX so the DWORD cast can
-         * never alias INFINITE).  min() against the listener/stdin cap above:
-         * whichever source needs servicing first bounds the sleep, so a
-         * firing timer never adds accept latency and a busy listener never
-         * delays a timer beyond its own ≤50ms cap. */
-        if (poll->timers) {
-            int64_t deadline = ray_timers_next_deadline_ms(
-                (ray_timers_t*)poll->timers);
-            if (deadline != INT64_MAX) {
-                int64_t delta = deadline - ray_time_now_ms();
-                if (delta < 0) delta = 0;
-                if (delta > INT_MAX) delta = INT_MAX;
-                if (wait_ms == INFINITE || (int64_t)wait_ms > delta)
-                    wait_ms = (DWORD)delta;
-            }
-        }
+        if (bound >= 0 && (DWORD)bound < wait_ms) wait_ms = (DWORD)bound;
 
         bool stdin_wake = false;   /* console watcher packet drained this turn */
         ULONG n = 0;
@@ -814,7 +744,7 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
                 }
 
                 /* Readiness edge on a live data socket: drain + dispatch. */
-                iocp_service_readable(poll, is);
+                if (!is->base.rx.pending) ray_poll_read(poll, &is->base, NULL);
             }
         } else {
             DWORD e = GetLastError();
@@ -831,7 +761,7 @@ static int64_t iocp_run_reactor(ray_poll_t* poll)
         if (stdin_wake || stdin_ready) {
             sin = iocp_find_stdin(poll);
             if (sin)
-                iocp_service_readable(poll, (iocp_sel_t*)sin);
+                ray_poll_read(poll, sin, NULL);
         }
         if (stdin_wake)
             SetEvent(ip->stdin_ack);   /* edge consumed — watcher waits again

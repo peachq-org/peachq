@@ -700,10 +700,7 @@ typedef struct {
     int64_t          cur_sync_seq;
     int64_t          defer_seq;
     bool             defer_replied;
-    /* TLS mode (phase RAY_IPC_PHASE_TLS): when the negotiation must be done by,
-     * whether the first-byte sniff has already returned a verdict, and the
-     * opaque q_tls.c handshake cookie (NULL until the first ClientHello byte). */
-    int64_t          tls_deadline;
+    /* First-byte verdict and opaque handshake state during TLS negotiation. */
     bool             tls_decided;
     void*            tls_hs;
     /* GMT open time (q_dotz_now_ns(0)), stamped at accept/connect/ws-register
@@ -778,48 +775,21 @@ static int64_t ipc_send_fn(int64_t fd, uint8_t* buf, int64_t len) {
     return ray_sock_send_some((ray_sock_t)fd, buf, (size_t)len);
 }
 
-/* Reap negotiations that have gone quiet.  Driven by accepts and by other
- * connections' handshake events rather than a timer: the point is that a silent
- * peer can never PARK the thread, and an attacker opening silent connections
- * necessarily generates the accepts that sweep the earlier ones. */
-static void tls_hs_sweep(ray_poll_t* poll)
-{
-    int64_t now = ray_time_now_ms();
-    for (uint32_t i = 0; i < poll->n_sels; i++) {
-        ray_selector_t* s = poll->sels[i];
-        if (!s || s->rx.read_fn != ipc_read_tls || !s->data) continue;
-        ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)s->data;
-        if (cd->tls_deadline && now >= cd->tls_deadline)
-            ray_poll_deregister(poll, s->id);   /* NULLs the slot; safe to continue */
-    }
-}
-
-/* Negotiation finished (or `-E 1` chose plain): hand the connection to the
- * ordinary kdb/HTTP handshake phase.  recv_fn is installed only NOW — during
- * negotiation the selector deliberately carries none, so no backend tries to
- * pump bytes out from under SSL_accept. */
+/* Start reading credentials once TLS or the plain fallback owns the stream. */
 static void tls_hs_settle(ray_poll_t* poll, ray_selector_t* sel,
                           ray_ipc_conn_data_t* cd)
 {
     cd->phase        = RAY_IPC_PHASE_HANDSHAKE;
-    cd->tls_deadline = 0;
-    sel->rx.recv_fn  = ipc_recv_fn;
+    sel->rx.deadline = 0;
     sel->rx.read_fn  = ipc_read_handshake;
     ray_poll_rx_request(poll, sel, 1);
 }
 
 /* One non-blocking step of the `-E` accept-side negotiation, per readable
  * event.  Never waits: SSL_accept drives off the poll, so a peer that connects
- * and says nothing costs an idle fd until the sweep, not a stalled server. */
+ * and says nothing costs an idle fd until its deadline, not a stalled server. */
 static ray_t* ipc_read_tls(ray_poll_t* poll, ray_selector_t* sel)
 {
-    /* The sweep may deregister — and free — THIS selector (our own deadline
-     * expired while we sat unreadable).  Re-validate by saved id, never through
-     * the pointer being validated (the epoll.c ray_poll_run idiom). */
-    int64_t id = sel->id;
-    tls_hs_sweep(poll);
-    if (id < 0 || (uint32_t)id >= poll->n_sels || !poll->sels[id]) return NULL;
-    sel = poll->sels[id];
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     ray_sock_t fd = (ray_sock_t)sel->fd;
 
@@ -860,7 +830,6 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
      * the TLS phase at all, so the default server path is untouched. */
     bool tls = q_tls_server_mode() != 0;
     cd->phase = tls ? RAY_IPC_PHASE_TLS : RAY_IPC_PHASE_HANDSHAKE;
-    if (tls) cd->tls_deadline = ray_time_now_ms() + RAY_IPC_TLS_HS_MS;
     cd->listener_id = sel->id;
     cd->open_ns = q_dotz_now_ns(0);
     cd->auth_required = (poll->auth_secret[0] != '\0') || g_auth_file;
@@ -873,7 +842,7 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
     ray_poll_reg_t reg = {0};
     reg.fd       = (int64_t)new_fd;
     reg.type     = RAY_SEL_SOCKET;
-    reg.recv_fn  = tls ? NULL : ipc_recv_fn;
+    reg.recv_fn  = ipc_recv_fn;
     reg.send_fn  = ipc_send_fn;
     reg.read_fn  = tls ? ipc_read_tls : ipc_read_handshake;
     reg.close_fn = ipc_on_close;
@@ -886,13 +855,10 @@ static ray_t* ipc_accept(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
-    if (tls) { tls_hs_sweep(poll); return NULL; }   /* no rx buffer while negotiating */
-
-    /* The kdb creds line is NUL-terminated (variable length): accumulate
-     * one byte at a time until the terminator. */
     ray_selector_t* ns = ray_poll_get(poll, id);
-    if (ns) ray_poll_rx_request(poll, ns, 1);
-
+    if (!ns) return NULL;
+    if (tls) ns->rx.deadline = ray_time_now_ms() + RAY_IPC_TLS_HS_MS;
+    else     ray_poll_rx_request(poll, ns, 1);
     return NULL;
 }
 
@@ -994,6 +960,14 @@ static ray_t* ipc_read_http(ray_poll_t* poll, ray_selector_t* sel)
     return NULL;
 }
 
+/* At a message boundary or after a synchronous read, the next bytes may
+ * already be decrypted. Leave them to the event loop, even without a new edge. */
+static void ipc_next_read(ray_poll_t* poll, ray_selector_t* sel, int64_t size)
+{
+    ray_poll_rx_request(poll, sel, size);
+    sel->rx.pending = ray_sock_io_pending((ray_sock_t)sel->fd) != 0;
+}
+
 /* WS frame pump: exact-size reads sized by q_ws.c (header, then extension,
  * then payload).  All framing/dispatch semantics live in qlang/q_ws.c; this
  * leg only moves bytes and applies the eval context, like ipc_read_payload. */
@@ -1027,7 +1001,7 @@ static ray_t* ipc_read_ws(ray_poll_t* poll, ray_selector_t* sel)
     if (!sel || sel->data != (void*)cd || sel->rx.read_fn != ipc_read_ws)
         return NULL;
     if (want <= 0) { ray_poll_deregister(poll, id); return NULL; }
-    ray_poll_rx_request(poll, sel, want);
+    ipc_next_read(poll, sel, want);
     return NULL;
 }
 
@@ -1077,7 +1051,7 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
 
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
-    ray_poll_rx_request(poll, sel, KDB_HDR_LEN);
+    ipc_next_read(poll, sel, KDB_HDR_LEN);
     /* Connection is now fully ready for inbound messages.  Fire
      * `.z.po` AFTER we've requested the next read, so a hook that
      * calls back into the server can't race the read pump. */
@@ -1131,7 +1105,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     sel->rx.buf = NULL;
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
-    ray_poll_rx_request(poll, sel, KDB_HDR_LEN);
+    ipc_next_read(poll, sel, KDB_HDR_LEN);
 
     /* A corrupt compressed frame keeps its raw bytes: .z.bm reports what arrived. */
     uint8_t* pdata = payload->data;
@@ -1479,47 +1453,6 @@ bool ray_ipc_set_user(int64_t handle, const char* user, size_t n)
     return true;
 }
 
-/* Drain whatever is available on one connection's socket through its rx
- * state machine WITHOUT blocking: fill the requested rx buffer, invoke
- * read_fn for each completed phase, repeat until the socket is dry.
- * Mirrors the per-event rx loop in the poll backends; used by sync
- * sends to wait for their RESP while still dispatching any interleaved
- * frames (pushed ASYNCs, nested SYNC requests).  Returns 0 when the
- * socket has no more data right now, -1 if the selector was
- * deregistered (peer closed or protocol error). */
-static int conn_pump(ray_poll_t* poll, int64_t id)
-{
-    for (;;) {
-        ray_selector_t* sel = ray_poll_get(poll, id);
-        if (!sel) return -1;
-        if (!sel->rx.buf || !sel->rx.recv_fn || !sel->rx.read_fn) return 0;
-        while (sel->rx.buf->offset < sel->rx.buf->size) {
-            int64_t nr = sel->rx.recv_fn(sel->fd,
-                                         sel->rx.buf->data + sel->rx.buf->offset,
-                                         sel->rx.buf->size - sel->rx.buf->offset);
-            if (nr <= 0) {
-                if (nr < 0 && errno == EINTR) continue;
-                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                    return 0;  /* drained — caller decides whether to wait */
-                ray_poll_deregister(poll, id);  /* error or peer closed */
-                return -1;
-            }
-            sel->rx.buf->offset += nr;
-        }
-        /* Phase buffer complete — advance the state machine.  read_fn
-         * may deregister the selector or re-arm it for the next phase;
-         * the loop re-validates from scratch either way. */
-        sel->rx.read_fn(poll, sel);
-        /* Surface a deposited RESP to the waiter driving this pump before
-         * draining more — an EOF right behind the response would deregister
-         * the conn and free the deposit ('io masking a delivered answer). */
-        sel = ray_poll_get(poll, id);
-        if (sel && sel->data &&
-            ((ray_ipc_conn_data_t*)sel->data)->sync_ready)
-            return 0;
-    }
-}
-
 int64_t ray_ipc_conn_stamp(int64_t fd, bool drain)
 {
     int64_t id = ray_ipc_handle_of_fd(fd);
@@ -1529,7 +1462,7 @@ int64_t ray_ipc_conn_stamp(int64_t fd, bool drain)
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
     /* a pending EOF is the peer already gone: reading it closes the conn
      * (and fires `.z.pc`) before the caller trusts the handle */
-    if (drain && !cd->sync_waiting && conn_pump(poll, id) < 0) return -1;
+    if (drain && !cd->sync_waiting && !ray_poll_read(poll, sel, &cd->sync_ready)) return -1;
     sel = ray_poll_get(poll, id);
     return sel && sel->data == (void*)cd ? cd->open_ns : -1;
 }
@@ -1603,10 +1536,16 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
         return -1;
     }
 
-    /* Accept = one common-capability byte; reject = the server closes
-     * the connection without sending anything (kdb behaviour). */
+    /* Acceptance is one capability byte, rejection EOF. A TLS ticket or partial
+     * record can consume readiness without delivering that byte. */
     uint8_t common;
-    int64_t got = ray_sock_io_active(fd) || ray_sock_wait_recv(fd) > 0 ? ray_sock_recv(fd, &common, 1) : -1;
+    ray_sock_set_nonblocking(fd);
+    int64_t deadline = ray_sock_recv_deadline(fd);
+    int64_t got;
+    do {
+        got = ray_sock_recv(fd, &common, 1);
+    } while (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+             ray_sock_wait_stoppable(fd, false, deadline) > 0);
     if (got != 1) {
         /* the handshake SO_RCVTIMEO expiring is a silent server, not a rejection; an overlay that fails rather than
          * closes is the transport refusing (a TLS 1.3 server judges the client certificate only after the handshake) */
@@ -1629,20 +1568,9 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
         return -1;
     }
 
-#ifdef RAY_OS_WINDOWS
-    { DWORD z = 0;
-      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&z, sizeof(z));
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&z, sizeof(z)); }
-#else
-    { struct timeval z = {0, 0};
-      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &z, sizeof(z));
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &z, sizeof(z)); }
-#endif
+    ray_sock_set_timeout(fd, 0);
 
-    /* Handshake + auth done (blocking socket).  Hand the fd over to the
-     * poll: nonblocking, parked on a header read, same read pump as an
-     * inbound connection — which is exactly what makes pushed frames
-     * from the server dispatchable on this side. */
+    /* Start at a header so the poll can dispatch server pushes. */
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)ray_sys_alloc(
                                     sizeof(ray_ipc_conn_data_t));
     if (!cd) { ray_sock_close(fd); return -1; }
@@ -1656,8 +1584,6 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     cd->local       = ray_sock_is_local(fd);   /* emit-zip gate */
     cd->user_sym    = -1;
     conn_stamp_peer(cd, fd);
-
-    ray_sock_set_nonblocking(fd);
 
     ray_poll_reg_t reg = {0};
     reg.fd       = (int64_t)fd;
@@ -1675,7 +1601,7 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
         return -1;
     }
     ray_selector_t* ns = ray_poll_get(poll, id);
-    if (ns) ray_poll_rx_request(poll, ns, KDB_HDR_LEN);
+    if (ns) ipc_next_read(poll, ns, KDB_HDR_LEN);
 
     return id;
 }
@@ -1720,7 +1646,7 @@ int64_t ray_ws_client_register(ray_sock_t fd, void* ws_conn)
     int64_t id = ray_poll_register(poll, &reg);
     if (id < 0) { ray_sys_free(cd); return -1; }   /* caller frees ws_conn + fd */
     ray_selector_t* ns = ray_poll_get(poll, id);
-    if (ns) ray_poll_rx_request(poll, ns, q_ws_want((q_ws_conn_t*)ws_conn));
+    if (ns) ipc_next_read(poll, ns, q_ws_want((q_ws_conn_t*)ws_conn));
     return id;
 }
 
@@ -1799,7 +1725,8 @@ static ray_t* sync_wait(ray_poll_t* poll, ray_selector_t* sel, bool async)
         /* a waiter's frame deposited while this handle's queue is still going out is kept until the queue is
          * empty, and nothing more is read meanwhile: the wait writes h's queue whole
          * (kdbx/how_to/io_and_communication/async.md § The main event loop) */
-        int rc = cd->sync_ready ? 0 : conn_pump(poll, id);
+        if (!cd->sync_ready && !ray_poll_read(poll, sel, &cd->sync_ready))
+            return ray_error("io", "connection closed");
         sel = ray_poll_get(poll, id);
         if (!sel || sel->data != (void*)cd)
             return ray_error("io", "connection closed");
@@ -1817,11 +1744,6 @@ static ray_t* sync_wait(ray_poll_t* poll, ray_selector_t* sel, bool async)
             if (!result)
                 return ray_error("io", "ipc bad response");
             return result;
-        }
-        if (rc < 0) {
-            /* Deregistered but selector still resolves?  Can't happen —
-             * defensive: treat as closed. */
-            return ray_error("io", "connection closed");
         }
         /* a SIGINT stops the wait ('stop, as for any running statement); a sync answer still owed is dropped
          * when it comes, so the handle's next round trip reads its own — `h[]` is owed nothing */

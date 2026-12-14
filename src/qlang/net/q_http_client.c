@@ -308,10 +308,11 @@ int q_http_client_send_all(ray_sock_t fd, const void* buf, size_t len, int idle_
      * overlay reads back from ray_sock_set_timeout.  SO_SNDTIMEO alone does not
      * reach the overlay's own poll waits. */
     if (ray_sock_io_active(fd)) {
+        if (ray_sock_set_nonblocking(fd) != RAY_OK) return -1;
         ray_sock_set_timeout(fd, idle_ms);
         int64_t n = ray_sock_send(fd, buf, len);
         ray_sock_set_timeout(fd, 0);
-        return n == (int64_t)len ? 0 : -1;
+        return n == (int64_t)len && ray_sock_set_blocking(fd) == RAY_OK ? 0 : -1;
     }
 
     const uint8_t* p = (const uint8_t*)buf; size_t rem = len;
@@ -535,6 +536,7 @@ static char* http_exchange(const q_http_url_t* u, const char* req, size_t req_le
     resp = q_http_client_read_response(fd, len, Q_HTTP_IDLE_MS, err, no_body);
 done:
     ray_sock_close(fd);
+    if (!resp && ray_interrupted()) *err = "stop";
     return resp;
 #endif
 }

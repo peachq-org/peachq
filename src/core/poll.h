@@ -66,13 +66,20 @@ typedef struct ray_poll_tx {
 struct ray_selector {
     int64_t          fd;
     int64_t          id;
+    uint64_t         generation;
     uint8_t          type;
     void*            data;
     ray_event_fn     open_fn;
     ray_event_fn     close_fn;
     ray_event_fn     error_fn;
     ray_poll_data_fn      data_fn;
-    struct { ray_poll_buf_t* buf; ray_io_fn recv_fn; ray_read_fn read_fn; } rx;
+    struct {
+        ray_poll_buf_t* buf;
+        ray_io_fn       recv_fn;
+        ray_read_fn     read_fn;
+        int64_t         deadline;  /* close at this monotonic ms, zero for none */
+        bool            pending;   /* transport has bytes for the next turn */
+    } rx;
     struct {
         ray_poll_tx_t* head;
         ray_poll_tx_t* tail;
@@ -109,6 +116,7 @@ struct ray_poll {
     ray_poll_buf_t*  rx_spare; /* one idle small buffer across all selectors */
     uint32_t         n_sels;
     uint32_t         sel_cap;
+    uint64_t         generation; /* a callback can reuse both a slot and its allocation */
     char             auth_secret[256]; /* password from -u/-U, empty = no auth */
     bool             restricted;       /* -u: remote evaluations restricted to the cwd */
     bool             blocked;          /* -b: remote evaluations update nothing */
@@ -139,7 +147,11 @@ int             ray_poll_tx_write(ray_selector_t* sel);
 /* ray_poll_tx_write plus the writable interest that finishes the job from the run loop.  A failed write closes
  * the selector (error_fn, else deregister) before -1 is returned. */
 int             ray_poll_tx_drain(ray_poll_t* poll, ray_selector_t* sel);
-void            ray_poll_tx_drain_all(ray_poll_t* poll);   /* every queue not already waiting on writable */
+/* Read until blocked or handed back to the loop. A synchronous caller instead stops at *done,
+ * before an EOF can discard its answer. False if a callback or I/O closed the selector. */
+bool            ray_poll_read(ray_poll_t* poll, ray_selector_t* sel, const bool* done);
+/* Service buffered input and queued writes. Return the maximum sleep in ms (-1 if unbounded). */
+int             ray_poll_prepare(ray_poll_t* poll);
 void            ray_poll_tx_clear(ray_selector_t* sel);    /* drop what is unsent */
 void            ray_poll_arm_write(ray_poll_t* poll, ray_selector_t* sel, bool on);   /* per backend */
 

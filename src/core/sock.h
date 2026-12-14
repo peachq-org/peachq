@@ -120,9 +120,11 @@ bool       ray_sock_is_local(ray_sock_t s);
 int        ray_sock_wait_readable(ray_sock_t s, int timeout_ms);
 int        ray_sock_wait_writable(ray_sock_t s, int timeout_ms);   /* same contract */
 int        ray_sock_wait_io(ray_sock_t s, bool want_write, int timeout_ms);   /* readable, or writable too */
-/* Wait for s to be readable within its SO_RCVTIMEO (0 = no bound), seeing the interrupt every slice: 1 readable,
- * 0 timed out (errno ETIMEDOUT), -1 error or interrupted (errno EINTR). */
-int        ray_sock_wait_recv(ray_sock_t s);
+/* Absolute monotonic deadline in ms from SO_RCVTIMEO, zero for unbounded. */
+int64_t    ray_sock_recv_deadline(ray_sock_t s);
+/* Wait for read or write until deadline (zero for unbounded), checking interrupts each slice.
+ * 1 ready, 0 timed out (ETIMEDOUT), -1 error or interrupted (EINTR). */
+int        ray_sock_wait_stoppable(ray_sock_t s, bool write, int64_t deadline);
 /* Read without consuming (MSG_PEEK): bytes peeked, 0 peer closed, -1 error.
  * The accept-side TLS mode sniff needs the first byte left in the kernel for
  * OpenSSL (or for the plain protocol) to read again. */

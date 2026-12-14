@@ -15,7 +15,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
-#include <limits.h>
 
 #ifdef RAY_OS_WINDOWS
   #define WIN32_LEAN_AND_MEAN
@@ -276,15 +275,7 @@ static int64_t sess_send(void* p, const void* buf, size_t len) {
         int64_t n = sess_send_some(p, q, rem);
         if (n > 0) { q += n; rem -= (size_t)n; continue; }
         if (n != RAY_SOCK_WANT_READ && errno != EAGAIN) return -1;
-        int wait = -1;
-        if (deadline) {
-            int64_t left = deadline - ray_time_now_ms();
-            if (left <= 0) return -1;
-            wait = left > INT_MAX ? INT_MAX : (int)left;
-        }
-        int rr = (n == RAY_SOCK_WANT_READ) ? ray_sock_wait_readable(s->fd, wait)
-                                           : ray_sock_wait_writable(s->fd, wait);
-        if (rr <= 0) return -1;
+        if (ray_sock_wait_stoppable(s->fd, n != RAY_SOCK_WANT_READ, deadline) <= 0) return -1;
     }
     return (int64_t)len;
 }
@@ -491,13 +482,15 @@ int q_tls_client_start(ray_sock_t fd, const char* host, bool kdb, const char** e
         if (bindname && set_peer_name(ssl, host) != 0) { note_failure(NULL, "cannot bind the peer name"); goto fail_ssl; }
     }
     /* non-blocking, so a silent server is waited for in interruptible slices, within the caller's timeout if any;
-     * a want-write waits unbounded, as the blocking connect did */
+     * a want-write still has no timeout but sees the same interrupt */
     int rc = A.SSL_set_fd(ssl, (int)fd) == 1 ? 0 : -1;
     ray_sock_set_nonblocking(fd);
     while (rc == 0 && (rc = A.SSL_connect(ssl)) != 1) {
         int e = A.SSL_get_error(ssl, rc);
-        rc = e == TLS_ERROR_WANT_READ ? ray_sock_wait_recv(fd) : e == TLS_ERROR_WANT_WRITE ? ray_sock_wait_writable(fd, -1) : -1;
-        rc = rc > 0 ? 0 : -1;
+        bool write = e == TLS_ERROR_WANT_WRITE;
+        if (!write && e != TLS_ERROR_WANT_READ) break;
+        if (ray_sock_wait_stoppable(fd, write, write ? 0 : ray_sock_recv_deadline(fd)) <= 0) break;
+        rc = 0;
     }
     ray_sock_set_blocking(fd);
     if (rc != 1 || (verify && A.SSL_get_verify_result(ssl) != TLS_X509_V_OK)) { note_failure(ssl, "handshake failed"); goto fail_ssl; }

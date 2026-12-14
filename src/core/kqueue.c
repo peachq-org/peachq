@@ -116,6 +116,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->generation = ++poll->generation;
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -176,22 +177,14 @@ int64_t ray_poll_run(ray_poll_t* poll)
     struct kevent events[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
-        ray_poll_tx_drain_all(poll);
-        struct timespec  ts;
-        struct timespec* timeout = NULL;
-        if (poll->timers) {
-            int64_t deadline = ray_timers_next_deadline_ms(
-                (ray_timers_t*)poll->timers);
-            if (deadline != INT64_MAX) {
-                int64_t now = ray_time_now_ms();
-                int64_t delta = deadline - now;
-                if (delta < 0) delta = 0;
-                ts.tv_sec  = (time_t)(delta / 1000);
-                ts.tv_nsec = (long)((delta % 1000) * 1000000L);
-                timeout = &ts;
-            }
+        int wait_ms = ray_poll_prepare(poll);
+        if (poll->code >= 0) break;
+        struct timespec ts;
+        struct timespec* timeout = wait_ms < 0 ? NULL : &ts;
+        if (timeout) {
+            ts.tv_sec = wait_ms / 1000;
+            ts.tv_nsec = (wait_ms % 1000) * 1000000L;
         }
-
         int n = kevent((int)poll->fd, NULL, 0, events,
                        RAY_POLL_MAX_EVENTS, timeout);
         if (n < 0) {
@@ -218,49 +211,14 @@ int64_t ray_poll_run(ray_poll_t* poll)
 
             /* Process readable data first — even if EOF is also set.
              * A client may send a message and close simultaneously. */
-            if (events[i].filter == EVFILT_READ) {
-                for (;;) {
-                    if (sel->rx.recv_fn && sel->rx.buf) {
-                        while (sel->rx.buf->offset < sel->rx.buf->size) {
-                            int64_t nr = sel->rx.recv_fn(
-                                sel->fd,
-                                sel->rx.buf->data + sel->rx.buf->offset,
-                                sel->rx.buf->size - sel->rx.buf->offset);
-                            if (nr <= 0) {
-                                if (nr < 0 && errno == EINTR) continue;
-                                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                                    break;
-                                if (sel->error_fn)
-                                    sel->error_fn(poll, sel);
-                                else
-                                    ray_poll_deregister(poll, sel->id);
-                                goto next_event;
-                            }
-                            sel->rx.buf->offset += nr;
-                        }
-                    }
-                    if (sel->rx.buf && sel->rx.buf->offset < sel->rx.buf->size)
-                        break;
-                    if (!sel->rx.read_fn) break;
-                    ray_t* obj = sel->rx.read_fn(poll, sel);
-
-                    /* Re-validate: read_fn may have deregistered this selector */
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-
-                    if (obj && sel->data_fn)
-                        sel->data_fn(poll, sel, obj);
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-                    if (!sel->rx.buf) break;
-                    if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
-                }
-            }
+            if (events[i].filter == EVFILT_READ && !sel->rx.pending && !ray_poll_read(poll, sel, NULL))
+                continue;
 
             if (events[i].filter == EVFILT_WRITE && ray_poll_tx_drain(poll, sel) < 0)
                 goto next_event;
 
             /* EOF / error — after data is drained */
+            if (sel->rx.pending) continue;
             if (events[i].flags & (EV_EOF | EV_ERROR)) {
                 if (eid < poll->n_sels && poll->sels[eid]) {
                     sel = poll->sels[eid];

@@ -29,7 +29,6 @@
 #include <sys/epoll.h>
 #include <unistd.h>
 #include <errno.h>
-#include <limits.h>
 #include <string.h>
 
 #define RAY_POLL_MAX_EVENTS 64
@@ -116,6 +115,7 @@ int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 
     sel->fd       = reg->fd;
     sel->id       = id;
+    sel->generation = ++poll->generation;
     sel->type     = reg->type;
     sel->data     = reg->data;
     sel->open_fn  = reg->open_fn;
@@ -172,20 +172,8 @@ int64_t ray_poll_run(ray_poll_t* poll)
     struct epoll_event events[RAY_POLL_MAX_EVENTS];
 
     while (poll->code < 0) {
-        ray_poll_tx_drain_all(poll);
-        int wait_ms = -1;
-        if (poll->timers) {
-            int64_t deadline = ray_timers_next_deadline_ms(
-                (ray_timers_t*)poll->timers);
-            if (deadline != INT64_MAX) {
-                int64_t now = ray_time_now_ms();
-                int64_t delta = deadline - now;
-                if (delta < 0) delta = 0;
-                if (delta > INT_MAX) delta = INT_MAX;
-                wait_ms = (int)delta;
-            }
-        }
-
+        int wait_ms = ray_poll_prepare(poll);
+        if (poll->code >= 0) break;
         int n = epoll_wait((int)poll->fd, events, RAY_POLL_MAX_EVENTS, wait_ms);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -203,65 +191,15 @@ int64_t ray_poll_run(ray_poll_t* poll)
             /* Process readable data first — even if hangup is also set.
              * A client may send a message and close; epoll reports both
              * EPOLLIN and EPOLLHUP in the same event. */
-            if (events[i].events & EPOLLIN) {
-                /* Loop: read data → call read_fn → if state advanced,
-                 * read more. Handles multi-phase protocols (handshake →
-                 * header → payload) arriving in a single epoll event. */
-                for (;;) {
-                    /* Fill rx buffer */
-                    if (sel->rx.recv_fn && sel->rx.buf) {
-                        while (sel->rx.buf->offset < sel->rx.buf->size) {
-                            int64_t nr = sel->rx.recv_fn(
-                                sel->fd,
-                                sel->rx.buf->data + sel->rx.buf->offset,
-                                sel->rx.buf->size - sel->rx.buf->offset);
-                            if (nr <= 0) {
-                                if (nr < 0 && errno == EINTR) continue;
-                                if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                                    break;
-                                /* Error or peer closed mid-read */
-                                if (sel->error_fn)
-                                    sel->error_fn(poll, sel);
-                                else
-                                    ray_poll_deregister(poll, sel->id);
-                                goto next_event;
-                            }
-                            sel->rx.buf->offset += nr;
-                        }
-                    }
-
-                    /* Not enough data for current phase */
-                    if (sel->rx.buf && sel->rx.buf->offset < sel->rx.buf->size)
-                        break;
-
-                    /* Call read_fn — may advance state and request new buffer */
-                    if (!sel->rx.read_fn) break;
-                    ray_t* obj = sel->rx.read_fn(poll, sel);
-
-                    /* Re-validate: read_fn may have deregistered this selector */
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-
-                    if (obj && sel->data_fn)
-                        sel->data_fn(poll, sel, obj);
-
-                    /* If data_fn deregistered the selector, stop */
-                    if (eid >= poll->n_sels || !poll->sels[eid]) goto next_event;
-                    sel = poll->sels[eid];
-
-                    /* If no rx buffer (state machine done or not set), stop */
-                    if (!sel->rx.buf) break;
-                    /* If buffer already has enough data for next phase, loop */
-                    if (sel->rx.buf->offset >= sel->rx.buf->size) continue;
-                    /* Otherwise try reading more (may EAGAIN → break) */
-                }
-            }
+            if (events[i].events & EPOLLIN && !sel->rx.pending && !ray_poll_read(poll, sel, NULL))
+                continue;
 
             if ((events[i].events & EPOLLOUT) && eid < poll->n_sels && poll->sels[eid] &&
                 ray_poll_tx_drain(poll, poll->sels[eid]) < 0)
                 goto next_event;
 
             /* Error / hangup — after data is drained */
+            if (sel->rx.pending) continue;
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                 /* Re-check: selector may have been freed by data_fn */
                 if (eid < poll->n_sels && poll->sels[eid]) {

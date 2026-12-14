@@ -23,8 +23,10 @@
 
 #include "core/poll.h"
 #include "core/sock.h"   /* RAY_SOCK_WANT_READ — the send_fn contract */
+#include "core/timer.h"
 #include "mem/sys.h"
 #include <errno.h>
+#include <limits.h>
 
 /* ===== Shared (platform-independent) poll helpers ===== */
 
@@ -143,14 +145,69 @@ int ray_poll_tx_drain(ray_poll_t* poll, ray_selector_t* sel)
     return rc;
 }
 
-void ray_poll_tx_drain_all(ray_poll_t* poll)
+bool ray_poll_read(ray_poll_t* poll, ray_selector_t* sel, const bool* done)
 {
-    uint32_t i = 0;
-    while (i < poll->n_sels) {
-        ray_selector_t* sel = poll->sels[i++];
-        /* a failed drain runs the close hook, which may queue on a selector already passed: start over */
-        if (sel && sel->tx.head && !sel->tx.armed && ray_poll_tx_drain(poll, sel) < 0) i = 0;
+    int64_t id = sel->id;
+    uint64_t generation = sel->generation;
+    if (done && !sel->rx.buf) return true;  /* detached during a callback */
+    do {
+        sel->rx.pending = false;
+        ray_poll_buf_t* buf = sel->rx.buf;
+        while (buf && sel->rx.recv_fn && buf->offset < buf->size) {
+            int64_t n = sel->rx.recv_fn(sel->fd, buf->data + buf->offset, buf->size - buf->offset);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+                if (sel->error_fn) sel->error_fn(poll, sel);
+                else               ray_poll_deregister(poll, id);
+                return false;
+            }
+            buf->offset += n;
+        }
+        if (!sel->rx.read_fn || (buf && buf->offset < buf->size)) break;
+        ray_t* obj = sel->rx.read_fn(poll, sel);
+        if (ray_poll_get(poll, id) != sel || sel->generation != generation) return false;
+        if (obj && sel->data_fn) {
+            sel->data_fn(poll, sel, obj);
+            if (ray_poll_get(poll, id) != sel || sel->generation != generation) return false;
+        }
+    } while (sel->rx.buf && (done ? !*done : !sel->rx.pending));
+    return true;
+}
+
+int ray_poll_prepare(ray_poll_t* poll)
+{
+    int64_t deadline = INT64_MAX;
+    bool worked = false;
+    for (uint32_t i = 0; i < poll->n_sels && poll->code < 0; i++) {
+        ray_selector_t* sel = poll->sels[i];
+        if (!sel) continue;
+        if (sel->rx.deadline && sel->rx.deadline < deadline) {
+            if (sel->rx.deadline <= ray_time_now_ms()) {
+                ray_poll_deregister(poll, sel->id);
+                continue;
+            }
+            deadline = sel->rx.deadline;
+        }
+        /* Write before the next message. A callback can queue work on an earlier
+         * handle, so sample the OS without sleeping after running one. */
+        if (sel->tx.head && !sel->tx.armed && ray_poll_tx_drain(poll, sel) < 0) {
+            worked = true;
+            continue;
+        }
+        if (sel->rx.pending) {
+            worked = true;
+            ray_poll_read(poll, sel, NULL);
+        }
     }
+    if (worked || poll->code >= 0) return 0;
+    if (poll->timers) {
+        int64_t timer = ray_timers_next_deadline_ms(poll->timers);
+        if (timer < deadline) deadline = timer;
+    }
+    if (deadline == INT64_MAX) return -1;
+    int64_t delta = deadline - ray_time_now_ms();
+    return delta <= 0 ? 0 : delta > INT_MAX ? INT_MAX : (int)delta;
 }
 
 void ray_poll_tx_clear(ray_selector_t* sel)
