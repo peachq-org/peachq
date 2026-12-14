@@ -701,6 +701,12 @@ static int32_t r_i32(rcur_t* c) {
         v |= (uint32_t)d[i] << (8 * (c->frame_be ? 3 - i : i));
     int32_t r; memcpy(&r, &v, 4); return r;
 }
+/* Provisional disk interpretation for simple and enum vectors at any depth.
+ * List lengths, function arities and IPC counts retain their signed grammar. */
+static int64_t r_vec_count(rcur_t* c) {
+    int32_t n = r_i32(c);
+    return c->disk ? (int64_t)(uint32_t)n : n;
+}
 static int64_t r_i64(rcur_t* c) {
     const uint8_t* d = c->p; c->p += 8; c->rem -= 8;
     uint64_t v = 0;
@@ -833,7 +839,7 @@ ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap) {
 static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
     if (!r_need(c, 5)) return trunc_err("vector header");
     uint8_t wattrs = r_u8(c);
-    int32_t count = r_i32(c);
+    int64_t count = r_vec_count(c);
     uint8_t esz = ray_type_sizes[(uint8_t)t];
     if (count < 0 || (uint64_t)count * esz > r_left(c))
         return rd_malformed(c);
@@ -1003,7 +1009,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         if (t == RAY_CHARV && !ray_eval_remote_value_installed()) {
             if (!r_need(c, 5)) return trunc_err("char vector header");
             (void)r_u8(c);
-            int32_t count = r_i32(c);
+            int64_t count = r_vec_count(c);
             if (count < 0 || !r_need(c, (size_t)count))
                 return q_err(QE_DOMAIN);
             ray_t* sa = ray_str((const char*)c->p, (size_t)count);
@@ -1014,14 +1020,14 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         case RAY_SYM: {
             if (!r_need(c, 5)) return trunc_err("sym vector header");
             uint8_t wattrs = r_u8(c);
-            int32_t count = r_i32(c);
+            int64_t count = r_vec_count(c);
             if (count < 0 || (uint64_t)count > r_left(c))
                 return rd_malformed(c);
             ray_t* v = ray_vec_new(RAY_SYM, count);   /* W64 runtime-domain */
             if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
             v->len = count;
             int64_t* ids = (int64_t*)ray_data(v);
-            for (int32_t i = 0; i < count; i++) {
+            for (int64_t i = 0; i < count; i++) {
                 const char* s; size_t n;
                 if (r_cstr(c, &s, &n, 0)) { v->len = i; ray_release(v); return trunc_err("sym vector cell"); }
                 ids[i] = ray_sym_intern(s, n);
@@ -1040,7 +1046,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         const char* name; size_t nn;
         if (r_cstr(c, &name, &nn, 5)) return trunc_err("enum vector header");
         uint8_t wattrs = r_u8(c);
-        int32_t count = r_i32(c);
+        int64_t count = r_vec_count(c);
         if (!nn || count < 0 || (uint64_t)count > r_left(c) / 4) return rd_malformed(c);
         size_t nb = (size_t)count * 4;
         if (nb <= c->rem) {
@@ -1120,7 +1126,17 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             ray_release(keys); ray_release(cols);
             return t ? t : q_err(QE_DOMAIN);
         }
-        if (cols->type != RAY_LIST || q_count(cols) != q_count(keys)) {
+        bool valid = cols->type == RAY_LIST && q_count(cols) == q_count(keys);
+        /* Check the new interpretation against sibling lengths without changing
+         * how existing small ragged images load. */
+        if (valid && c->disk && q_count(cols) > 1) {
+            int64_t rows = q_count(ray_list_get(cols, 0));
+            for (int64_t i = 1; i < q_count(cols); i++) {
+                int64_t n = q_count(ray_list_get(cols, i));
+                if (n != rows && (rows > INT32_MAX || n > INT32_MAX)) { valid = false; break; }
+            }
+        }
+        if (!valid) {
             ray_release(keys); ray_release(cols);
             return rd_malformed(c);
         }
