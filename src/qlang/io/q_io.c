@@ -467,12 +467,18 @@ int q_io_open_local(ray_t* pathstr, int64_t* size, ray_t** err) {
     *err = p ? io_guard_str(pathstr) : q_err(QE_DOMAIN);
     if (*err) return -1;
     int fd = open(p, O_RDONLY | O_BINARY | O_NONBLOCK | O_CLOEXEC);
-    struct stat st;
     if (fd < 0) {
         *err = q_err_os(p, ray_str_len(pathstr));
         return -1;
     }
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+#ifdef RAY_OS_WINDOWS
+    struct _stat64 st;
+    int rc = _fstat64(fd, &st);
+#else
+    struct stat st;
+    int rc = fstat(fd, &st);
+#endif
+    if (rc != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         *err = q_err(QE_IO);
         return -1;
@@ -493,9 +499,14 @@ static ray_t* io_local_read(ray_t* pathstr, int64_t off, int64_t want) {
         return q_err(QE_IO);
     }
     int64_t take = q_io_clamp(size, &off, want);
-    ray_t* out = ray_vec_new(RAY_BYTE_ONLY, take);
+    ray_t* out = (uint64_t)take > SIZE_MAX ? q_err(QE_OOM) : ray_vec_new(RAY_BYTE_ONLY, take);
     if (!RAY_IS_ERR(out)) {
-        if (take > 0 && fseek(fp, (long)off, SEEK_SET) != 0) {
+#ifdef RAY_OS_WINDOWS
+        int failed = take > 0 && _fseeki64(fp, off, SEEK_SET) != 0;
+#else
+        int failed = take > 0 && fseeko(fp, off, SEEK_SET) != 0;
+#endif
+        if (failed) {
             ray_release(out);
             out = q_err(QE_IO);
         } else {
@@ -1177,7 +1188,7 @@ typedef struct {
     int64_t uncompressed;   /* plaintext bytes */
     int64_t block_size;     /* logicalBlockSize in BYTES; -21! reports its log2 */
     int64_t num_blocks;
-    int32_t compressed;     /* the data area's bytes, magic and tail excluded */
+    int64_t compressed;     /* the data area's bytes, magic and tail excluded */
     int32_t algorithm;      /* the tail's codec byte: what was REQUESTED; each block names its own */
     int32_t level;
     int32_t version;        /* the writer-era stamp: 2 (kdb 3.x corpus) / 3 (2025) */
@@ -1193,10 +1204,10 @@ static int32_t zip_log2(int64_t v) {
 }
 
 /* The block count, the tail's last 8 bytes, as far as the file can hold its tail; 0 = it cannot. */
-static int64_t zip_nblocks(const uint8_t* last8, size_t file_len) {
+static int64_t zip_nblocks(const uint8_t* last8, int64_t file_len) {
     int64_t nb = io_i64(last8);
     if (file_len < ZIP_MAGIC_LEN + ZIP_TAIL_LEN(1) || nb <= 0) return 0;
-    return nb <= (int64_t)((file_len - ZIP_MAGIC_LEN - ZIP_TAIL_LEN(0)) / 8) ? nb : 0;
+    return nb <= (file_len - ZIP_MAGIC_LEN - ZIP_TAIL_LEN(0)) / 8 ? nb : 0;
 }
 
 static int32_t zip_blen(const uint8_t* t, int64_t k) { return io_i32(t + ZIP_HEAD_LEN + 8 * k); }
@@ -1207,22 +1218,25 @@ static int32_t zip_balg(const uint8_t* t, int64_t k) { return io_i32(t + ZIP_HEA
  * i64.  The blocks sit back to back after the magic; the two-block layout is a KDB-X-written file's (uqf
  * tests/q/test_compression_primitives.q:44-49).  `file_len` closes the arithmetic, so a truncation is detectable.
  * NULL on success, else an owned 'corrupt. */
-static ray_t* zip_trailer(const uint8_t* t, int64_t nb, size_t file_len, zip_hdr_t* z) {
+static ray_t* zip_trailer(const uint8_t* t, int64_t nb, int64_t file_len, zip_hdr_t* z) {
     z->version      = io_i32(t);
     z->algorithm    = t[4];
     z->level        = t[5];
     z->uncompressed = io_i64(t + 8);
     z->block_size   = io_i64(t + 24);
     z->num_blocks   = nb;
-    int64_t sum = 0;
+    /* zip_nblocks proved the tail fits. Charge each block against the remaining
+     * payload so even a malformed index cannot overflow a running sum. */
+    int64_t end = file_len - ZIP_TAIL_LEN(nb);
+    if (z->uncompressed < 0 || io_i64(t + 16) != end) return q_err(QE_CORRUPT);
+    z->compressed = end - ZIP_MAGIC_LEN;
+    int64_t left = z->compressed;
     for (int64_t k = 0; k < nb; k++) {
-        if (zip_blen(t, k) < 0) return q_err(QE_CORRUPT);
-        sum += zip_blen(t, k);
+        int32_t len = zip_blen(t, k);
+        if (len < 0 || len > left) return q_err(QE_CORRUPT);
+        left -= len;
     }
-    if (z->uncompressed < 0 || sum > INT32_MAX ||
-        (size_t)sum != file_len - ZIP_MAGIC_LEN - ZIP_TAIL_LEN(nb) || io_i64(t + 16) != ZIP_MAGIC_LEN + sum)
-        return q_err(QE_CORRUPT);
-    z->compressed = (int32_t)sum;
+    if (left) return q_err(QE_CORRUPT);
     return NULL;
 }
 
@@ -1278,13 +1292,14 @@ static ray_t* io_zip_hdr(const io_src_t* s, ray_t* pathstr, int64_t file_len, zi
     if (span < 8) return q_err(QE_CORRUPT);
     ray_t* tail = s->read(pathstr, file_len - span, span);
     if (RAY_IS_ERR(tail)) return tail;
-    int64_t nb = q_count(tail) == span ? zip_nblocks((const uint8_t*)ray_data(tail) + span - 8, (size_t)file_len) : 0;
+    int64_t nb = q_count(tail) == span ? zip_nblocks((const uint8_t*)ray_data(tail) + span - 8, file_len) : 0;
     if (!nb) { ray_release(tail); return q_err(QE_CORRUPT); }
+    if ((uint64_t)ZIP_TAIL_LEN(nb) > SIZE_MAX) { ray_release(tail); return q_err(QE_OOM); }
     tail = ZIP_TAIL_LEN(nb) <= span ? io_slice(tail, span - ZIP_TAIL_LEN(nb), ZIP_TAIL_LEN(nb))
          : (ray_release(tail), s->read(pathstr, file_len - ZIP_TAIL_LEN(nb), ZIP_TAIL_LEN(nb)));
     if (RAY_IS_ERR(tail)) return tail;
     ray_t* bad = q_count(tail) != ZIP_TAIL_LEN(nb) ? q_err(QE_CORRUPT)
-               : zip_trailer((const uint8_t*)ray_data(tail), nb, (size_t)file_len, z);
+               : zip_trailer((const uint8_t*)ray_data(tail), nb, file_len, z);
     *found = bad == NULL;
     if (!bad && tail_out) *tail_out = tail;
     else ray_release(tail);
@@ -1321,11 +1336,14 @@ ray_t* q_io_file_size(ray_t* pathstr) {
 
 ray_t* q_io_unzip(const uint8_t* buf, size_t len) {
     if (!buf || len < ZIP_MAGIC_LEN || memcmp(buf, ZIP_MAGIC, ZIP_MAGIC_LEN) != 0) return NULL;
-    int64_t nb = len >= 8 ? zip_nblocks(buf + len - 8, len) : 0;
+#if SIZE_MAX > INT64_MAX
+    if (len > INT64_MAX) return q_err(QE_CORRUPT);
+#endif
+    int64_t nb = zip_nblocks(buf + len - 8, (int64_t)len);
     if (!nb) return q_err(QE_CORRUPT);
     const uint8_t* t = buf + len - ZIP_TAIL_LEN(nb);
     zip_hdr_t z;
-    ray_t* bad = zip_trailer(t, nb, len, &z);
+    ray_t* bad = zip_trailer(t, nb, (int64_t)len, &z);
     if (!bad) bad = zip_codecs(t, nb);
     if (bad) return bad;
     int32_t log2bs = zip_log2(z.block_size);
@@ -1338,6 +1356,7 @@ ray_t* q_io_unzip(const uint8_t* buf, size_t len) {
     int64_t need = z.uncompressed / z.block_size + (z.uncompressed % z.block_size ? 1 : 0);
     if (need > z.num_blocks) return q_err(QE_CORRUPT);
 
+    if ((uint64_t)z.uncompressed > SIZE_MAX) return q_err(QE_OOM);
     uint8_t* dst = (uint8_t*)malloc(z.uncompressed > 0 ? (size_t)z.uncompressed : 1);
     if (!dst) return q_err(QE_OOM);
     size_t produced = 0, pos = 0;
@@ -1428,7 +1447,9 @@ ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
     bad = zip_codecs(t, z.num_blocks);
     if (!bad && (!sized || z.uncompressed / z.block_size + (z.uncompressed % z.block_size ? 1 : 0) > z.num_blocks))
         bad = q_err(QE_CORRUPT);
-    zm->ends = bad ? NULL : (int64_t*)malloc((size_t)z.num_blocks * (sizeof(int64_t) + sizeof(int32_t)));
+    size_t entry = sizeof(int64_t) + sizeof(int32_t);
+    if (!bad && (uint64_t)z.num_blocks > SIZE_MAX / entry) bad = q_err(QE_OOM);
+    zm->ends = bad ? NULL : (int64_t*)malloc((size_t)z.num_blocks * entry);
     if (!bad && !zm->ends) bad = q_err(QE_OOM);
     if (!bad) zm->algs = (int32_t*)(zm->ends + z.num_blocks);
     for (int64_t k = 0, pos = 0; !bad && k < z.num_blocks; k++) {
@@ -1547,6 +1568,7 @@ static ray_t* io_zip_blocks(const io_src_t* s, ray_t* pathstr, const q_io_zipmap
     int64_t c0, c1;
     zip_block_span(zm, k0, &c0);
     c1 = zm->ends[k1];
+    if ((uint64_t)(c1 - c0) > SIZE_MAX) return q_err(QE_OOM);
     ray_t* raw = s->read(pathstr, ZIP_MAGIC_LEN + c0, c1 - c0);
     if (RAY_IS_ERR(raw)) return raw;
     ray_t* bad = q_count(raw) == c1 - c0 ? NULL : q_err(QE_CORRUPT);
@@ -1579,7 +1601,8 @@ static ray_t* io_zip_slice(const io_src_t* s, ray_t* pathstr, int64_t off, int64
     if (bad) return bad;
     int64_t take = q_io_clamp(zm.uncompressed, &off, want), bs = zm.block_size;
     int64_t k0 = take ? off / bs : 0, k1 = take ? (off + take - 1) / bs : -1;
-    uint8_t* blk = (uint8_t*)malloc(take ? (size_t)((k1 - k0 + 1) * bs) : 1);
+    uint64_t bytes = (uint64_t)(k1 - k0 + 1) * (uint64_t)bs;
+    uint8_t* blk = bytes > SIZE_MAX ? NULL : (uint8_t*)malloc(take ? (size_t)bytes : 1);
     if (!blk) bad = q_err(QE_OOM);
     else if (take) bad = io_zip_blocks(s, pathstr, &zm, k0, k1, blk);
     ray_t* out = bad ? bad : ray_vec_from_raw(RAY_BYTE_ONLY, blk + (take ? off - k0 * bs : 0), take);

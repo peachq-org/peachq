@@ -865,6 +865,7 @@ ray_t* q_wirefile_probe(ray_t* pathstr, q_wf_colhdr* out, int exact) {
         q_io_zipmap_t zm;
         ray_t* e = q_io_zip_open(pathstr, &zm);
         if (e) return e;
+        if ((uint64_t)zm.uncompressed > SIZE_MAX) { q_io_zipmap_free(&zm); return q_err(QE_OOM); }
         size_t b0 = (size_t)(zm.uncompressed < zm.block_size ? zm.uncompressed
                                                              : zm.block_size);
         uint8_t* plain = (uint8_t*)malloc(b0 ? b0 : 1);
