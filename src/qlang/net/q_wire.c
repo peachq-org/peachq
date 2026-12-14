@@ -15,7 +15,6 @@
 #include "qlang/io/q_provider.h" /* a provider pointer travels the same shape and rebinds */
 #include "qlang/io/q_kapi.h"    /* q_dl_loaded — a function a `2:` already resolved */
 #include "qlang/parse/q_parse.h"      /* q_parse — lambda decode (RUNTIME only) */
-#include "lang/eval.h"          /* ray_eval_remote_value_installed — the string-C3 dialect probe */
 #include "table/sym.h"          /* ray_sym_vec_cell */
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
 #include "qlang/q_env.h"        /* the native table — wire fn names resolve in q, never rayfall */
@@ -975,10 +974,6 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         case RAY_CHARV: {                             /* wire -10 -> char atom */
             if (!r_need(c, 1)) return trunc_err("char");
             uint8_t ch = r_u8(c);
-            if (!ray_eval_remote_value_installed()) {
-                char cc = (char)ch;
-                return ray_str(&cc, 1);
-            }
             return ray_char(ch);
         }
         case RAY_SYM: {
@@ -1002,20 +997,6 @@ static ray_t* rd_obj_inner(rcur_t* c) {
 
     /* ---- vectors ---- */
     if (t >= RAY_BOOL && t <= RAY_TIME) {
-        /* tag 10 (char vector) rides the generic rd_fixed_vec default (esz 1,
-         * no in-band null scan) — a true charv value (string-C3 1b) — EXCEPT
-         * on the live WIRE into a pure-rayfall process (no q runtime), which
-         * keeps its legacy string atoms. */
-        if (t == RAY_CHARV && !ray_eval_remote_value_installed()) {
-            if (!r_need(c, 5)) return trunc_err("char vector header");
-            (void)r_u8(c);
-            int64_t count = r_vec_count(c);
-            if (count < 0 || !r_need(c, (size_t)count))
-                return q_err(QE_DOMAIN);
-            ray_t* sa = ray_str((const char*)c->p, (size_t)count);
-            c->p += (size_t)count; c->rem -= (size_t)count;
-            return sa;
-        }
         switch (t) {
         case RAY_SYM: {
             if (!r_need(c, 5)) return trunc_err("sym vector header");

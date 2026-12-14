@@ -701,15 +701,11 @@ static void ray_release_owned_refs(ray_t* v) {
 
     if (ray_is_atom(v)) {
         if (v->type == RAY_LAMBDA) {
-            /* Lambda stores [params, body, bytecode, constants, n_locals, nfo, dbg] in ray_data */
             ray_t** slots = (ray_t**)ray_data(v);
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 2; i++) {
                 if (slots[i] && !RAY_IS_ERR(slots[i]))
                     ray_release(slots[i]);
             }
-            /* Release optional debug info slots */
-            if (LAMBDA_NFO(v)) ray_release(LAMBDA_NFO(v));
-            if (LAMBDA_DBG(v)) ray_release(LAMBDA_DBG(v));
             return;
         }
         if (v->type == RAY_QFN) {
@@ -820,12 +816,10 @@ bool ray_retain_owned_refs(ray_t* v) {
     if (ray_is_atom(v)) {
         if (v->type == RAY_LAMBDA) {
             ray_t** slots = (ray_t**)ray_data(v);
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 2; i++) {
                 if (slots[i] && !RAY_IS_ERR(slots[i]))
                     ray_retain(slots[i]);
             }
-            if (LAMBDA_NFO(v)) ray_retain(LAMBDA_NFO(v));
-            if (LAMBDA_DBG(v)) ray_retain(LAMBDA_DBG(v));
             return true;
         }
         if (v->type == RAY_QFN) {
@@ -930,9 +924,7 @@ static void ray_detach_owned_refs(ray_t* v) {
     if (ray_is_atom(v)) {
         if (v->type == RAY_LAMBDA) {
             ray_t** slots = (ray_t**)ray_data(v);
-            for (int i = 0; i < 4; i++) slots[i] = NULL;
-            LAMBDA_NFO(v) = NULL;
-            LAMBDA_DBG(v) = NULL;
+            for (int i = 0; i < 2; i++) slots[i] = NULL;
             return;
         }
         if (v->type == RAY_QFN) {
@@ -1512,21 +1504,9 @@ void ray_heap_init(void) {
     ray_tl_heap = h;
 }
 
-/* Forward decl — released before this heap's pools are munmap'd so a
- * stale thread-local trace doesn't survive the destroy and crash a
- * subsequent ray_eval_str → ray_clear_error_trace call when the next
- * heap takes over.  Lives in src/lang/eval.c. */
-extern void ray_clear_error_trace(void);
-
 void ray_heap_destroy(void) {
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
-
-    /* Drop any thread-local refs into THIS heap's memory before we
-     * unmap its pools.  Ordering matters: release while the backing
-     * memory is still mapped; once the for-loop below munmap's the
-     * pools, dereferencing g_error_trace becomes UB. */
-    ray_clear_error_trace();
 
     /* FILE sym-domain string atoms used to live on the per-thread buddy
      * heap, requiring a drop here so the process-global cache never handed

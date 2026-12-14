@@ -36,12 +36,7 @@
 
 /* ===== Connection hooks (.z.p*) ===== */
 
-/* Current connection handle, readable from Rayfall via the `.ipc.handle`
- * builtin while a `.z.p*` hook is on the stack.  Set/restored by the
- * server around every hook invocation; defaults to -1 outside any hook.
- * Thread-local — IPC dispatch is single-threaded today, but the storage
- * class keeps the value scoped to the dispatch thread should that ever
- * change. */
+/* Current thread's selector id inside a hook, or -1 outside dispatch. */
 int64_t ray_ipc_current_handle(void);
 
 /* The SOCKET fd behind the current connection, whatever protocol phase it is
@@ -158,17 +153,8 @@ ray_t*    ray_ipc_send_verbose(int64_t handle, ray_t* msg);
 
 /* ===== q-layer handle<->fd accessors =====
  *
- * The rayfall handle namespace above is the poll SELECTOR ID; those ids
- * are dense array indices starting at 0 and are NOT the underlying socket
- * fd.  kdb, by contrast, presents a connection handle AS its OS socket fd
- * (0/1/2 reserved for console/stdout/stderr, so connections land at 3+ and
- * never collide with the std streams — qdocs basics/handles.md).  The q
- * wrapper therefore shows the socket fd and translates it back to the
- * selector id the .ipc.* primitives expect.  These accessors surface that
- * mapping WITHOUT changing what ray_ipc_connect/.ipc.open return (rayfall
- * behaviour is unchanged; only the q layer presents the fd).  Both resolve
- * in the active poll, exactly like the .ipc.* primitives.  Return -1 when
- * the handle/fd is not a live handshake-complete IPC connection. */
+ * C uses poll selector ids. q ordinarily uses socket descriptors.
+ * Both directions return -1 for a missing or incomplete connection. */
 int64_t   ray_ipc_fd_of_handle(int64_t handle);
 int64_t   ray_ipc_handle_of_fd(int64_t fd);
 
@@ -198,7 +184,7 @@ int64_t   ray_ipc_conn_list(ray_ipc_conn_info_t* out, int64_t cap);
  * the next write. */
 int64_t   ray_ipc_conn_stamp(int64_t fd, bool drain);
 
-/* Identity of ONE connection by rayfall handle (selector id — what
+/* Identity of ONE connection by C handle (selector id — what
  * ray_ipc_current_handle returns), for the connection-context .z.u/.z.a.
  * Resolves during the handshake too, so `.z.u` is right inside `.z.pw`.
  * false = handle is not a live IPC connection in the active poll. */

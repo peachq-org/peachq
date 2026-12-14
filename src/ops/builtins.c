@@ -28,8 +28,6 @@
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "vec/vec.h"
-#include "lang/nfo.h"
-#include "lang/parse.h"
 #include "lang/cal.h"
 #include "core/pool.h"
 #include "core/runner.h"
@@ -1837,74 +1835,6 @@ ray_t* ray_read_file_fn(ray_t* path_obj) {
     ray_t* result = ray_str(data, rd);
     ray_release(buf);
     return result;
-}
-
-/* (load path) — read and evaluate a Rayfall script file via mmap */
-ray_t* ray_load_file_fn(ray_t* path_obj) {
-    if (path_obj->type != -RAY_STR) return ray_error("type", "load: path must be str, got %s", ray_type_name(path_obj->type));
-    const char* path = ray_str_ptr(path_obj);
-    if (!path) return ray_error("domain", "load: empty path");
-    size_t path_len = ray_str_len(path_obj);
-
-#if defined(RAY_OS_WINDOWS)
-    /* Windows: fall back to fread */
-    FILE* fp = fopen(path, "r");
-    if (!fp) return ray_error("io", NULL);
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (sz < 0) { fclose(fp); return ray_error("io", NULL); }
-    if (sz == 0) { fclose(fp); return ray_i64(0); }
-    char* buf = (char*)ray_alloc_raw((size_t)sz + 1);
-    if (!buf) { fclose(fp); return ray_error("oom", NULL); }
-    size_t rd = fread(buf, 1, (size_t)sz, fp);
-    fclose(fp);
-    buf[rd] = '\0';
-
-    ray_t* nfo = ray_nfo_create(path, path_len, buf, rd);
-    ray_t* parsed = ray_parse_with_nfo(buf, nfo);
-    if (RAY_IS_ERR(parsed)) { ray_release(nfo); ray_free_raw(buf); return parsed; }
-
-    ray_t* prev_nfo = ray_eval_get_nfo();
-    ray_eval_set_nfo(nfo);
-    ray_t* result = ray_eval(parsed);
-    ray_eval_set_nfo(prev_nfo);
-
-    ray_release(parsed);
-    ray_release(nfo);
-    ray_free_raw(buf);
-    return result;
-#else
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return ray_error("io", NULL);
-    struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size < 0) { close(fd); return ray_error("io", NULL); }
-    size_t sz = (size_t)st.st_size;
-    if (sz == 0) { close(fd); return ray_i64(0); }
-    char* map = (char*)mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return ray_error("io", NULL);
-    /* Copy to NUL-terminated buffer -- mmap region may not have a trailing NUL */
-    char* buf = (char*)ray_alloc_raw(sz + 1);
-    if (!buf) { munmap(map, sz); return ray_error("oom", NULL); }
-    memcpy(buf, map, sz);
-    buf[sz] = '\0';
-    munmap(map, sz);
-
-    ray_t* nfo = ray_nfo_create(path, path_len, buf, sz);
-    ray_t* parsed = ray_parse_with_nfo(buf, nfo);
-    if (RAY_IS_ERR(parsed)) { ray_release(nfo); ray_free_raw(buf); return parsed; }
-
-    ray_t* prev_nfo = ray_eval_get_nfo();
-    ray_eval_set_nfo(nfo);
-    ray_t* result = ray_eval(parsed);
-    ray_eval_set_nfo(prev_nfo);
-
-    ray_release(parsed);
-    ray_release(nfo);
-    ray_free_raw(buf);
-    return result;
-#endif
 }
 
 /* (write path content) — write string to a file */

@@ -5,8 +5,7 @@
  * in spirit (noun_pos sign disambiguation, the nve/te one-term-lookahead
  * split); only the value layer changed: every K becomes a ray_t*, and
  * refcounting is rayforce's retain/release (born rc=1, ray_list_append
- * retains, so each freshly-built child is released after append — the same
- * discipline as src/lang/parse.c:parse_list).
+ * retains, so each freshly-built child is released after append).
  *
  * AST shapes (a verb head is its embedded registry VALUE; only a non-verb name
  * stays a reference sym for eval to resolve):
@@ -490,7 +489,7 @@ static Tokens scan(const char *src) {
             /* A run of one-or-more `name symbols.  count == 1 -> the existing
              * -RAY_SYM literal atom (kdb -11h).  count > 1 -> a RAY_SYM vector
              * (kdb 11h), literal self-evaluating data (a vector is not a
-             * RAY_LIST, so ray_eval returns it as a value; no ATTR_QUOTED
+             * RAY_LIST, so q_eval returns it as a value; no ATTR_QUOTED
              * needed — that flag is only for -RAY_SYM name-refs).  The null
              * symbol ` is a zero-length name and is preserved (interned ""). */
             ray_t *first = NULL;   /* the sole atom when count == 1 */
@@ -2532,7 +2531,7 @@ static ray_t *parse_text(const char *src, ray_t **pos, int shift, int view) {
      * collapses to a C NULL in seq_of.  Return the value-null singleton
      * instead so callers get an explicit no-op sentinel: RAY_IS_NULL()
      * recognises it (the REPL prints nothing; qdoc matches empty output) and
-     * ray_eval() self-evaluates it, rather than every caller having to treat a
+     * q_eval() self-evaluates it, rather than every caller having to treat a
      * bare C NULL specially. */
     ray_t *prog = seq_of(e);
     return prog ? prog : RAY_NULL_OBJ;

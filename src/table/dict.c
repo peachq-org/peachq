@@ -547,12 +547,8 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
         vals = lst;
     }
 
-    /* Empty-target adoption: if the dict is empty its keys-vec type was
-     * defaulted at construction (e.g. RAY_I64 for `(dict [] [])` from an
-     * empty `[]` literal — parse.c:514) and may not match the incoming
-     * key atom's type.  Replace the placeholder keys vec with one of the
-     * correct type so the type-dispatch below succeeds.  Without this,
-     * `(concat (dict [] []) (dict [a b] [1 2]))` errors "type". */
+    /* An empty dict's placeholder key vector can have the wrong type.
+     * Adopt the incoming key type before dispatch. */
     if (keys->len == 0 && keys->type != -key_atom->type
         && !(keys->type == RAY_SYM && key_atom->type == -RAY_SYM)) {
         int8_t kt = (int8_t)-key_atom->type;

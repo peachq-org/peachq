@@ -25,7 +25,7 @@
 #include "qlang/ops/q_sys.h"      /* q_sys_err_trap_mode — the statement-seam policy; q_sys_prompt */
 #include "qlang/io/q_io.h"        /* q_io_read_slice — THE byte core a load reads through */
 #include "lang/env.h"             /* ray_fn_binary / ray_fn_vary — the .pq.c.console and .pq.c.timeoutRun natives */
-#include "lang/eval.h"            /* ray_eval_set_remote_value_fn, RAY_FN_NONE */
+#include "lang/eval.h"            /* RAY_FN_NONE */
 #include "lang/internal.h"        /* duration_unit_ns — a .pq.timeoutRun duration's unit */
 #include "mem/heap.h"             /* ray_heap_gc — the `\g 1` statement-end collect */
 #include "mem/sys.h"              /* ray_sys_alloc — a statement's C-string scratch */
@@ -969,13 +969,4 @@ ray_t* q_ctx_remote_call(ray_t* fn, ray_t* msg, int kind, char** trace, size_t* 
     q_dbg_statement_end(dbg_prev);
     q_env_ctx_set(saved_ctx);
     return r;                            /* an error propagates as the -128h answer */
-}
-
-/* docs/text-entry-law.md (target state; peachq may differ): IPC column; an IPC request's session.
- * A request with no .z.pg/.z.ps answers as handle 0, ONE `value` of the message (owner 2026-10-03): basics/ipc.md's
- * `h"fn:{2+x}"` answers nothing because `value` does. */
-static ray_t* remote_value(ray_t* msg) { return q_ctx_remote_call(NULL, msg, Q_CTX_SYNC, NULL, NULL); }
-
-void q_ctx_install_remote_hooks(void) {
-    ray_eval_set_remote_value_fn(remote_value);
 }

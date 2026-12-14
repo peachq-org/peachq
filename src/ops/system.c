@@ -23,34 +23,16 @@
 
 #include "lang/internal.h"
 #include "lang/env.h"
-#include "lang/eval.h"  /* LAMBDA_PARAMS */
-#include "lang/parse.h"
+#include "lang/eval.h"
 #include "ops/ops.h"    /* ray_is_lazy, ray_lazy_materialize */
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "core/ipc.h"
-#include "core/poll.h"
 #include "core/rand.h"  /* ray_rand_u64 — the guid bits */
-#include "core/timer.h"
-
-/* Forward decls: keep this TU decoupled from core/runtime.h — only
- * the opaque accessors are needed. */
-void* ray_runtime_get_poll(void);
-void  ray_runtime_set_sys_args(void* dict);
-void* ray_runtime_get_sys_args(void);
-#include <time.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(RAY_OS_WINDOWS)
-#include <unistd.h>
-#else
-#include <io.h>          /* access */
-#ifndef F_OK
-#define F_OK 0
-#endif
-#endif
+#include <dirent.h>
 
 /* ══════════════════════════════════════════
  * Storage
@@ -66,43 +48,6 @@ static const char* str_to_cpath(ray_t* s, char* buf, size_t bufsz) {
     memcpy(buf, p, len);
     buf[len] = '\0';
     return buf;
-}
-
-/* stat/dirent used by the .fs.* filesystem metadata builtins below. */
-#include <sys/stat.h>
-#include <dirent.h>
-
-/* ══════════════════════════════════════════
- * Filesystem metadata: .fs.size / .fs.list
- *
- * Issue #36 asked for size + existence + listing primitives.  We
- * keep just two — `.fs.size` and `.fs.list` — because every other
- * predicate (exists, is-file, is-dir) is reachable via try-on-error
- * against these.  Both errors are flagged "io" so a user wrapping the
- * call in `try` can distinguish missing / wrong-kind from a domain
- * mistake without introspecting the message.
- * ══════════════════════════════════════════ */
-
-/* (.fs.size "path") → i64 file size in bytes.  Errors with "io"
- * when the path doesn't exist or names a directory — `try` it if
- * the caller wants those treated as "not a file" rather than a
- * hard error. */
-ray_t* ray_fs_size_fn(ray_t* x) {
-    if (!ray_is_atom(x) || x->type != -RAY_STR)
-        return ray_error("type", ".fs.size expects a string path");
-    char path[1024];
-    /* x is already a STR atom here; str_to_cpath fails only when the path
-     * is empty or exceeds the buffer — a domain/range issue, not a type
-     * mismatch (old code: "type" → "domain"). */
-    if (!str_to_cpath(x, path, sizeof(path)))
-        return ray_error("domain", ".fs.size path is empty or too long, got %lld bytes", (long long)ray_str_len(x));
-
-    struct stat st;
-    if (stat(path, &st) != 0)
-        return ray_error("io", "%s: %s", path, strerror(errno));
-    if (S_ISDIR(st.st_mode))
-        return ray_error("io", "%s: is a directory", path);
-    return ray_i64((int64_t)st.st_size);
 }
 
 /* qsort comparator for sorting directory entries by name.  Filesystem
@@ -217,25 +162,13 @@ ray_t* ray_guid_fn(ray_t* n_arg) {
 }
 
 /* ══════════════════════════════════════════
- * Eval, parse, print, system, env builtins
+ * Eval, metadata and environment builtins
  * ══════════════════════════════════════════ */
 
 /* (eval expr) -- evaluate a parsed expression */
 ray_t* ray_eval_builtin_fn(ray_t* x) {
     return ray_eval(x);
 }
-
-/* (parse str) -- parse a string into an AST */
-ray_t* ray_parse_builtin_fn(ray_t* x) {
-    if (x->type != -RAY_STR) return ray_error("type", "parse expects a string");
-    const char* src = ray_str_ptr(x);
-    if (!src) return ray_error("domain", "parse: empty or invalid source string");
-    ray_t* parsed = ray_parse(src);
-    return parsed ? parsed : ray_error("parse", NULL);
-}
-
-/* (print val) -- print without newline, return the value */
-/* print moved to builtins.c alongside println/show */
 
 /* (meta x) -- return metadata about an object as a dict */
 ray_t* ray_meta_fn(ray_t* x) {
@@ -275,19 +208,6 @@ ray_t* ray_meta_fn(ray_t* x) {
     }
 
     return ray_dict_new(keys, vals);
-}
-
-/* (.sys.gc) -- no-op garbage collection trigger, return 0.  Variadic
- * so the call site can be (.sys.gc) without the dummy-arg ceremony. */
-ray_t* ray_gc_fn(ray_t** args, int64_t n) { (void)args; (void)n; return ray_i64(0); }
-
-/* (system cmd) -- run shell command, return exit code */
-ray_t* ray_system_fn(ray_t* x) {
-    if (x->type != -RAY_STR) return ray_error("type", "system expects a string");
-    const char* cmd = ray_str_ptr(x);
-    if (!cmd) return ray_error("domain", ".sys.exec: empty or invalid command string");
-    int rc = system(cmd);
-    return make_i64(rc);
 }
 
 /* (getenv name) -- get environment variable */
@@ -333,15 +253,14 @@ ray_t* ray_setenv_fn(ray_t* name, ray_t* val) {
 }
 
 /* ══════════════════════════════════════════
- * Quote, return, args, rc, diverse, get, remove,
- * timer, env, internals, memstat, sysinfo
+ * Quote, return, rc, diverse, get, remove, env
  * ══════════════════════════════════════════ */
 
 /* (quote expr) -- special form, returns argument unevaluated.
  * A bare-name symbol argument becomes a LITERAL symbol (≡ the tick form
  * 'x): return a flag-set COPY — args[0] is the shared unevaluated AST
  * node, re-evaluated in loops / reused lambda bodies, so never mutate it
- * in place.  ray_sym() freshly allocates (mirrors parse.c's tick path),
+ * in place.  ray_sym() freshly allocates,
  * so setting ATTR_QUOTED on the copy is safe.  Already-literal symbols
  * and all non-symbol values pass through unchanged. */
 ray_t* ray_quote_fn(ray_t** args, int64_t n) {
@@ -357,11 +276,7 @@ ray_t* ray_quote_fn(ray_t** args, int64_t n) {
     return a;
 }
 
-/* (return) | (return x) — early exit from enclosing compiled lambda.
- * Outside a compiled lambda (e.g. value position: (map return xs), or
- * REPL top-level) this collapses to: identity for one arg, null for
- * zero, domain error otherwise. The early-exit semantics are emitted
- * by the bytecode compiler — see compile.c. */
+/* Identity for one argument and null for zero. */
 ray_t* ray_return_fn(ray_t** args, int64_t n) {
     if (n == 0) return RAY_NULL_OBJ;
     if (n == 1) { ray_retain(args[0]); return args[0]; }
@@ -408,54 +323,6 @@ ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
     return ray_dict_remove(dict, key);
 }
 
-/* (.time.now) -- current monotonic time in milliseconds */
-ray_t* ray_time_now_fn(ray_t** args, int64_t n) {
-    (void)args;
-    if (n != 0) return ray_error("domain", ".time.now takes no arguments");
-    return make_i64(ray_time_now_ms());
-}
-
-/* (.time.timer.set ms num fn) -- schedule fn to fire every ms; returns id */
-ray_t* ray_time_timer_set_fn(ray_t** args, int64_t n) {
-    if (n != 3)
-        return ray_error("domain", ".time.timer.set expects 3 arguments");
-    if (args[0]->type != -RAY_I64) return ray_error("type", "ms must be i64");
-    if (args[1]->type != -RAY_I64) return ray_error("type", "num must be i64");
-    if (args[2]->type != RAY_LAMBDA)
-        return ray_error("type", "fn must be a lambda");
-
-    int64_t ms  = args[0]->i64;
-    int64_t num = args[1]->i64;
-    if (ms  < 0) return ray_error("domain", "ms must be non-negative");
-    if (num < 0) return ray_error("domain", "num must be non-negative");
-
-    /* Check lambda arity: declared params list must have exactly 1 element. */
-    ray_t* params = LAMBDA_PARAMS(args[2]);
-    if (!params || ray_len(params) != 1)
-        return ray_error("domain", "fn must accept exactly 1 argument");
-
-    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-    if (!poll) return ray_error("domain", "no poll loop active");
-
-    if (!poll->timers) {
-        poll->timers = ray_timers_create(16);
-        if (!poll->timers) return ray_error("oom", NULL);
-    }
-
-    int64_t id = ray_timers_add((ray_timers_t*)poll->timers, ms, num, args[2]);
-    if (id < 0) return ray_error("oom", NULL);
-    return make_i64(id);
-}
-
-/* (.time.timer.del id) -- cancel a timer; returns null */
-ray_t* ray_time_timer_del_fn(ray_t* id) {
-    if (!id || id->type != -RAY_I64) return ray_error("type", "id must be i64");
-    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-    if (!poll || !poll->timers) return RAY_NULL_OBJ;
-    ray_timers_del((ray_timers_t*)poll->timers, id->i64);
-    return RAY_NULL_OBJ;
-}
-
 /* (env) -- return dict of all global environment bindings */
 ray_t* ray_env_fn(ray_t* x) {
     (void)x;
@@ -477,224 +344,9 @@ ray_t* ray_env_fn(ray_t* x) {
     return ray_dict_new(keys, vals);
 }
 
-/* (.sys.build) -- return dict with internal build information */
-ray_t* ray_internals_fn(ray_t** args, int64_t n) {
-    (void)args; (void)n;
-    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 2);
-    if (RAY_IS_ERR(keys)) return keys;
-    ray_t* vals = ray_list_new(2);
-    if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
-
-    int64_t ver_sym = ray_sym_intern("version", 7);
-    keys = ray_vec_append(keys, &ver_sym);
-#ifdef RAYFORCE_VERSION
-    ray_t* v1 = ray_str(RAYFORCE_VERSION, strlen(RAYFORCE_VERSION));
-#else
-    ray_t* v1 = ray_str("unknown", 7);
-#endif
-    vals = ray_list_append(vals, v1); ray_release(v1);
-
-    int64_t date_sym = ray_sym_intern("build-date", 10);
-    keys = ray_vec_append(keys, &date_sym);
-#ifdef RAYFORCE_BUILD_DATE
-    ray_t* v2 = ray_str(RAYFORCE_BUILD_DATE, strlen(RAYFORCE_BUILD_DATE));
-#else
-    ray_t* v2 = ray_str("unknown", 7);
-#endif
-    vals = ray_list_append(vals, v2); ray_release(v2);
-
-    return ray_dict_new(keys, vals);
-}
-
-/* (.sys.mem) -- return dict with memory allocator statistics */
-ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
-    (void)args; (void)n;
-    ray_mem_stats_t st;
-    ray_mem_stats(&st);
-
-    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 5);
-    if (RAY_IS_ERR(keys)) return keys;
-    ray_t* vals = ray_list_new(5);
-    if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
-
-    struct { const char* name; size_t nlen; int64_t v; } rows[] = {
-        { "alloc-count",     11, (int64_t)st.alloc_count     },
-        { "bytes-allocated", 15, (int64_t)st.bytes_allocated },
-        { "peak-bytes",      10, (int64_t)st.peak_bytes      },
-        { "slab-hits",        9, (int64_t)st.slab_hits       },
-        { "sys-current",     11, (int64_t)st.sys_current     },
-    };
-    for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); i++) {
-        int64_t s = ray_sym_intern(rows[i].name, rows[i].nlen);
-        keys = ray_vec_append(keys, &s);
-        ray_t* v = make_i64(rows[i].v);
-        vals = ray_list_append(vals, v); ray_release(v);
-    }
-
-    return ray_dict_new(keys, vals);
-}
-
-ray_t* ray_sysinfo_fn(ray_t** args, int64_t n) {
-    (void)args; (void)n;
-    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 3);
-    if (RAY_IS_ERR(keys)) return keys;
-    ray_t* vals = ray_list_new(3);
-    if (RAY_IS_ERR(vals)) { ray_release(keys); return vals; }
-
-#if !defined(RAY_OS_WINDOWS)
-    int64_t s1 = ray_sym_intern("cores", 5);
-    keys = ray_vec_append(keys, &s1);
-    ray_t* v1 = make_i64(sysconf(_SC_NPROCESSORS_ONLN));
-    vals = ray_list_append(vals, v1); ray_release(v1);
-
-    int64_t s2 = ray_sym_intern("page-size", 9);
-    keys = ray_vec_append(keys, &s2);
-    ray_t* v2 = make_i64(sysconf(_SC_PAGESIZE));
-    vals = ray_list_append(vals, v2); ray_release(v2);
-
-    int64_t s3 = ray_sym_intern("total-mem", 9);
-    keys = ray_vec_append(keys, &s3);
-    ray_t* v3 = make_i64(ray_phys_mem());
-    vals = ray_list_append(vals, v3); ray_release(v3);
-#else
-    int64_t s1 = ray_sym_intern("cores", 5);
-    keys = ray_vec_append(keys, &s1);
-    ray_t* v1 = make_i64(1);
-    vals = ray_list_append(vals, v1); ray_release(v1);
-#endif
-
-    return ray_dict_new(keys, vals);
-}
-
-/* Parse argv into the .sys.args dict.  Recognized launcher flags become
- * typed top-level entries (i64 / bool / str); everything after `--` becomes
- * a str->str `user` subdict via `-k v` / `--k v` pairing.  Auth passwords
- * (-u/-U) are intentionally NOT exposed. */
-ray_t* ray_build_sys_args(int argc, char** argv) {
-    const char* file = "";
-    const char* log  = "";
-    int64_t port = 0, cores = 0;
-    bool timeit = false, interactive = false;
-    int user_start = -1;
-
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0) { user_start = i + 1; break; }
-        else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--interactive") == 0)
-            interactive = true;
-        else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) && i + 1 < argc)
-            port = (int64_t)atoll(argv[++i]);
-        else if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--cores") == 0) && i + 1 < argc) {
-            long long v = atoll(argv[++i]); if (v < 0) v = 0; cores = (int64_t)v;
-        }
-        else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--timeit") == 0) && i + 1 < argc)
-            timeit = (atoll(argv[++i]) != 0);
-        else if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) && i + 1 < argc)
-            file = argv[++i];
-        else if (strcmp(argv[i], "-u") == 0 && i + 1 < argc) i++;   /* skip secret */
-        else if (strcmp(argv[i], "-U") == 0 && i + 1 < argc) i++;   /* skip secret */
-        else if ((strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "-L") == 0) && i + 1 < argc)
-            log = argv[++i];
-        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { /* ignore */ }
-        else file = argv[i];
-    }
-
-    /* user subdict (built by upsert so dup keys collapse, last wins) */
-    ray_t* uk = ray_sym_vec_new(RAY_SYM_W64, 0);
-    ray_t* uv = ray_list_new(0);
-    ray_t* user = ray_dict_new(uk, uv);
-    if (user_start >= 0) {
-        for (int i = user_start; i < argc; ) {
-            const char* tok = argv[i];
-            if (tok[0] == '-') {
-                const char* name = tok; while (*name == '-') name++;
-                if (*name == '\0') { i++; continue; }   /* lone - / -- */
-                const char* value = "";
-                if (i + 1 < argc && argv[i + 1][0] != '-') { value = argv[i + 1]; i += 2; }
-                else i += 1;
-                ray_t* ka = ray_sym(ray_sym_intern(name, strlen(name)));
-                ray_t* va = ray_str(value, strlen(value));
-                ray_t* nu = ray_dict_upsert(user, ka, va);
-                ray_release(ka); ray_release(va);
-                if (RAY_IS_ERR(nu)) {
-                    ray_release(nu);                              /* drop the error obj */
-                    user = ray_dict_new(ray_sym_vec_new(RAY_SYM_W64, 0), ray_list_new(0));
-                    break;                                        /* `user` already freed by upsert */
-                }
-                user = nu;
-            } else {
-                i++;   /* bare value with no key — ignore */
-            }
-        }
-    }
-
-    /* top-level dict: 7 entries (file, port, cores, timeit, interactive, log, user) */
-    ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 7);
-    ray_t* vals = ray_list_new(7);
-
-    int64_t k;
-    ray_t* v;
-    k = ray_sym_intern("file", 4);        keys = ray_vec_append(keys, &k);
-    v = ray_str(file, strlen(file));      vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("port", 4);        keys = ray_vec_append(keys, &k);
-    v = ray_i64(port);                    vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("cores", 5);       keys = ray_vec_append(keys, &k);
-    v = ray_i64(cores);                   vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("timeit", 6);      keys = ray_vec_append(keys, &k);
-    v = ray_bool(timeit);                 vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("interactive", 11);keys = ray_vec_append(keys, &k);
-    v = ray_bool(interactive);            vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("log", 3);         keys = ray_vec_append(keys, &k);
-    v = ray_str(log, strlen(log));        vals = ray_list_append(vals, v); ray_release(v);
-    k = ray_sym_intern("user", 4);        keys = ray_vec_append(keys, &k);
-    vals = ray_list_append(vals, user);   ray_release(user);
-
-    return ray_dict_new(keys, vals);
-}
-
-/* (.sys.args) -- return the application-arguments dict (empty if unset) */
-ray_t* ray_sys_args_fn(ray_t** args, int64_t n) {
-    (void)args;
-    if (n != 0) return ray_error("domain", ".sys.args takes no arguments");
-    ray_t* d = (ray_t*)ray_runtime_get_sys_args();
-    if (d) { ray_retain(d); return d; }
-    return ray_dict_new(ray_sym_vec_new(RAY_SYM_W64, 0), ray_list_new(0));
-}
-
 /* ══════════════════════════════════════════
  * IPC builtins
  * ══════════════════════════════════════════ */
-
-/* (hopen "host:port[:user[:password]]" [timeout-ms]) → i64 handle.
- * The optional second argument bounds the TCP connect and handshake in
- * milliseconds; omitted leaves the default budget. */
-ray_t* ray_hopen_fn(ray_t** args, int64_t n) {
-    if (n < 1 || n > 2)
-        return ray_error("rank", ".ipc.open expects 1 or 2 arguments: \"host:port[:user[:password]]\" [timeout-ms]");
-
-    ray_t* x = args[0];
-    if (!ray_is_atom(x) || x->type != -RAY_STR)
-        return ray_error("type", ".ipc.open expects a string \"host:port[:user[:password]]\", got %s", ray_type_name(x->type));
-
-    /* Optional connect timeout in milliseconds (0 = use default). */
-    int timeout_ms = 0;
-    if (n == 2) {
-        ray_t* t = args[1];
-        if (!ray_is_atom(t) || (t->type != -RAY_I64 && t->type != -RAY_I32))
-            return ray_error("type", ".ipc.open timeout must be an integer (milliseconds), got %s", ray_type_name(t->type));
-        int64_t tv = (t->type == -RAY_I64) ? t->i64 : t->i32;
-        if (tv < 0) return ray_error("domain", ".ipc.open timeout must be >= 0, got %lld", (long long)tv);
-        timeout_ms = (tv > INT_MAX) ? INT_MAX : (int)tv;
-    }
-
-    int64_t h = ray_ipc_connect_desc(ray_str_ptr(x), ray_str_len(x), timeout_ms);
-    if (h == -7) return ray_error("domain", ".ipc.open expects \"host:port[:user[:password]]\" with a port in 1..65535");
-    if (h == -3) return ray_error("access", "authentication failed");
-    if (h == -5) return ray_error("io", "connection timed out");
-    if (h == -6) return ray_error("io", "host not found");
-    if (h < 0) return ray_error("io", "connection refused");
-
-    return make_i64(h);
-}
 
 /* (hclose handle) → null */
 ray_t* ray_hclose_fn(ray_t* x) {
@@ -725,13 +377,4 @@ ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (rc != RAY_OK)
         return ray_error(ray_err_code_str(rc), "ipc async send failed");
     return RAY_NULL_OBJ;
-}
-
-/* (.ipc.handle) → i64 current connection handle inside any `.z.p*`
- * hook, or -1 outside any hook.  Registered variadic so both
- * `(.ipc.handle)` (no args) and `(.ipc.handle 0)` (one arg, ignored)
- * work — matches the convention of `.sys.gc` / `.sys.info`. */
-ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n) {
-    (void)args; (void)n;
-    return make_i64(ray_ipc_current_handle());
 }

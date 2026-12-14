@@ -25,7 +25,7 @@
 #include "lang/internal.h"
 #include "ops/temporal.h"
 #include "lang/format.h"  /* ray_type_name (error context) */
-#include <string.h>       /* strlen/memcmp — accessor-roster spelling match */
+#include <string.h>       /* memcmp — temporal field names */
 #include <time.h>
 
 /* ============================================================================
@@ -112,9 +112,6 @@ static inline int64_t rte_to_us(int8_t type, int64_t raw) {
     int64_t q = raw / 1000LL, r = raw % 1000LL;
     return r < 0 ? q - 1 : q;
 }
-
-/* Inverse of rte_to_us for TIMESTAMP output paths (truncate). */
-static inline int64_t rte_us_to_ts_raw(int64_t us) { return us * 1000LL; }
 
 ray_t* ray_temporal_extract(ray_t* input, int field) {
     if (!input || RAY_IS_ERR(input)) return input;
@@ -236,32 +233,6 @@ ray_t* ray_extract_dd_fn(ray_t* x)     { return ray_temporal_extract(x, RAY_EXTR
 ray_t* ray_extract_dow_fn(ray_t* x)    { return ray_temporal_extract(x, RAY_EXTRACT_DOW); }
 ray_t* ray_extract_doy_fn(ray_t* x)    { return ray_temporal_extract(x, RAY_EXTRACT_DOY); }
 
-/* Dotted-segment sym → the unary accessor kernel (the extract wrappers
- * above plus the date/time clocks); NULL when the segment is not an
- * accessor.  THE spelling roster for dotted-walk resolvers. */
-ray_t* (*ray_temporal_accessor(int64_t sym_id))(ray_t*) {
-    static const struct { const char* nm; ray_t* (*fn)(ray_t*); } ACC[] = {
-        { "ss", ray_extract_ss_fn },   { "hh", ray_extract_hh_fn },
-        { "minute", ray_extract_minute_fn }, { "yyyy", ray_extract_yyyy_fn },
-        { "mm", ray_extract_mm_fn },   { "dd", ray_extract_dd_fn },
-        { "dow", ray_extract_dow_fn }, { "doy", ray_extract_doy_fn },
-        { "date", ray_date_clock_fn }, { "time", ray_time_clock_fn },
-    };
-    ray_t* s = ray_sym_str(sym_id);
-    if (!s) return NULL;
-    const char* p = ray_str_ptr(s);
-    size_t n = ray_str_len(s);
-    ray_t* (*fn)(ray_t*) = NULL;
-    for (size_t i = 0; p && i < sizeof ACC / sizeof *ACC; i++) {
-        if (strlen(ACC[i].nm) == n && memcmp(ACC[i].nm, p, n) == 0) {
-            fn = ACC[i].fn;
-            break;
-        }
-    }
-    ray_release(s);
-    return fn;
-}
-
 int ray_temporal_trunc_from_sym(int64_t sym_id) {
     ray_t* s = ray_sym_str(sym_id);
     if (!s) return -1;
@@ -279,87 +250,6 @@ int ray_temporal_trunc_from_sym(int64_t sym_id) {
      * DATE_TRUNC_INNER MINUTE case remains unreachable; covering it
      * would need a distinct trunc syntax (e.g. (trunc 'minute ts)). */
     return -1;
-}
-
-ray_t* ray_temporal_truncate(ray_t* input, int kind) {
-    if (!input || RAY_IS_ERR(input)) return input;
-
-    /* Atom input — produce a RAY_TIMESTAMP atom.  Null input → 0Np. */
-    if (input->type < 0) {
-        int8_t t = input->type;
-        if (t != -RAY_DATE && t != -RAY_TIME && t != -RAY_TIMESTAMP)
-            return ray_error("type", "truncate: expected date/time/timestamp, got %s", ray_type_name(t));
-        if (RAY_ATOM_IS_NULL(input)) return ray_typed_null(-RAY_TIMESTAMP);
-        int64_t us = rte_to_us(t, input->i64);
-        int64_t bucket = (kind == RAY_EXTRACT_DAY)
-            ? RTE_USEC_PER_DAY
-            : RTE_USEC_PER_SEC;
-        int64_t r = us % bucket;
-        int64_t out_us = us - r - (r < 0 ? bucket : 0);
-        return ray_timestamp(rte_us_to_ts_raw(out_us));
-    }
-
-    /* Vector input. */
-    int8_t t = input->type;
-    if (t != RAY_DATE && t != RAY_TIME && t != RAY_TIMESTAMP)
-        return ray_error("type", "truncate: expected date/time/timestamp, got %s", ray_type_name(t));
-
-    int64_t len = input->len;
-    ray_t* result = ray_vec_new(RAY_TIMESTAMP, len);
-    if (!result || RAY_IS_ERR(result)) return result;
-    result->len = len;
-    int64_t* out = (int64_t*)ray_data(result);
-
-    /* Slice-aware HAS_NULLS check: slices don't carry HAS_NULLS on
-     * themselves, so inspect the parent when input is a slice. */
-    bool src_has_nulls =
-        (input->attrs & RAY_ATTR_HAS_NULLS) ||
-        ((input->attrs & RAY_ATTR_SLICE) && input->slice_parent &&
-         (input->slice_parent->attrs & RAY_ATTR_HAS_NULLS));
-    const char* base = (const char*)ray_data(input);
-    int64_t bucket = (kind == RAY_EXTRACT_DAY)
-        ? RTE_USEC_PER_DAY
-        : RTE_USEC_PER_SEC;
-
-    /* Hoist src_has_nulls and type dispatch outside the loop. */
-    if (t == RAY_DATE || t == RAY_TIME) {
-        const int32_t* d32 = (const int32_t*)base;
-        if (src_has_nulls) {
-            for (int64_t i = 0; i < len; i++) {
-                if (ray_vec_is_null(input, i)) {
-                    out[i] = NULL_I64; ray_vec_set_null(result, i, true); continue;
-                }
-                int64_t us = rte_to_us(t, (int64_t)d32[i]);
-                int64_t r = us % bucket;
-                out[i] = rte_us_to_ts_raw(us - r - (r < 0 ? bucket : 0));
-            }
-        } else {
-            for (int64_t i = 0; i < len; i++) {
-                int64_t us = rte_to_us(t, (int64_t)d32[i]);
-                int64_t r = us % bucket;
-                out[i] = rte_us_to_ts_raw(us - r - (r < 0 ? bucket : 0));
-            }
-        }
-    } else {
-        const int64_t* d64 = (const int64_t*)base;
-        if (src_has_nulls) {
-            for (int64_t i = 0; i < len; i++) {
-                if (ray_vec_is_null(input, i)) {
-                    out[i] = NULL_I64; ray_vec_set_null(result, i, true); continue;
-                }
-                int64_t us = rte_to_us(t, d64[i]);
-                int64_t r = us % bucket;
-                out[i] = rte_us_to_ts_raw(us - r - (r < 0 ? bucket : 0));
-            }
-        } else {
-            for (int64_t i = 0; i < len; i++) {
-                int64_t us = rte_to_us(t, d64[i]);
-                int64_t r = us % bucket;
-                out[i] = rte_us_to_ts_raw(us - r - (r < 0 ? bucket : 0));
-            }
-        }
-    }
-    return result;
 }
 
 /* ============================================================================

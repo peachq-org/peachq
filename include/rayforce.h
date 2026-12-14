@@ -711,22 +711,7 @@ ray_t*  ray_dict_get(ray_t* d, ray_t* key_atom);         /* owned, NULL if missi
 ray_t*  ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val); /* COW; consumes d */
 ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes d */
 
-/* ===== Runtime + Rayfall Eval API =====
- *
- * Embedders build a runtime, then evaluate Rayfall source strings against
- * the global env.
- *
- * Tables and other ray_t* values can be exposed to Rayfall by interning
- * a symbol name and binding via ray_env_set, then queried with
- * ray_eval_str:
- *
- *   ray_runtime_t* rt = ray_runtime_create(0, NULL);
- *   int64_t name_id = ray_sym_intern("t", 1);
- *   ray_env_set(name_id, my_table);            // rayforce retains
- *   ray_t* result = ray_eval_str("select count from t");
- *   if (RAY_IS_ERR(result)) { ... } else { ...; ray_release(result); }
- *   ray_runtime_destroy(rt);
- *
+/* ===== Runtime and query API =====
  * Single-runtime: only one ray_runtime_t may be live at a time in the
  * same process. Creating a second without destroying the first is
  * undefined.  Symbols, env, and builtins are process-global; the
@@ -734,21 +719,14 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
 
 typedef struct ray_runtime_s ray_runtime_t;
 
-/* Create a runtime with an empty symbol table. argc/argv are forwarded
- * so embedders can hand off CLI flags; pass 0/NULL when not applicable. */
+/* The engine runtime accepts 0/NULL for the unused argc/argv parameters. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
 
 /* Tear down the runtime: lang state, env, VMs, heap.  Always pair with
  * exactly one ray_runtime_create* call. */
 void ray_runtime_destroy(ray_runtime_t* rt);
 
-/* Parse and evaluate a Rayfall source string against the global env.
- * Returns NULL for void / null results, an error ray_t* on failure
- * (test with RAY_IS_ERR and inspect with ray_err_code), or the result
- * value otherwise.  Caller owns the returned reference; release with
- * ray_release. */
-ray_t* ray_eval_str(const char* source);
-
+/* The query API accepts engine expression trees. */
 ray_t* ray_select(ray_t** args, int64_t n);
 ray_t* ray_update(ray_t** args, int64_t n);
 ray_t* ray_insert(ray_t** args, int64_t n);

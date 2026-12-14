@@ -25,8 +25,6 @@
 #include "core/runtime.h"
 #include "lang/internal.h"
 #include "lang/env.h"
-#include "lang/nfo.h"
-#include "lang/parse.h"
 #include "core/types.h"
 #include "ops/ops.h"
 #include "ops/temporal.h"
@@ -71,12 +69,7 @@ static void affine_sum_cache_clear(void) {
     affine_sum_cache_n = 0;
 }
 
-/* Eval-context nfo (source locations) and the error trace (list of
- * [span_i64, filename, fn_name, source] frames) live on the per-thread
- * VM — __VM->nfo / __VM->trace — so they survive across bytecode
- * invocations and stay one-per-thread, per the runtime/VM state model. */
-
-/* Interrupt flag — set by REPL signal handler, checked by eval/VM loops */
+/* Shared interrupt flag checked by the engine and q. */
 static volatile sig_atomic_t g_eval_interrupted = 0;
 
 void ray_request_interrupt(void)      { g_eval_interrupted = 1; }
@@ -87,45 +80,6 @@ bool ray_interrupted(void)            { return g_eval_interrupted != 0; }
 void ray_eval_request_interrupt(void) { ray_request_interrupt(); }
 void ray_eval_clear_interrupt(void)   { ray_clear_interrupt(); }
 int  ray_eval_is_interrupted(void)    { return ray_interrupted(); }
-
-/* peachq noun-head apply hook — see eval.h.  NULL = historic behaviour. */
-static ray_apply_hook_t g_apply_hook = NULL;
-void ray_eval_set_apply_hook(ray_apply_hook_t hook) { g_apply_hook = hook; }
-
-/* peachq remote request `value` — see eval.h.  NULL = no q runtime. */
-static ray_remote_value_fn_t g_remote_value_fn = NULL;
-void ray_eval_set_remote_value_fn(ray_remote_value_fn_t fn) { g_remote_value_fn = fn; }
-
-/* peachq eval-time computed-name resolver (`.z.*`) — see eval.h.  Consulted at
- * every name-LOAD miss, before raising `'name`.  NULL = historic behaviour. */
-static ray_name_hook_t g_name_hook = NULL;
-void ray_eval_set_name_hook(ray_name_hook_t hook) { g_name_hook = hook; }
-
-/* string-C3 dialect probe: true iff the q runtime installed its remote hook —
- * IPC hands hook text as char vectors then, legacy strings otherwise. */
-bool ray_eval_remote_value_installed(void) { return g_remote_value_fn != NULL; }
-
-ray_t* ray_eval_remote_value(ray_t* msg) {
-    if (g_remote_value_fn) return g_remote_value_fn(msg);
-    if (msg->type != -RAY_STR) return ray_error("nyi", "IPC request must be a q source string");
-    size_t len = ray_str_len(msg);
-    if (len == 0) return RAY_NULL_OBJ;
-    char* tmp = (char*)ray_sys_alloc(len + 1);
-    if (!tmp) return ray_error("oom", "remote eval: out of memory");
-    memcpy(tmp, ray_str_ptr(msg), len);
-    tmp[len] = '\0';
-    ray_t* r = ray_eval_str(tmp);
-    ray_sys_free(tmp);
-    return r;
-}
-
-ray_t* ray_eval_get_nfo(void) { return __VM ? __VM->nfo : NULL; }
-void   ray_eval_set_nfo(ray_t* nfo) { if (__VM) __VM->nfo = nfo; }
-
-ray_t* ray_get_error_trace(void) { return __VM ? __VM->trace : NULL; }
-void   ray_clear_error_trace(void) {
-    if (__VM && __VM->trace) { ray_release(__VM->trace); __VM->trace = NULL; }
-}
 
 /* ══════════════════════════════════════════
  * Restricted-mode check
@@ -290,7 +244,7 @@ static ray_t* try_sum_affine_expr(ray_t* expr, int* handled) {
 
 /* The pending (raise x) value lives on the per-thread VM
  * (__VM->raise_val) — it must survive the unwind across any number of
- * bytecode invocations on this thread's stack. */
+ * nested evaluations on this thread's stack. */
 
 /* (raise value) — raise an error with the given value */
 ray_t* ray_raise_fn(ray_t* val) {
@@ -499,7 +453,7 @@ ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, 
     if (left_coll && right_coll) {
         /* Both operands are vectors: lengths MUST match.  Silently
          * truncating to the shorter (the prior behaviour) hid a real
-         * error and diverged from the compiled/VM path, which already
+         * error and diverged from the DAG path, which already
          * rejects the mismatch (src/ops/expr.c).  A 1-element vector
          * does NOT broadcast (only a true atom does — see the
          * !left_coll/!right_coll branch). */
@@ -933,12 +887,6 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
         ray_t* args[1] = { arg };
         return call_lambda(fn, args, 1);
     }
-    /* peachq: noun-head apply hook (third site — the OP_CALL1 fast path). */
-    if (g_apply_hook) {
-        ray_t* args[1] = { arg };
-        ray_t* r = g_apply_hook(fn, args, 1);
-        if (r) return r;
-    }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
 }
 
@@ -984,12 +932,6 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         /* Partial application not supported, just call with first arg */
         ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
         return f(a);
-    }
-    /* peachq: noun-head apply hook (the OP_CALL2 fast path). */
-    if (g_apply_hook) {
-        ray_t* args[2] = { a, b };
-        ray_t* r = g_apply_hook(fn, args, 2);
-        if (r) return r;
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
 }
@@ -1266,7 +1208,7 @@ ray_t* ray_value_fn(ray_t* x) {
 /* ray_lang_print, fmt_interpolate, ray_println_fn, ray_show_fn, ray_format_fn,
  * ray_resolve_fn, ray_timeit_fn, ray_exit_fn,
  * cast_match, ray_cast_fn, ray_type_fn,
- * ray_read_file_fn, ray_load_file_fn, ray_write_file_fn
+ * ray_read_file_fn, ray_write_file_fn
  * moved to ops/builtins.c */
 
 /* ══════════════════════════════════════════
@@ -1353,18 +1295,10 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     /* args[0] = param vector (list of name symbols), args[1..n-1] = body exprs */
     ray_t* params_list = args[0];
 
-    /* Reject lambda parameters named under the reserved `.` namespace.
-     * Even though the bytecode VM resolves them to slot indices rather
-     * than env entries, a user-defined fn with `.sys.gc` as a parameter
-     * would silently override the builtin inside the body via the
-     * compile-time name→slot map — that counts as shadowing and is
-     * disallowed for the same reason `(let .sys.gc ...)` is.  Lambda
-     * param lists are SYM *vectors* (not RAY_LISTs): `[a b c]` of all
-     * syms is stored as a flat i64 sym-id array. */
     if (params_list) {
         int64_t nparams = ray_len(params_list);
         if (params_list->type == RAY_SYM) {
-            /* name-ids: stays global — param lists are parser-built
+            /* Parameter lists are
              * runtime SYM vecs of BINDING names, not data cells. */
             int64_t* ids = (int64_t*)ray_data(params_list);
             for (int64_t i = 0; i < nparams; i++)
@@ -1384,10 +1318,7 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
         }
     }
 
-    /* Create lambda object with space for 7 slots:
-     * [0] params, [1] body, [2] bytecode, [3] constants, [4] n_locals,
-     * [5] nfo (source location), [6] dbg (debug metadata) */
-    ray_t* lambda = ray_alloc(7 * sizeof(ray_t*));
+    ray_t* lambda = ray_alloc(2 * sizeof(ray_t*));
     if (!lambda) return ray_error("oom", NULL);
     lambda->type = RAY_LAMBDA;
     lambda->attrs = 0;
@@ -1396,12 +1327,12 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     /* Store params list */
     ray_retain(params_list);
     LAMBDA_PARAMS(lambda) = params_list;
+    LAMBDA_BODY(lambda) = NULL;
 
     /* Build body list: wrap body expressions in a RAY_LIST */
     int64_t body_count = n - 1;
     ray_t* body = ray_alloc(body_count * sizeof(ray_t*));
     if (!body) {
-        ray_release(params_list);
         ray_release(lambda);
         return ray_error("oom", NULL);
     }
@@ -1414,96 +1345,10 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     }
     LAMBDA_BODY(lambda) = body;
 
-    /* Clear compiled slots */
-    LAMBDA_BC(lambda) = NULL;
-    LAMBDA_CONSTS(lambda) = NULL;
-    LAMBDA_NLOCALS(lambda) = 0;
-
-    /* Attach source location info from current eval context */
-    if (__VM->nfo) {
-        LAMBDA_NFO(lambda) = __VM->nfo;
-        ray_retain(__VM->nfo);
-    } else {
-        LAMBDA_NFO(lambda) = NULL;
-    }
-    LAMBDA_DBG(lambda) = NULL;
-
     return lambda;
 }
 
-/* Build a [span_i64, filename, fn_name, source] frame from a resolved span
- * and append it to __VM->trace.  Shared by the bytecode and eval paths. */
-static void append_error_frame(ray_t* nfo, ray_span_t span) {
-    if (span.id == 0) return;
-
-    ray_t* frame = ray_alloc(4 * sizeof(ray_t*));
-    if (!frame || RAY_IS_ERR(frame)) return;
-    frame->type = RAY_LIST;
-    frame->len = 4;
-    ray_t** fe = (ray_t**)ray_data(frame);
-
-    fe[0] = ray_i64(span.id);
-    if (nfo && NFO_FILENAME(nfo)) {
-        fe[1] = NFO_FILENAME(nfo);
-        ray_retain(fe[1]);
-    } else {
-        fe[1] = ray_str("<unknown>", 9);
-    }
-    fe[2] = NULL;
-    if (nfo && NFO_SOURCE(nfo)) {
-        fe[3] = NFO_SOURCE(nfo);
-        ray_retain(fe[3]);
-    } else {
-        fe[3] = ray_str("", 0);
-    }
-
-    if (!__VM->trace) {
-        __VM->trace = ray_alloc(sizeof(ray_t*));
-        if (!__VM->trace) { ray_release(frame); return; }
-        __VM->trace->type = RAY_LIST;
-        __VM->trace->len = 1;
-        ((ray_t**)ray_data(__VM->trace))[0] = frame;
-    } else {
-        __VM->trace = ray_list_append(__VM->trace, frame);
-        ray_release(frame);
-    }
-}
-
-/* Build a single error trace frame from a lambda's debug/nfo info at the given
- * bytecode IP. */
-static void add_error_frame(ray_t* fn, int32_t ip) {
-    if (!fn || fn->type != RAY_LAMBDA) return;
-    ray_t* dbg = LAMBDA_DBG(fn);
-    ray_t* nfo = LAMBDA_NFO(fn);
-    if (!dbg && !nfo) return;
-
-    ray_span_t span = {0};
-    if (dbg) span = ray_bc_dbg_get(dbg, ip);
-    append_error_frame(nfo, span);
-}
-
-/* Add error frame from eval context (nfo + AST node) for call-site errors. */
-static void add_eval_error_frame(ray_t* nfo, ray_t* node) {
-    if (!nfo || !node) return;
-    append_error_frame(nfo, ray_nfo_get(nfo, node));
-}
-
-/* Execute compiled bytecode for a lambda. */
-static ray_t* vm_exec(ray_t* lambda, ray_t** call_args, int64_t argc);
-
-/* Call a lambda: compile on first call, then execute bytecode. */
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
-    /* Lazy compilation on first call */
-    if (!LAMBDA_IS_COMPILED(lambda)) {
-        ray_compile(lambda);
-    }
-
-    /* If compilation succeeded, run bytecode; otherwise fall back to tree-walk */
-    if (LAMBDA_IS_COMPILED(lambda)) {
-        return vm_exec(lambda, call_args, argc);
-    }
-
-    /* Fallback: tree-walking interpreter */
     ray_t* params_list = LAMBDA_PARAMS(lambda);
     ray_t* body = LAMBDA_BODY(lambda);
 
@@ -1516,8 +1361,7 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
 
     /* Bind 'self' to the current lambda for recursion */
     {
-        static int64_t self_sym_id = -1;
-        if (self_sym_id < 0) self_sym_id = ray_sym_intern("self", 4);
+        int64_t self_sym_id = ray_sym_intern("self", 4);
         ray_env_set_local(self_sym_id, lambda);
     }
 
@@ -1543,803 +1387,9 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
 }
 
 /* ══════════════════════════════════════════
- * Stack-based VM executor (computed goto, frame-based)
- * ══════════════════════════════════════════ */
-
-/* Shared thread-local with runtime.c (declared extern in core/runtime.h).
- * Defining it locally here would shadow runtime.c's symbol, leaving
- * ray_error_msg() reading a NULL pointer on any thread that ran an eval
- * without going through ray_runtime_create — which is every tokio worker
- * thread in ray-exomem. */
-/* __VM (per-thread VM) comes from core/runtime.h — the executor below
- * allocates a private ray_exec_t per invocation and leaves __VM alone. */
-
-static ray_t* vm_exec(ray_t* lambda, ray_t** call_args, int64_t argc) {
-    /* Mirror ray_eval's entry poll ("Check for external interrupt"): C-loop
-     * HOFs (map/fold in ops/collection.c) invoke a compiled lambda via
-     * call_lambda -> vm_exec per element; without an entry poll a straight-
-     * line body never reaches the backward-jump / compiled-call checks and
-     * a Ctrl-C is only observed after the whole loop completes. */
-    if (g_eval_interrupted)
-        return ray_error("limit", "interrupted");   /* args stay caller-owned,
-                                                     * same as the arity error */
-
-    /* Computed goto dispatch table */
-    static void *dispatch[OP__COUNT] = {
-        [OP_RET]        = &&op_ret,
-        [OP_JMP]        = &&op_jmp,
-        [OP_JMPF]       = &&op_jmpf,
-        [OP_LOADCONST]  = &&op_loadconst,
-        [OP_LOADENV]    = &&op_loadenv,
-        [OP_STOREENV]   = &&op_storeenv,
-        [OP_POP]        = &&op_pop,
-        [OP_RESOLVE]    = &&op_resolve,
-        [OP_CALL1]      = &&op_call1,
-        [OP_CALL2]      = &&op_call2,
-        [OP_CALLN]      = &&op_calln,
-        [OP_CALLF]      = &&op_callf,
-        [OP_CALLS]      = &&op_calls,
-        [OP_CALLD]      = &&op_calld,
-        [OP_DUP]        = &&op_dup,
-        [OP_LOADCONST_W] = &&op_loadconst_w,
-        [OP_RESOLVE_W]  = &&op_resolve_w,
-        [OP_TRAP]       = &&op_trap,
-        [OP_TRAP_END]   = &&op_trap_end,
-        [OP_STOREGLOBAL]   = &&op_storeglobal,
-        [OP_STOREGLOBAL_W] = &&op_storeglobal_w,
-        [OP_SCOPE_BEGIN]   = &&op_scope_begin,
-        [OP_SCOPE_END]     = &&op_scope_end,
-        [OP_TRYH]          = &&op_tryh,
-        [OP_FORCE]         = &&op_force,
-    };
-
-    /* Arity check before allocating VM state */
-    {
-        int64_t param_count = ray_len(LAMBDA_PARAMS(lambda));
-        if (argc != param_count)
-            return ray_error("arity", "expected %" PRId64 " args, got %" PRId64, param_count, argc);
-    }
-
-    if (RAY_UNLIKELY(!__VM))
-        return ray_error("state", "no VM bound to this thread");
-
-    /* Scope-stack baseline: OP_SCOPE_BEGIN windows that error out before
-     * their OP_SCOPE_END leave materialized frames behind — the error
-     * paths unwind back to this depth. */
-    int32_t scope_base = ray_env_scope_depth();
-
-    ray_t *vm_block = ray_alloc(sizeof(ray_exec_t));
-    if (!vm_block || RAY_IS_ERR(vm_block)) return ray_error("oom", NULL);
-    ray_exec_t *vmp = (ray_exec_t *)ray_data(vm_block);
-    memset(vmp, 0, sizeof(ray_exec_t));
-
-#define vm (*vmp)
-
-    /* Set up initial frame */
-    vm.fn = lambda;
-    ray_retain(lambda);
-    int32_t n_locals = LAMBDA_NLOCALS(lambda);
-    vm.fp = 0;
-    vm.sp = n_locals;
-
-    /* Bind parameters into local slots */
-    int64_t param_count = ray_len(LAMBDA_PARAMS(lambda));
-    for (int64_t i = 0; i < param_count && i < argc; i++) {
-        ray_retain(call_args[i]);
-        vm.ps[i] = call_args[i];
-    }
-
-    uint8_t *code = (uint8_t *)ray_data(LAMBDA_BC(lambda));
-    ray_t **cpool = (ray_t **)ray_data(LAMBDA_CONSTS(lambda));
-    int32_t ip = 0;
-    ray_t *vm_err_obj = NULL;
-
-#define DISPATCH() goto *dispatch[code[ip++]]
-#define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.ps[vm.sp++] = (v); } while(0)
-#define POP()      (vm.ps[--vm.sp])
-#define PEEK()     (vm.ps[vm.sp - 1])
-#define LOCAL(s)   (vm.ps[vm.fp + (s)])
-
-    DISPATCH();
-
-op_loadconst: {
-    uint8_t idx = code[ip++];
-    ray_t *val = cpool[idx];
-    ray_retain(val);
-    PUSH(val);
-    DISPATCH();
-}
-
-op_loadconst_w: {
-    uint16_t idx = (uint16_t)(code[ip] << 8) | code[ip + 1];
-    ip += 2;
-    ray_t *val = cpool[idx];
-    ray_retain(val);
-    PUSH(val);
-    DISPATCH();
-}
-
-op_loadenv: {
-    uint8_t slot = code[ip++];
-    ray_t *val = LOCAL(slot);
-    if (val && ray_is_lazy(val)) {
-        /* Force a lazy local to a concrete, reusable value on first read,
-         * storing it back into the slot.  A lazy handle is single-use
-         * (materialization consumes its deferred graph), so a second read
-         * would otherwise see a dead handle — e.g. a lazy first/last bound
-         * to a lambda PARAM (which, unlike `let`, is not forced at bind)
-         * and then used twice: `((fn [v] (if (> v 0) v 0)) (first xs))`. */
-        val = ray_lazy_materialize(val);   /* consumes the slot's ref */
-        if (!val || RAY_IS_ERR(val)) {
-            vm_err_obj = val ? val : ray_error("type", NULL);
-            LOCAL(slot) = NULL;            /* ref already consumed */
-            goto vm_error;
-        }
-        LOCAL(slot) = val;                 /* slot now owns the concrete */
-    }
-    if (val) ray_retain(val);
-    else val = make_i64(0);
-    PUSH(val);
-    DISPATCH();
-}
-
-op_storeenv: {
-    uint8_t slot = code[ip++];
-    ray_t *val = POP();
-    if (LOCAL(slot)) ray_release(LOCAL(slot));
-    LOCAL(slot) = val;
-    DISPATCH();
-}
-
-op_pop: {
-    if (vm.sp > vm.fp + n_locals) {
-        ray_t *val = POP();
-        if (val) ray_release(val);
-    }
-    DISPATCH();
-}
-
-op_dup: {
-    ray_t *val = PEEK();
-    ray_retain(val);
-    PUSH(val);
-    DISPATCH();
-}
-
-op_resolve: {
-    uint8_t idx = code[ip++];
-    ray_t *name_obj = cpool[idx];
-    ray_t *val = ray_env_resolve(name_obj->i64);
-    if (!val && g_name_hook) val = g_name_hook(name_obj->i64);  /* peachq: `.z.*` */
-    if (!val) goto vm_error_name;
-    /* env_resolve returns an owned ref (rc >= 1); no extra retain needed.
-     * It can also return a real error (e.g. nyi from a parted-target link
-     * deref inside the dotted walker) — surface that as a VM error rather
-     * than pushing it onto the stack as if it were a normal value. */
-    if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }
-    PUSH(val);
-    DISPATCH();
-}
-
-op_resolve_w: {
-    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
-    ip += 2;
-    ray_t *name_obj = cpool[idx];
-    ray_t *val = ray_env_resolve(name_obj->i64);
-    if (!val && g_name_hook) val = g_name_hook(name_obj->i64);  /* peachq: `.z.*` */
-    if (!val) goto vm_error_name;
-    if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }
-    PUSH(val);
-    DISPATCH();
-}
-
-op_storeglobal: {
-    uint8_t idx = code[ip++];
-    ray_t *name_obj = cpool[idx];
-    /* `set` returns its value, so the result must stay on the stack;
-     * PEEK rather than POP.  ray_env_set retains its own ref. */
-    ray_t *val = PEEK();
-    ray_err_t err = ray_env_set(name_obj->i64, val);
-    if (err != RAY_OK) {
-        ray_release(POP());
-        vm_err_obj = ray_error(ray_err_code_str(err), NULL);
-        goto vm_error;
-    }
-    DISPATCH();
-}
-
-op_storeglobal_w: {
-    uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
-    ip += 2;
-    ray_t *name_obj = cpool[idx];
-    ray_t *val = PEEK();
-    ray_err_t err = ray_env_set(name_obj->i64, val);
-    if (err != RAY_OK) {
-        ray_release(POP());
-        vm_err_obj = ray_error(ray_err_code_str(err), NULL);
-        goto vm_error;
-    }
-    DISPATCH();
-}
-
-op_jmp: {
-    int16_t offset = (int16_t)((code[ip] << 8) | code[ip + 1]);
-    ip += 2;
-    ip += offset;
-    if (offset < 0 && g_eval_interrupted) goto vm_error_interrupted;
-    DISPATCH();
-}
-
-op_jmpf: {
-    int16_t offset = (int16_t)((code[ip] << 8) | code[ip + 1]);
-    ip += 2;
-    ray_t *cond = POP();
-    int truthy = is_truthy(cond);
-    ray_release(cond);
-    if (!truthy) ip += offset;
-    DISPATCH();
-}
-
-op_call1: {
-    ray_t *arg = POP();
-    ray_t *fn_obj = POP();
-    ray_unary_fn fn = (ray_unary_fn)(uintptr_t)fn_obj->i64;
-    ray_t *result;
-    /* Materialise lazy args for non-lazy-aware fns.
-     * arg is an owned ref (POPped from VM stack); ray_lazy_materialize consumes
-     * it internally — no extra ray_release needed here. */
-    if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE) && arg && ray_is_lazy(arg)) {
-        arg = ray_lazy_materialize(arg); /* consumes owned ref; result is new owned ref */
-        if (!arg || RAY_IS_ERR(arg)) {
-            ray_release(fn_obj);
-            vm_err_obj = arg ? arg : ray_error("type", NULL);
-            goto vm_error;
-        }
-    }
-    RAY_ASSERT_VALUE(arg);
-    if (RAY_UNLIKELY(RAY_IS_NULL(arg))) {
-        result = (fn == (ray_unary_fn)ray_nil_fn || fn == (ray_unary_fn)ray_type_fn)
-                 ? fn(arg) : ray_error("type", NULL);
-    } else if ((fn_obj->attrs & RAY_FN_ATOMIC) && arg->type >= 0)
-        result = atomic_map_unary(fn, arg);
-    else
-        result = fn(arg);
-    ray_release(arg);
-    ray_release(fn_obj);
-    if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-    PUSH(result);
-    DISPATCH();
-}
-
-op_call2: {
-    /* Args are emitted right-to-left (q order) — leftmost is on top. */
-    ray_t *left = POP();
-    ray_t *right = POP();
-    ray_t *fn_obj = POP();
-    ray_binary_fn fn = (ray_binary_fn)(uintptr_t)fn_obj->i64;
-    ray_t *result;
-    /* Materialise lazy args for non-lazy-aware fns.
-     * left/right are owned refs (POPped from VM stack); ray_lazy_materialize
-     * consumes them internally — no extra ray_release needed after the call. */
-    if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE)) {
-        if (left && ray_is_lazy(left)) {
-            left = ray_lazy_materialize(left); /* consumes owned ref */
-            if (!left || RAY_IS_ERR(left)) {
-                ray_release(right); ray_release(fn_obj);
-                vm_err_obj = left ? left : ray_error("type", NULL);
-                goto vm_error;
-            }
-        }
-        if (right && ray_is_lazy(right)) {
-            right = ray_lazy_materialize(right); /* consumes owned ref */
-            if (!right || RAY_IS_ERR(right)) {
-                ray_release(left); ray_release(fn_obj);
-                vm_err_obj = right ? right : ray_error("type", NULL);
-                goto vm_error;
-            }
-        }
-    }
-    RAY_ASSERT_VALUE(left); RAY_ASSERT_VALUE(right);
-    if (RAY_UNLIKELY(RAY_IS_NULL(left) || RAY_IS_NULL(right))) {
-        result = (fn == (ray_binary_fn)ray_eq_fn || fn == (ray_binary_fn)ray_neq_fn)
-                 ? fn(left, right) : NULL;
-        if (!result && g_apply_hook) {
-            /* peachq: null-operand offer to the apply hook (see tree-walk
-             * twin above); hook-decline keeps the historic 'type. */
-            ray_t* hargs[2] = { left, right };
-            result = g_apply_hook(fn_obj, hargs, 2);
-        }
-        if (!result) result = ray_error("type", NULL);
-    /* Fast path: atoms have negative type — skip collection check entirely.
-     * Only call is_collection when at least one arg has type >= 0 (vector/list). */
-    } else if ((fn_obj->attrs & RAY_FN_ATOMIC) && (left->type >= 0 || right->type >= 0))
-        result = atomic_map_binary_op(fn, RAY_FN_OPCODE(fn_obj), left, right);
-    else
-        result = fn(left, right);
-    ray_release(left);
-    ray_release(right);
-    ray_release(fn_obj);
-    if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-    PUSH(result);
-    DISPATCH();
-}
-
-op_calln: {
-    uint8_t n = code[ip++];
-    if (n > 64) goto vm_error;
-    ray_t *fn_args[64];
-    /* Args are emitted right-to-left (q order) — leftmost is on top. */
-    for (int32_t i = 0; i < n; i++)
-        fn_args[i] = POP();
-    ray_t *fn_obj = POP();
-    ray_vary_fn fn = (ray_vary_fn)(uintptr_t)fn_obj->i64;
-    if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE)) {
-        ray_t* err = materialize_owned_args(fn_args, n);
-        if (err) { ray_release(fn_obj); vm_err_obj = err; goto vm_error; }
-    }
-    ray_t *result = fn(fn_args, n);
-    for (int32_t i = 0; i < n; i++)
-        ray_release(fn_args[i]);
-    ray_release(fn_obj);
-    if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-    PUSH(result);
-    DISPATCH();
-}
-
-op_callf: {
-    uint8_t n = code[ip++];
-    if (n > 64) goto vm_error;
-    ray_t *fn_args[64];
-    /* Args are emitted right-to-left (q order) — leftmost is on top. */
-    for (int32_t i = 0; i < n; i++)
-        fn_args[i] = POP();
-    ray_t *fn_obj = POP();
-
-    /* Compiled lambda: push frame, switch to callee bytecode */
-    if (fn_obj->type == RAY_LAMBDA) {
-        if (!LAMBDA_IS_COMPILED(fn_obj))
-            ray_compile(fn_obj);
-
-        if (LAMBDA_IS_COMPILED(fn_obj)) {
-            /* All checks before any VM state mutation.
-             * Stack limits take priority over arity (safety first). */
-            int64_t pcnt = ray_len(LAMBDA_PARAMS(fn_obj));
-            int32_t callee_locals = LAMBDA_NLOCALS(fn_obj);
-            if (vm.rp >= VM_STACK_SIZE ||
-                vm.sp + callee_locals >= VM_STACK_SIZE) {
-                for (int32_t i = 0; i < n; i++)
-                    if (fn_args[i]) ray_release(fn_args[i]);
-                ray_release(fn_obj);
-                goto vm_error_limit;
-            }
-            if (n != pcnt) {
-                for (int32_t i = 0; i < n; i++)
-                    if (fn_args[i]) ray_release(fn_args[i]);
-                ray_release(fn_obj);
-                vm_err_obj = ray_error("arity", "expected %" PRId64 " args, got %d", pcnt, n);
-                goto vm_error;
-            }
-
-            /* Push return frame */
-            vm.rs[vm.rp++] = (vm_ctx_t){ .fn = vm.fn, .fp = vm.fp, .ip = ip };
-
-            /* Set up new frame */
-            vm.fn = fn_obj;  /* takes ownership of stack ref */
-            vm.fp = vm.sp;
-            vm.sp += callee_locals;
-            n_locals = callee_locals;
-
-            /* Bind parameters */
-            int64_t bind = pcnt < n ? pcnt : n;
-            for (int64_t i = 0; i < bind; i++)
-                LOCAL(i) = fn_args[i];  /* transfer ownership from args */
-            for (int32_t i = (int32_t)bind; i < callee_locals; i++)
-                LOCAL(i) = NULL;
-            for (int64_t i = bind; i < n; i++)
-                ray_release(fn_args[i]);  /* excess args */
-
-            /* Check for Ctrl-C interrupt on each compiled call */
-            if (g_eval_interrupted) goto vm_error_interrupted;
-
-            /* Switch to callee bytecode */
-            code = (uint8_t *)ray_data(LAMBDA_BC(fn_obj));
-            cpool = (ray_t **)ray_data(LAMBDA_CONSTS(fn_obj));
-            ip = 0;
-            DISPATCH();
-        }
-    }
-
-    /* Non-lambda or uncompiled: dispatch by type */
-    {
-        ray_t *result;
-        switch (fn_obj->type) {
-        case RAY_UNARY:
-            if (fn_is_restricted(fn_obj)) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("access", "restricted"); break; }
-            if (n != 1) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("arity", "expected 1 arg, got %d", n); break; }
-            /* fn_args[0] is an owned ref (POPped from VM stack); materialise
-             * consumes it — no extra ray_release after the call. */
-            if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE) && fn_args[0] && ray_is_lazy(fn_args[0])) {
-                fn_args[0] = ray_lazy_materialize(fn_args[0]); /* consumes owned ref */
-                if (!fn_args[0] || RAY_IS_ERR(fn_args[0])) { result = fn_args[0] ? fn_args[0] : ray_error("type", NULL); fn_args[0] = NULL; break; }
-            }
-            result = ((ray_unary_fn)(uintptr_t)fn_obj->i64)(fn_args[0]);
-            ray_release(fn_args[0]);
-            break;
-        case RAY_BINARY:
-            if (fn_is_restricted(fn_obj)) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("access", "restricted"); break; }
-            if (n != 2) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("arity", "expected 2 args, got %d", n); break; }
-            /* fn_args[0/1] are owned refs (POPped from VM stack); materialise
-             * consumes them — no extra ray_release after each call. */
-            if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE)) {
-                if (fn_args[0] && ray_is_lazy(fn_args[0])) {
-                    fn_args[0] = ray_lazy_materialize(fn_args[0]); /* consumes owned ref */
-                    if (!fn_args[0] || RAY_IS_ERR(fn_args[0])) { result = fn_args[0] ? fn_args[0] : ray_error("type", NULL); fn_args[0] = NULL; ray_release(fn_args[1]); fn_args[1] = NULL; break; }
-                }
-                if (fn_args[1] && ray_is_lazy(fn_args[1])) {
-                    fn_args[1] = ray_lazy_materialize(fn_args[1]); /* consumes owned ref */
-                    if (!fn_args[1] || RAY_IS_ERR(fn_args[1])) { result = fn_args[1] ? fn_args[1] : ray_error("type", NULL); ray_release(fn_args[0]); fn_args[0] = NULL; fn_args[1] = NULL; break; }
-                }
-            }
-            result = ((ray_binary_fn)(uintptr_t)fn_obj->i64)(fn_args[0], fn_args[1]);
-            ray_release(fn_args[0]);
-            ray_release(fn_args[1]);
-            break;
-        case RAY_VARY:
-            if (fn_is_restricted(fn_obj)) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); result = ray_error("access", "restricted"); break; }
-            if (!(fn_obj->attrs & RAY_FN_LAZY_AWARE)) {
-                result = materialize_owned_args(fn_args, n);
-                if (result) break;
-            }
-            result = ((ray_vary_fn)(uintptr_t)fn_obj->i64)(fn_args, n);
-            for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            break;
-        case RAY_LAMBDA:
-            result = call_lambda(fn_obj, fn_args, n);
-            for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            break;
-        default:
-            /* peachq: apply hook (see the tree-walk default arm) — fn_args are
-             * already evaluated owned refs here; hook borrows, we release. */
-            if (g_apply_hook) {
-                result = g_apply_hook(fn_obj, fn_args, n);
-                if (result) { for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]); break; }
-            }
-            for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-            result = ray_error("type", "apply: head is not callable, got %s", ray_type_name(fn_obj->type));
-            break;
-        }
-        ray_release(fn_obj);
-        if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-        PUSH(result);
-        DISPATCH();
-    }
-}
-
-op_calls: {
-    /* Self-recursive call — lean path matching rayforce 1.
-     * No fn object on stack. Args are already at sp-argc..sp.
-     * Push return frame, set fp so args become locals, extend for extra locals. */
-    uint8_t argc = code[ip++];
-
-    /* Stack overflow guard */
-    if (RAY_UNLIKELY(vm.rp >= VM_STACK_SIZE)) goto vm_error_limit;
-    if (RAY_UNLIKELY(vm.sp + n_locals >= VM_STACK_SIZE)) goto vm_error_limit;
-
-    /* Push return frame (fn=NULL signals self-call to OP_RET) */
-    vm.rs[vm.rp++] = (vm_ctx_t){ .fn = NULL, .fp = vm.fp, .ip = ip };
-
-    /* Args on stack become the new frame's first locals.
-     * Compiler guarantees argc == param count, so argc <= n_locals.
-     * Args are emitted right-to-left (q order), so the slots sit
-     * reversed (leftmost on top) — reverse in place so slot i is
-     * parameter i. */
-    vm.fp = vm.sp - argc;
-    for (int32_t i = 0, j = argc - 1; i < j; i++, j--) {
-        ray_t *t = vm.ps[vm.fp + i];
-        vm.ps[vm.fp + i] = vm.ps[vm.fp + j];
-        vm.ps[vm.fp + j] = t;
-    }
-
-    /* Extend stack for extra locals beyond params (let bindings etc.) */
-    for (int32_t i = argc; i < n_locals; i++)
-        vm.ps[vm.sp++] = NULL;
-
-    ip = 0;
-    DISPATCH();
-}
-
-op_calld: {
-    /* Dynamic dispatch: evaluate AST directly via ray_eval */
-    uint8_t n = code[ip++];
-    if (n == 0) {
-        /* n=0: the AST itself is on the stack, eval it directly */
-        ray_t *ast = POP();
-        ray_t *result = ray_eval(ast);
-        ray_release(ast);
-        if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-        PUSH(result);
-        DISPATCH();
-    }
-    /* n>0: build call list and eval */
-    ray_t *fn_args[64];
-    for (int32_t i = n - 1; i >= 0; i--)
-        fn_args[i] = POP();
-    ray_t *fn_obj = POP();
-
-    ray_t *call_list = ray_alloc((n + 1) * sizeof(ray_t *));
-    if (!call_list || RAY_IS_ERR(call_list)) {
-        for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
-        ray_release(fn_obj);
-        goto vm_error;
-    }
-    call_list->type = RAY_LIST;
-    call_list->len = n + 1;
-    ray_t **elems = (ray_t **)ray_data(call_list);
-    elems[0] = fn_obj;
-    for (int32_t i = 0; i < n; i++)
-        elems[i + 1] = fn_args[i];
-
-    ray_t *result = ray_eval(call_list);
-    ray_release(call_list);
-    if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-    PUSH(result);
-    DISPATCH();
-}
-
-op_ret: {
-    ray_t *result;
-    bool from_stack = (vm.sp > vm.fp + n_locals);
-    if (from_stack) {
-        result = POP();
-        ray_retain(result);  /* prevent free during cleanup if aliased in locals */
-    } else {
-        result = RAY_NULL_OBJ;
-    }
-
-    /* Clean up current frame — release all locals and leftover stack slots */
-    while (vm.sp > vm.fp) {
-        ray_t *v = vm.ps[--vm.sp];
-        if (v) ray_release(v);
-    }
-
-    /* Undo protective retain — POP's reference is the caller's ownership */
-    if (from_stack) ray_release(result);
-
-    if (vm.rp == 0) {
-        /* Top-level return */
-        ray_release(vm.fn);
-#undef vm
-        ray_free(vm_block);
-        return result;  /* caller owns the POP'd reference */
-#define vm (*vmp)
-    }
-
-    /* Pop return frame */
-    vm.rp--;
-    vm.fp = vm.rs[vm.rp].fp;
-    ip = vm.rs[vm.rp].ip;
-    if (vm.rs[vm.rp].fn) {
-        /* Normal call: restore caller's function */
-        ray_release(vm.fn);
-        vm.fn = vm.rs[vm.rp].fn;
-        code = (uint8_t *)ray_data(LAMBDA_BC(vm.fn));
-        cpool = (ray_t **)ray_data(LAMBDA_CONSTS(vm.fn));
-        n_locals = LAMBDA_NLOCALS(vm.fn);
-    }
-    /* Self-call (fn==NULL): vm.fn/code/cpool/n_locals are already correct */
-    PUSH(result);
-    DISPATCH();
-}
-
-op_trap: {
-    int16_t offset = (int16_t)((code[ip] << 8) | code[ip + 1]);
-    ip += 2;
-    if (vm.tp >= VM_TRAP_SIZE) goto vm_error_limit;
-    vm.ts[vm.tp++] = (vm_trap_t){
-        .rp = vm.rp, .sp = vm.sp, .handler_ip = ip + offset,
-        .fn = vm.fn, .fp = vm.fp, .n_locals = n_locals,
-        .scope_depth = ray_env_scope_depth()
-    };
-    ray_retain(vm.fn);
-    DISPATCH();
-}
-
-op_trap_end: {
-    if (vm.tp > 0) {
-        vm.tp--;
-        ray_release(vm.ts[vm.tp].fn);
-    }
-    DISPATCH();
-}
-
-op_tryh: {
-    /* Stack: [.., handler, err_val] (err_val on top).  A callable handler
-     * is invoked with the error; any other value is the fallback result. */
-    ray_t* err_val = POP();
-    ray_t* handler = POP();
-    ray_t* result  = ray_try_handle(handler, err_val);  /* borrows both */
-    ray_release(err_val);
-    ray_release(handler);
-    if (RAY_IS_ERR(result)) { vm_err_obj = result; goto vm_error; }
-    PUSH(result);
-    DISPATCH();
-}
-
-op_force: {
-    /* Materialize a lazy TOS so a let-bound local holds a concrete,
-     * reusable value (a lazy handle is single-use). */
-    ray_t* v = POP();
-    if (v && ray_is_lazy(v)) {
-        v = ray_lazy_materialize(v);   /* consumes; concrete or error */
-        if (!v || RAY_IS_ERR(v)) { vm_err_obj = v ? v : ray_error("type", NULL); goto vm_error; }
-    }
-    PUSH(v);
-    DISPATCH();
-}
-
-op_scope_begin: {
-    /* Stack: [.., syms_vec] — materialize the live locals (slot i holds
-     * the value of syms[i]) plus self into a fresh scope frame so the
-     * OP_CALLD that follows can resolve them via the tree walker. */
-    ray_t *syms = POP();
-    ray_err_t err = ray_env_scope_bind((const int64_t*)ray_data(syms),
-                                       (int32_t)syms->len,
-                                       &vm.ps[vm.fp], vm.fn);
-    ray_release(syms);
-    if (err != RAY_OK) goto vm_error_limit;
-    DISPATCH();
-}
-
-op_scope_end: {
-    /* Stack: [.., calld_result, syms_vec] — sync the frame back into the
-     * slots and pop it; the dynamic eval's result stays on the stack. */
-    ray_t *syms = POP();
-    ray_env_scope_sync((const int64_t*)ray_data(syms),
-                       (int32_t)syms->len, &vm.ps[vm.fp]);
-    ray_release(syms);
-    DISPATCH();
-}
-
-    const char *vm_err_str = "domain";
-    const char *vm_err_detail = NULL;
-    goto vm_error_cleanup;
-
-vm_error_limit:
-    vm_err_str = "limit";
-    vm_err_detail = "stack overflow";
-    goto vm_error_cleanup;
-
-vm_error_interrupted:
-    /* Ctrl-C / external interrupt — same "limit" class as the tree-walk
-     * ray_eval entry check, but the detail must not claim stack overflow. */
-    vm_err_str = "limit";
-    vm_err_detail = "interrupted";
-    goto vm_error_cleanup;
-
-vm_error_name:
-    vm_err_str = "name";
-    vm_err_detail = NULL;
-    goto vm_error_cleanup;
-
-vm_error:
-    vm_err_str = "domain";
-    vm_err_detail = NULL;
-
-vm_error_cleanup: {
-    /* Check for trap frame */
-    if (vm.tp > 0) {
-        vm.tp--;
-        vm_trap_t trap = vm.ts[vm.tp];
-
-        /* Clean up return frames above trap point */
-        while (vm.rp > trap.rp) {
-            vm.rp--;
-            if (vm.rs[vm.rp].fn) ray_release(vm.rs[vm.rp].fn);
-        }
-
-        /* Clean up stack above trap point */
-        while (vm.sp > trap.sp) {
-            ray_t *v = vm.ps[--vm.sp];
-            if (v) ray_release(v);
-        }
-
-        /* Unwind scope frames materialized after the trap was armed
-         * (an error inside an OP_SCOPE_BEGIN..END window skips its
-         * OP_SCOPE_END) */
-        while (ray_env_scope_depth() > trap.scope_depth)
-            ray_env_pop_scope();
-
-        /* Get error value.  If __VM->raise_val is set, a user (raise x)
-         * just ran — its value is the real payload the handler must
-         * see.  vm_err_obj is the generic error-sentinel returned
-         * from ray_raise_fn (or a VM-detected error like arity);
-         * release it if we picked __VM->raise_val.  For VM-only errors,
-         * __VM->raise_val stays NULL and vm_err_obj is used. */
-        ray_t *err_val;
-        if (__VM->raise_val) {
-            if (vm_err_obj) ray_release(vm_err_obj);
-            err_val = __VM->raise_val;
-        } else {
-            err_val = vm_err_obj;
-        }
-        vm_err_obj = NULL;
-        __VM->raise_val = NULL;
-        if (!err_val) err_val = make_i64(0);
-
-        /* Restore context and push error value */
-        ray_release(vm.fn);
-        vm.fn = trap.fn;  /* takes ownership from trap frame */
-        vm.fp = trap.fp;
-        n_locals = trap.n_locals;
-        code = (uint8_t *)ray_data(LAMBDA_BC(vm.fn));
-        cpool = (ray_t **)ray_data(LAMBDA_CONSTS(vm.fn));
-        ip = trap.handler_ip;
-        PUSH(err_val);
-        DISPATCH();
-    }
-
-    /* No trap frame — regular error cleanup */
-
-    /* Unwind any scope frames this exec materialized and didn't end */
-    while (ray_env_scope_depth() > scope_base)
-        ray_env_pop_scope();
-
-    /* Build error trace: current frame + callers from return stack */
-    add_error_frame(vm.fn, ip > 0 ? ip - 1 : 0);
-    for (int32_t i = vm.rp - 1; i >= 0; i--) {
-        if (vm.rs[i].fn)
-            add_error_frame(vm.rs[i].fn, vm.rs[i].ip > 0 ? vm.rs[i].ip - 1 : 0);
-    }
-
-    for (int32_t i = 0; i < vm.sp; i++)
-        if (vm.ps[i]) ray_release(vm.ps[i]);
-    ray_release(vm.fn);
-    for (int32_t i = 0; i < vm.rp; i++)
-        if (vm.rs[i].fn) ray_release(vm.rs[i].fn);
-    for (int32_t i = 0; i < vm.tp; i++)
-        ray_release(vm.ts[i].fn);
-#undef vm
-    ray_free(vm_block);
-    if (vm_err_obj)
-        return vm_err_obj;
-    if (vm_err_detail)
-        return ray_error(vm_err_str, "%s", vm_err_detail);
-    return ray_error(vm_err_str, NULL);
-}
-
-#undef DISPATCH
-#undef PUSH
-#undef POP
-#undef PEEK
-#undef LOCAL
-#undef vm
-}
-
-
-/* ray_enlist_fn, ray_dict_fn, ray_nil_fn, ray_where_fn, ray_group_fn,
- * ray_concat_fn, ray_raze_fn, ray_within_fn
- * moved to ops/builtins.c */
-
-/* ══════════════════════════════════════════
  * Builtin registration
  * ══════════════════════════════════════════ */
 
-/* Bind `obj` under `name` in the global env.  For reserved-namespace
- * names like `.sys.gc`:
- *
- *   - `.sys` itself is a RAY_DICT in the env (keys SYM vec + vals
- *     LIST).  Typing `.sys` at the REPL returns the whole dict for
- *     introspection.
- *   - `.sys.gc` is ALSO bound flat in the env, pointing at the same
- *     function object.  This keeps direct lookup O(1), surfaces the
- *     full name to `ray_env_lookup_prefix` (so tab completion and
- *     REPL highlighting continue to see every reserved builtin),
- *     and lets error messages cite the fully-qualified name.
- *
- * The two bindings are created at startup and kept in sync — writes
- * to any `.`-prefixed name are refused by ray_env_set, so user code
- * can't drift them apart.  Only 2-level namespaces are in use; the
- * assert below guards against silent breakage if that changes. */
 /* Get-or-create a child dict by key on `parent`.  ray_dict_get
  * returns an owned ref (or NULL if missing), so we either reuse it
  * (after type-checking) or build a fresh subdict and upsert it.
@@ -2468,18 +1518,6 @@ static void register_vary(const char* name, uint8_t attrs, ray_vary_fn fn) {
     reg_bind(name, obj);
     ray_release(obj);
 }
-
-/* When false, ray_register_builtins skips the rayfall system-plumbing
- * namespaces (.sys/.os/.ipc/.fs/.log/.time).  Defaults ON so the
- * rayforce persona is unchanged; the q runtime flips it OFF for its own
- * registration (see ray_set_load_rayfall_ns / q_runtime_create).  q owns
- * dotted namespaces for user code, and real q has no .sys/.os/.ipc — so
- * they must not be squatted before release (backward-compat is one-way).
- * The DATA namespaces (.attr/.col) are intentionally NOT gated — they
- * return q-usable data; their exposure is a separate ruling. */
-static bool g_load_rayfall_ns = true;
-
-void ray_set_load_rayfall_ns(bool on) { g_load_rayfall_ns = on; }
 
 static void ray_register_builtins(void) {
     register_binary_op("+",   RAY_FN_ATOMIC, ray_add_fn, OP_ADD);
@@ -2624,7 +1662,6 @@ static void ray_register_builtins(void) {
     register_unary("type",      RAY_FN_NONE, ray_type_fn);
     register_unary("read",      RAY_FN_RESTRICTED, ray_read_file_fn);
     register_binary("write",    RAY_FN_RESTRICTED, ray_write_file_fn);
-    register_unary("load",      RAY_FN_RESTRICTED, ray_load_file_fn);
     register_unary("exit",      RAY_FN_RESTRICTED, ray_exit_fn);
     register_vary("resolve",    RAY_FN_SPECIAL_FORM, ray_resolve_fn);
     register_vary("timeit",     RAY_FN_SPECIAL_FORM, ray_timeit_fn);
@@ -2683,48 +1720,14 @@ static void ray_register_builtins(void) {
     register_unary("dow",        RAY_FN_NONE, ray_extract_dow_fn);
     register_unary("doy",        RAY_FN_NONE, ray_extract_doy_fn);
 
-    /* Eval, parse, print, meta */
+    /* Eval, print, meta */
     register_unary("eval",       RAY_FN_NONE, ray_eval_builtin_fn);
-    register_unary("parse",      RAY_FN_NONE, ray_parse_builtin_fn);
     register_vary("print",       RAY_FN_NONE, ray_print_fn);
     register_unary("meta",       RAY_FN_NONE, ray_meta_fn);
-
-    /* Rayfall system-plumbing namespaces (.sys/.os/.fs/.ipc/.log) —
-     * gated OFF under the q runtime by g_load_rayfall_ns.  Body kept at the
-     * original indent to minimise the frozen-base diff. */
-    if (g_load_rayfall_ns) {
-    /* System builtins — bound under the reserved `.sys.*` namespace so
-     * user code can't shadow them and a glance at the name identifies
-     * the category. */
-    register_vary (".sys.gc",   RAY_FN_NONE,        ray_gc_fn);
-    register_unary(".sys.exec", RAY_FN_RESTRICTED,  ray_system_fn);
-    register_vary (".sys.args",   RAY_FN_NONE,       ray_sys_args_fn);
-
-    /* OS env / process interaction under `.os.*` */
-    register_unary( ".os.getenv", RAY_FN_RESTRICTED,  ray_getenv_fn);
-    register_binary(".os.setenv", RAY_FN_RESTRICTED,  ray_setenv_fn);
-
-    /* Filesystem metadata under `.fs.*` (issue #36): size + listing.
-     * Predicates (exists / is-file / is-dir) are reachable via `try` on
-     * these or via shell fallback through `.sys.cmd`. */
-    register_unary( ".fs.size",   RAY_FN_NONE,        ray_fs_size_fn);
-    register_unary( ".fs.list",   RAY_FN_NONE,        ray_fs_list_fn);
-
-    /* IPC client primitives under `.ipc.*` */
-    register_vary(  ".ipc.open",  RAY_FN_RESTRICTED,  ray_hopen_fn);
-    register_unary( ".ipc.close", RAY_FN_RESTRICTED,  ray_hclose_fn);
-    register_binary(".ipc.send",  RAY_FN_RESTRICTED,  ray_hsend_fn);
-    register_binary(".ipc.post",  RAY_FN_RESTRICTED,  ray_hpost_fn);
-    /* Current connection handle inside any `.z.p*` hook, -1 otherwise.
-     * Variadic for the `(.ipc.handle)` / `(.ipc.handle 0)` convention. */
-    register_vary(  ".ipc.handle", RAY_FN_NONE,       ray_ipc_handle_fn);
-
-    }  /* end g_load_rayfall_ns plumbing block */
 
     /* quote — special form (unevaluated argument) */
     register_vary("quote",       RAY_FN_SPECIAL_FORM, ray_quote_fn);
 
-    /* return — early exit from compiled lambda (0 args → null, 1 arg → value) */
     register_vary("return",      RAY_FN_NONE, ray_return_fn);
 
     /* rc — reference count */
@@ -2742,13 +1745,6 @@ static void ray_register_builtins(void) {
     /* row — single row from table */
     register_binary("row",       RAY_FN_NONE, ray_row_fn);
 
-    /* .time.* — monotonic clock and scheduled timers (rayfall plumbing) */
-    if (g_load_rayfall_ns) {
-    register_vary (".time.now",       RAY_FN_NONE,       ray_time_now_fn);
-    register_vary (".time.timer.set", RAY_FN_RESTRICTED, ray_time_timer_set_fn);
-    register_unary(".time.timer.del", RAY_FN_RESTRICTED, ray_time_timer_del_fn);
-    }
-
     /* env — list all global environment bindings */
     register_unary("env",        RAY_FN_NONE, ray_env_fn);
 
@@ -2758,14 +1754,9 @@ static void ray_register_builtins(void) {
     register_vary("scan-left",   RAY_FN_NONE, ray_scan_left_fn);
     register_vary("scan-right",  RAY_FN_NONE, ray_scan_right_fn);
 
-    /* del, modify, pivot remain top-level language primitives.
-     * Runtime/heap introspection moves under `.sys.*`. */
     register_vary("del",          RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED, ray_del_fn);
-    if (g_load_rayfall_ns) register_vary(".sys.build", RAY_FN_NONE, ray_internals_fn);
-    if (g_load_rayfall_ns) register_vary(".sys.mem",   RAY_FN_NONE, ray_memstat_fn);
     register_vary("modify",     RAY_FN_RESTRICTED, ray_modify_fn);
     register_vary("pivot",      RAY_FN_NONE, ray_pivot_fn);
-    if (g_load_rayfall_ns) register_vary(".sys.info",  RAY_FN_NONE, ray_sysinfo_fn);
     register_unary("sym-name",   RAY_FN_NONE, ray_sym_name_fn);
     register_binary("unify",     RAY_FN_NONE, ray_unify_fn);
     register_binary("xrank",     RAY_FN_NONE, ray_xrank_fn);
@@ -2811,7 +1802,6 @@ ray_err_t ray_lang_init(void) {
 void ray_lang_destroy(void) {
     if (__VM && __VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
     ray_env_destroy();
-    ray_compile_reset();
 }
 
 /* ══════════════════════════════════════════
@@ -2821,7 +1811,7 @@ void ray_lang_destroy(void) {
 ray_t* ray_eval(ray_t* obj) {
     if (!obj || RAY_IS_ERR(obj)) return obj;
 
-    /* All eval-context state (depth, scope, restricted, nfo/trace) lives
+    /* All eval-context state (depth, scope, restricted) lives
      * on the per-thread VM — a thread must bind one before evaluating. */
     if (RAY_UNLIKELY(!__VM))
         return ray_error("state", "no VM bound to this thread");
@@ -2856,9 +1846,6 @@ ray_t* ray_eval(ray_t* obj) {
             }
 
             ray_t* val = ray_env_resolve(obj->i64);
-            /* peachq: computed-name (`.z.*`) resolver fires on an env miss,
-             * before `'name` — returns an OWNED value or NULL to decline. */
-            if (!val && g_name_hook) val = g_name_hook(obj->i64);
             if (!val) {
                 ray_t* ns = ray_sym_str(obj->i64);
                 if (ns) {
@@ -2914,34 +1901,6 @@ ray_t* ray_eval(ray_t* obj) {
     if (head->type == -RAY_SYM) {
         ray_t* fn = ray_env_resolve(head->i64);
         if (!fn) {
-            /* peachq: before raising 'name, offer the apply hook the UNRESOLVED
-             * symbol head — q's namespace handles apply symbols that have no
-             * env binding of their own (`` `.[`a] `` indexes the root context,
-             * q4m3 §12).  Same evaluated-args discipline and cap as the
-             * default-arm hook below; a NULL return falls through to the
-             * historic 'name, byte-identical when no hook is installed. */
-            int64_t hook_n = ray_len(obj);
-            if (g_apply_hook && hook_n - 1 >= 1 && hook_n - 1 <= 64) {
-                int64_t argc = hook_n - 1;
-                ray_t* args[64];
-                /* q/kdb: argument expressions evaluate RIGHT-to-left
-                 * (basics/syntax.md) — a rightward `x:e` binds before a
-                 * leftward same-line read resolves it. */
-                int64_t erri = -1;
-                for (int64_t i = argc - 1; i >= 0; i--) {
-                    args[i] = ray_eval(elems[i + 1]);
-                    if (!args[i] || RAY_IS_ERR(args[i])) { erri = i; break; }
-                }
-                if (erri >= 0) {                /* an arg errored: propagate */
-                    ray_t* err = args[erri] ? args[erri] : ray_error("type", NULL);
-                    for (int64_t j = erri + 1; j < argc; j++) ray_release(args[j]);
-                    ray_release(head);
-                    ret = err; goto out;
-                }
-                ray_t* r = g_apply_hook(head, args, argc);
-                for (int64_t j = 0; j < argc; j++) ray_release(args[j]);
-                if (r) { ray_release(head); ret = r; goto out; }
-            }
             ray_t* ns = ray_sym_str(head->i64);
             if (ns) {
                 ret = ray_error("name", "'%.*s' undefined",
@@ -3058,20 +2017,6 @@ ray_t* ray_eval(ray_t* obj) {
                     ray_release(right);
                     ret = result; goto out;
                 }
-                /* peachq: offer the null-operand application to the installed
-                 * apply hook (the q layer whitelists null-tolerant wrappers,
-                 * e.g. `-8!(::)` serialize / `x~(::)` match); NULL return =
-                 * historic 'type.  Additive: byte-identical without a hook. */
-                if (g_apply_hook) {
-                    ray_t* hargs[2] = { left, right };
-                    ray_t* hr = g_apply_hook(head, hargs, 2);
-                    if (hr) {
-                        ray_release(head);
-                        ray_release(left);
-                        ray_release(right);
-                        ret = hr; goto out;
-                    }
-                }
                 int8_t lt = left->type, rt = right->type;
                 ray_release(head);
                 ray_release(left);
@@ -3135,36 +2080,9 @@ ray_t* ray_eval(ray_t* obj) {
             ray_t* result = call_lambda(head, args, argc);
             for (int64_t i = 0; i < argc; i++) ray_release(args[i]);
             ray_release(head);
-            if (RAY_IS_ERR(result))
-                add_eval_error_frame(__VM->nfo, obj);
             ret = result; goto out;
         }
         default: {
-            /* peachq: offer the noun head to the apply hook (indexing, dict/
-             * table lookup, derived-verb application).  Args are evaluated
-             * here — same discipline and cap as the LAMBDA arm — only on this
-             * would-error path, so callable dispatch pays nothing.  A NULL
-             * return declines to the historic error, byte-identical. */
-            if (g_apply_hook && n - 1 <= 64) {
-                int64_t argc = n - 1;
-                ray_t* args[64];
-                /* q/kdb: argument/index expressions evaluate RIGHT-to-left
-                 * (basics/syntax.md). */
-                int64_t erri = -1;
-                for (int64_t i = argc - 1; i >= 0; i--) {
-                    args[i] = ray_eval(elems[i + 1]);
-                    if (!args[i] || RAY_IS_ERR(args[i])) { erri = i; break; }
-                }
-                if (erri >= 0) {                    /* an arg errored: propagate */
-                    ray_t* err = args[erri] ? args[erri] : ray_error("type", NULL);
-                    for (int64_t j = erri + 1; j < argc; j++) ray_release(args[j]);
-                    ray_release(head);
-                    ret = err; goto out;
-                }
-                ray_t* r = g_apply_hook(head, args, argc);
-                for (int64_t j = 0; j < argc; j++) ray_release(args[j]);
-                if (r) { ray_release(head); ret = r; goto out; }
-            }
             int8_t head_type = head->type;
             ray_release(head);
             ret = ray_error("type", "eval: head of list is not callable, got %s", ray_type_name(head_type)); goto out;
@@ -3173,12 +2091,6 @@ ray_t* ray_eval(ray_t* obj) {
 
 out:
     __VM->eval_depth--;
-    /* End-of-top-level-expression cleanup hook. Every path that
-     * entered ray_eval — REPL, IPC, ray_eval_str, file mode — exits
-     * through here; firing ray_progress_end exactly when the depth
-     * returns to 0 guarantees the progress bar is cleared no matter
-     * which builtin drove the update (including ray_group_fn etc.
-     * that bypass ray_execute). */
     if (__VM->eval_depth == 0) ray_progress_end();
     /* §2.1 null-model invariant 16.4: every eval/op result flows through
      * here, so this is the suite-wide chokepoint that enforces "sentinel
@@ -3186,24 +2098,4 @@ out:
      * in release (see vec.h).  Errors/NULL are no-ops in the validator. */
     ray_check_null_invariant(ret);
     return ret;
-}
-
-ray_t* ray_eval_str(const char* source) {
-    ray_clear_error_trace();
-    ray_t* nfo = ray_nfo_create("repl", 4, source, strlen(source));
-    ray_t* parsed = ray_parse_with_nfo(source, nfo);
-    if (RAY_IS_ERR(parsed)) { ray_release(nfo); return parsed; }
-
-    ray_t* prev_nfo = __VM->nfo;
-    __VM->nfo = nfo;
-    ray_t* result = ray_eval(parsed);
-    __VM->nfo = prev_nfo;
-
-    ray_release(parsed);
-    ray_release(nfo);
-    /* ray_eval_str is the public top-level boundary — materialise any lazy
-     * chain before returning to callers who expect a concrete value. */
-    if (ray_is_lazy(result))
-        result = ray_lazy_materialize(result);
-    return result;
 }

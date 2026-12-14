@@ -57,8 +57,8 @@ ray_err_t ray_env_bind(int64_t sym_id, ray_t* val);
 
 /* Flat variant of ray_env_bind: writes the binding directly into the
  * global env hash without traversing dotted-segment dict upserts.
- * Used to register every fully-qualified builtin name (`.sys.gc`,
- * `.os.getenv`, …) alongside the root namespace dict, so prefix
+ * Used to register every fully-qualified builtin name (`.idx.zone`,
+ * `.attr.get`, …) alongside the root namespace dict, so prefix
  * lookup (REPL completion) enumerates them all. */
 ray_err_t ray_env_bind_flat(int64_t sym_id, ray_t* val);
 
@@ -68,8 +68,7 @@ ray_err_t ray_env_bind_flat(int64_t sym_id, ray_t* val);
  * installer) refuse such names so system bindings can't be shadowed. */
 bool ray_sym_is_reserved(int64_t sym_id);
 
-/* Resolve a name for a Rayfall expression (tree-walking eval or bytecode
- * op_resolve): returns an OWNED ref (rc >= 1) that the caller must
+/* Resolve an expression name. Returns an OWNED ref (rc >= 1) that the caller must
  * release, or NULL if undefined.  Unlike ray_env_get which returns a
  * borrowed ref and leaves refcount management to the caller, env_resolve
  * retains before returning — so name-resolution sites can drop their
@@ -115,16 +114,5 @@ ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val);
  * reads the TOP frame only and returns a BORROWED ref (or NULL). */
 ray_err_t ray_env_push_scope_barrier(void);
 ray_t*    ray_env_get_local(int64_t sym_id);
-
-/* Compiled-lambda local materialization (OP_SCOPE_BEGIN / OP_SCOPE_END).
- * bind: push a fresh frame and bind syms[i] -> slots[i] (NULL slots —
- * let-locals whose initializer hasn't run yet — are skipped) plus
- * `self` -> self_obj, so a dynamic tree-walk eval inside bytecode
- * resolves the same names the tree-walk fallback would.
- * sync: write the frame's (possibly let-updated) values back into the
- * slots, then pop the frame. */
-ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
-                             ray_t* self_obj);
-void      ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots);
 
 #endif /* RAY_ENV_H */

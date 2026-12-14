@@ -26,7 +26,7 @@
 #include "qlang/io/q_re2.h"      /* q_re2_reset — drop compiled patterns at teardown */
 #include "qlang/q_console.h"  /* q_console_help_register */
 #include "qlang/base/q_classic.h"
-#include "qlang/q_ctx.h"      /* remote-door install + q_ctx_run_src (the bootstrap loader) */
+#include "qlang/q_ctx.h"      /* q_ctx_run_src (the bootstrap loader) */
 #include "qlang/q_comment.h"  /* q_comment_boot — doc capture is inert over the core list */
 #include "qlang/eval/q_eval.h" /* q_eval_syms_reset — per-runtime teardown */
 #include "qlang/eval/q_view.h" /* q_view_reset — per-runtime view state */
@@ -36,7 +36,6 @@
 #include "qlang/help_gen.h"   /* PEACHQ_HELP_BOOTSTRAP — codegen'd from src/qlang/help.q (`.help`) */
 #include "qlang/q_pq.h"       /* q_pq_helpdb_register / q_pq_reset — the on-demand help-db door */
 #include "qlang/q_env.h"      /* q_env_init/destroy — the q K-tree lifecycle */
-#include "lang/eval.h"        /* ray_eval_set_remote_* teardown */
 #include "core/pardbg.h"
 #include <rayforce.h>
 #include <stdio.h>            /* fprintf, stderr — bootstrap diagnostics */
@@ -61,15 +60,9 @@ static int bootstrap_run(const char* src, const char* what) {
 }
 
 ray_runtime_t* q_runtime_create(int argc, char** argv) {
-    /* q owns dotted namespaces for user code, and real q has no .sys/.os/.ipc:
-     * suppress the rayfall system-plumbing namespaces for this runtime, then
-     * restore the default so a later ray_runtime_create (same process) is
-     * unaffected — the flag governs only the next builtin registration. */
-    ray_set_load_rayfall_ns(false);
     ray_pardbg_init();
     q_adverb_seam_init();
     ray_runtime_t* rt = ray_runtime_create(argc, argv);
-    ray_set_load_rayfall_ns(true);
     if (rt) {
         if (q_env_init() != RAY_OK) {              /* q's K-tree, before any binding */
             fprintf(stderr, "q bootstrap: q_env init failed\n");
@@ -83,7 +76,6 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
         q_provider_init();       /* virtual-table provider registry (int<->alias<->conn) */
         q_splay_init();        /* the splayed-table registry (headers + the map ledger) */
         q_kapi_init();         /* the RAY_QFN finalizer, so a `2:` foreign can run its destructor */
-        q_ctx_install_remote_hooks();  /* paired with the teardown in q_runtime_destroy */
         q_builtins_register();
         q_eval_apply_registry_ready();
         /* `.z.*` is an eval-time resolver, NOT a namespace: compute the
@@ -117,7 +109,6 @@ void q_runtime_destroy(ray_runtime_t* rt) {
     q_pq_reset();              /* the help-db bundle reloads into the next runtime */
     q_duckdb_reset();          /* close DuckDB handles/dbs (suite isolation) */
     q_re2_reset();             /* no compiled pattern outlives its runtime */
-    ray_eval_set_remote_value_fn(NULL);/* requests fall back to rayfall source strings */
     q_dbg_reset();             /* drop snapshot-retained lambdas before the env */
     q_handles_destroy();       /* drop handle records (open_args refs) before the env */
     q_provider_destroy();        /* drop provider records (connid refs) before the env */

@@ -19,10 +19,7 @@
  * value construction is deferred to q_dotz_resolve. */
 void q_dotz_init(int argc, char** argv);
 
-/* The name-load hook: given a sym_id, MINT and return an OWNED value for
- * `.z.f`/`.z.x`/`.z.X`, or NULL to decline.  Installed via
- * ray_eval_set_name_hook; requires an initialised sym table (holds at eval
- * time, well after q_dotz_init). */
+/* Resolve a computed .z name to an owned value, or NULL to decline. */
 ray_t* q_dotz_resolve(int64_t sym_id);
 
 /* The OS login name the process runs under (`.z.u` at the console, a hopen's user when it names none); "" if none. */

@@ -54,9 +54,7 @@ typedef struct {
  *
  * THE per-thread state object — one per thread, stable for the thread's
  * lifetime, published through `__VM`.  Process-wide state lives on
- * ray_runtime_t; everything thread-scoped lives here.  Bytecode
- * execution state is NOT here: the interpreter allocates a private
- * ray_exec_t (lang/eval.h) per invocation and never touches __VM.
+ * ray_runtime_t.
  *
  * Always initialize through ray_vm_init() — plain memset(0) leaves
  * ipc_handle at 0, which is a VALID connection handle; the sentinel
@@ -70,7 +68,6 @@ typedef struct {
     bool             restricted; /* -u connection or reval on this stack: files within the cwd */
     bool             blocked;    /* -b connection or reval on this stack: no updates */
     int32_t          id;
-    ray_t           *nfo;        /* source-info of the eval in progress (borrowed) */
     void            *heap;
     /* ── warm: per-dispatch context (core/ipc.c saves/restores) */
     int64_t          ipc_handle; /* connection handle of the hook/eval on this stack; -1 = none */
@@ -101,7 +98,6 @@ typedef struct {
     int64_t          grp_card_val[8];
     uint8_t          grp_card_n;
     /* ── cold: error paths only */
-    ray_t           *trace;      /* error trace list (owned) */
     ray_t           *raise_val;  /* pending (raise x) value (owned) */
     ray_err_info_t   err;
     /* ── big: lexical scope stack, own cache lines */
@@ -118,7 +114,6 @@ typedef struct ray_runtime_s {
     int32_t          n_vms;
     int64_t          mem_budget;   /* 80% of physical RAM, bytes */
     void            *poll;         /* opaque ray_poll_t* — see ray_runtime_(set|get)_poll */
-    void            *sys_args;     /* opaque ray_t* dict — see ray_runtime_(set|get)_sys_args */
 } ray_runtime_t;
 
 /* Global runtime + per-thread VM */
@@ -134,13 +129,6 @@ void           ray_runtime_destroy(ray_runtime_t* rt);
  * pulling poll.h into runtime.h. */
 void  ray_runtime_set_poll(void* poll);
 void* ray_runtime_get_poll(void);
-
-/* Application arguments.  The host (main.c) builds a dict from argv via
- * ray_build_sys_args and registers it here; the `.sys.args` builtin reads
- * it back.  set takes ownership (released in ray_runtime_destroy). */
-void   ray_runtime_set_sys_args(void* dict);
-void*  ray_runtime_get_sys_args(void);
-ray_t* ray_build_sys_args(int argc, char** argv);
 
 /* Error API — allocates ray_t with type=RAY_ERROR, sets __VM->err.msg */
 ray_t* ray_error(const char* code, const char* fmt, ...);

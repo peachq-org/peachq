@@ -28,7 +28,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "lang/nfo.h"
 #include "core/platform.h"   /* RAY_INLINE */
 
 /* ===== Function Attribute Flags (stored in attrs byte) ===== */
@@ -59,202 +58,28 @@ typedef ray_t* (*ray_vary_fn)(ray_t**, int64_t);
 #define RAY_FN_OPCODE(fn)        (*(uint16_t*)(fn)->aux)
 #define RAY_FN_SET_OPCODE(fn,op) (*(uint16_t*)(fn)->aux = (uint16_t)(op))
 
-/* ===== VM Bytecode Opcodes ===== */
-
-enum {
-    OP_RET = 0,       /* return top of stack */
-    OP_JMP,           /* unconditional jump (2-byte signed offset) */
-    OP_JMPF,          /* jump if false (2-byte signed offset) */
-    OP_LOADCONST,     /* push constant pool[operand] (1-byte index) */
-    OP_LOADENV,       /* push local variable (1-byte slot index) */
-    OP_STOREENV,      /* pop and store into local (1-byte slot index) */
-    OP_POP,           /* discard top of stack */
-    OP_RESOLVE,       /* resolve global name: constant pool[operand] is sym_id */
-    OP_CALL1,         /* call unary: pop fn + 1 arg, push result */
-    OP_CALL2,         /* call binary: pop fn + 2 args, push result */
-    OP_CALLN,         /* call variadic: operand = argc, pop fn + N args */
-    OP_CALLF,         /* call compiled lambda: push frame, jump to callee */
-    OP_CALLS,         /* tail call: reuse frame */
-    OP_CALLD,         /* dynamic dispatch: fallback to ray_eval() */
-    OP_DUP,           /* duplicate top of stack */
-    OP_LOADCONST_W,   /* push constant pool[operand] (2-byte index) */
-    OP_RESOLVE_W,     /* resolve global name: 2-byte constant pool index */
-    OP_TRAP,          /* push trap frame, 2-byte handler offset */
-    OP_TRAP_END,      /* pop trap frame (success path) */
-    OP_STOREGLOBAL,   /* bind global: cpool[operand] is sym_id; value stays on stack (1-byte index) */
-    OP_STOREGLOBAL_W, /* bind global: 2-byte constant pool index */
-    OP_SCOPE_BEGIN,   /* pop sym-id vec; push scope frame binding the live
-                       * locals (+ self) so a following OP_CALLD's tree-walk
-                       * eval can resolve them */
-    OP_SCOPE_END,     /* pop sym-id vec; sync frame values back into the
-                       * local slots, pop the frame (leaves the CALLD result
-                       * on the stack) */
-    OP_TRYH,          /* try-handler dispatch: pop err_val + handler; if
-                       * handler is callable, call it with err_val, else
-                       * push handler as a fallback value */
-    OP_FORCE,         /* materialize TOS if it is a lazy handle (so a
-                       * let-bound local holds a concrete, reusable value) */
-    OP__COUNT
-};
-
-/* ===== Compiled Lambda Layout =====
- *
- * A RAY_LAMBDA object with attrs & RAY_FN_COMPILED stores compiled
- * bytecode in its data area:
- *
- *   data[0] = ray_t* params_list   (same as interpreted)
- *   data[1] = ray_t* body          (parsed body, same as interpreted)
- *   data[2] = ray_t* bytecode      (RAY_U8 vector of opcodes)
- *   data[3] = ray_t* constants     (RAY_LIST of constant pool entries)
- *   data[4] = int32_t n_locals    (number of local slots needed)
- *   data[5] = ray_t* nfo          (source location info, NULL if absent)
- *   data[6] = ray_t* dbg          (debug metadata, NULL if absent)
- */
-
-#define RAY_FN_COMPILED  0x40   /* lambda has been compiled to bytecode */
-
-/* peachq: q-wrapper lowering marker — a TYPE-SCOPED alias of RAY_FN_COMPILED
- * (0x40), matching the codebase's existing 0x20 dual-use (RAY_FN_RESTRICTED on
- * fn values vs ATTR_QUOTED on -RAY_SYM atoms).  RAY_FN_COMPILED is set ONLY on
- * RAY_LAMBDA objects; `ray_head_is_fn_value` (below) inspects ONLY
- * RAY_UNARY/BINARY/VARY builtin values, where 0x40 is otherwise unused, so on
- * those types the bit unambiguously means Q_LOWER.  No builtin registration
- * sets 0x40.  Set on a q-registry-blessed wrapper (`= <> # _`) whose aux-name
- * holds the CANONICAL rayfall verb it lowers to (`=`->"==", `<>`->"!=",
- * `#`->"take", `_`->"drop") so the compiler / query DAG name-route it even
- * though it is not env-identical.
- * INVARIANT: only ever set on a value whose aux-name is a NON-INTRINSIC,
- * non-special-form rayfall name (not set/let/if/do/fn/self/try/return/eval/
- * resolve) — else head_named name-routing in compile_list would mis-lower it as
- * that intrinsic.  The four wrapper targets (== != take drop) all satisfy this. */
 #define RAY_FN_Q_LOWER   0x40
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
 #define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])
-#define LAMBDA_BC(lam)        (((ray_t**)ray_data(lam))[2])
-#define LAMBDA_CONSTS(lam)    (((ray_t**)ray_data(lam))[3])
-#define LAMBDA_NLOCALS(lam)   (*((int32_t*)&((ray_t**)ray_data(lam))[4]))
-#define LAMBDA_NFO(lam)       (((ray_t**)ray_data(lam))[5])
-#define LAMBDA_DBG(lam)       (((ray_t**)ray_data(lam))[6])
 
-#define LAMBDA_IS_COMPILED(lam) ((lam)->attrs & RAY_FN_COMPILED)
+/* ===== Engine API ===== */
 
-/* ===== Bytecode execution state =====
- *
- * Per-invocation interpreter state, allocated by the executor for each
- * compiled-lambda call and freed on return.  This is NOT the per-thread
- * VM — that is ray_vm_t in core/runtime.h, which stays stable for the
- * thread's lifetime while any number of ray_exec_t frames come and go. */
-
-#define VM_STACK_SIZE 1024
-
-typedef struct {
-    ray_t   *fn;     /* lambda being executed */
-    int32_t fp;     /* frame pointer */
-    int32_t ip;     /* instruction pointer */
-} vm_ctx_t;
-
-typedef struct {
-    int32_t  rp;        /* return stack depth at trap point */
-    int32_t  sp;        /* stack depth at trap point */
-    int32_t  handler_ip;/* IP of handler code */
-    ray_t    *fn;        /* function containing handler code */
-    int32_t  fp;        /* frame pointer at trap point */
-    int32_t  n_locals;  /* n_locals at trap point */
-    int32_t  scope_depth; /* env scope depth at trap point — an error inside
-                           * an OP_SCOPE_BEGIN..END window must unwind the
-                           * materialized frame(s) before the handler runs */
-} vm_trap_t;
-
-#define VM_TRAP_SIZE 16
-
-typedef struct {
-    int32_t  sp;                    /* stack pointer */
-    int32_t  fp;                    /* frame pointer */
-    int32_t  rp;                    /* return stack pointer */
-    ray_t    *fn;                    /* current lambda */
-    int32_t  tp;                    /* trap stack pointer */
-    ray_t    *ps[VM_STACK_SIZE];     /* program stack */
-    vm_ctx_t rs[VM_STACK_SIZE];     /* return stack */
-    vm_trap_t ts[VM_TRAP_SIZE];     /* trap frames */
-} ray_exec_t;
-
-/* ===== Public API ===== */
-
-/* Initialize the Rayfall runtime: symbols, environment, builtins. */
+/* Initialize the engine environment and builtins. */
 ray_err_t ray_lang_init(void);
 void     ray_lang_destroy(void);
 
 /* Evaluate a parsed ray_t object tree. */
 ray_t* ray_eval(ray_t* obj);
 
-/* Parse + eval convenience. */
-ray_t* ray_eval_str(const char* source);
-
-/* Compile a lambda's body to bytecode. Called lazily on first invocation. */
-void ray_compile(ray_t* lambda);
-
-/* Reset compiler cached state (call from ray_lang_destroy). */
-void ray_compile_reset(void);
-
-/* Look up the source span for a bytecode IP from a lambda's debug vector.
- * Returns a span with id==0 if not found. */
-ray_span_t ray_bc_dbg_get(ray_t* dbg, int32_t ip);
-
 /* Print a ray_t value to a FILE stream. */
 void ray_lang_print(FILE* fp, ray_t* val);
 
-/* peachq: noun-head apply hook (piece 2c) — called from BOTH non-callable
- * failure sites (the tree-walk eval default arm and the VM generic-apply
- * default arm) with the EVALUATED head and EVALUATED args (all borrowed).
- * Returns an OWNED result, or NULL to decline — the caller then raises its
- * original "not callable" error, byte-identical.  A NULL hook (the default)
- * preserves historic behaviour exactly; the q layer registers its dispatcher
- * at boot (q_builtins_register). */
-typedef ray_t* (*ray_apply_hook_t)(ray_t* head, ray_t** args, int64_t n);
-void ray_eval_set_apply_hook(ray_apply_hook_t hook);
-
-/* peachq: an IPC request with no .z.pg/.z.ps.  The q runtime installs a hook answering `value` of the message
- * (BORROWED in, OWNED out); without one a source string runs through ray_eval_str (rayfall, the engine binary's
- * IPC dialect) and any other message is 'nyi. */
-typedef ray_t* (*ray_remote_value_fn_t)(ray_t* msg);
-void   ray_eval_set_remote_value_fn(ray_remote_value_fn_t fn);
-bool   ray_eval_remote_value_installed(void);   /* q runtime present? (IPC text dialect) */
-ray_t* ray_eval_remote_value(ray_t* msg);
-
-/* peachq: eval-time computed-name resolver (the `.z.*` mechanism).  Called at
- * every name-LOAD site (tree-walk atom deref + VM op_resolve/op_resolve_w)
- * when env resolution MISSES, BEFORE raising `'name`.  `.z` is NOT a namespace
- * or dict — the evaluator fills a `.z.<name>` reference with a computed value
- * the way q fills `.z.p`.  The q layer installs a resolver (q_dotz_resolve) at
- * boot that returns process-constant values for `.z.f`/`.z.x`/`.z.X`.  Given a
- * sym_id, returns an OWNED value (rc>=1), or NULL to decline (→ historic
- * `'name`).  A NULL hook (the default) preserves historic behaviour exactly. */
-typedef ray_t* (*ray_name_hook_t)(int64_t sym_id);
-void ray_eval_set_name_hook(ray_name_hook_t hook);
-
-/* Gate the rayfall system-plumbing namespaces (.sys/.os/.ipc/.fs/.repl/.log/
- * .time) at builtin registration.  Defaults ON (rayforce persona unchanged);
- * the q runtime flips it OFF before creating its runtime so those namespaces
- * are absent under q, then restores the default.  Must be set BEFORE
- * ray_runtime_create (registration happens inside it). */
-void ray_set_load_rayfall_ns(bool on);
-
 /* Interrupt support: allow external code (REPL signal handler) to request
- * that the evaluator abort early.  ray_eval() and the bytecode VM check
- * this flag at function-call and loop boundaries. */
+ * that expression evaluation abort early. */
 void ray_eval_request_interrupt(void);
 void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
-
-/* Return the current eval context's nfo (source location) object, or NULL. */
-ray_t* ray_eval_get_nfo(void);
-void   ray_eval_set_nfo(ray_t* nfo);
-
-/* Error trace: list of [span_i64, filename, fn_name, source] frames built when
- * a VM error propagates without a trap.  Cleared at the start of ray_eval_str. */
-ray_t* ray_get_error_trace(void);
-void   ray_clear_error_trace(void);
 
 /* Restricted mode: when true, builtins with RAY_FN_RESTRICTED are blocked. */
 void ray_eval_set_restricted(bool on);
@@ -263,7 +88,7 @@ bool ray_eval_get_restricted(void);
 void ray_eval_set_blocked(bool on);
 bool ray_eval_get_blocked(void);
 
-/* ===== Rayfall Builtin Functions ===== */
+/* ===== Engine builtins ===== */
 
 /* Arithmetic */
 ray_t* ray_add_fn(ray_t* a, ray_t* b);
@@ -395,8 +220,8 @@ ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr);
 
 /* ── Call-head descriptor (ADR 0002 Option A) ──────────────────────────────
  * peachq commits to one object model: a q parse tree is a `ray_t` whose call
- * heads are function VALUES (`parse "2+3"` -> `(+<fn>; 2; 3)`).  rayfall's
- * compiler and query/DAG planner historically key on name-reference SYMBOL
+ * heads are function VALUES (`parse "2+3"` -> `(+<fn>; 2; 3)`).  The query
+ * planner keys on name-reference SYMBOL
  * heads (`-RAY_SYM`), so a value head would miss special-form detection and
  * `resolve_*_dag`.  This helper is the SINGLE place that recognises a
  * function-value head and yields the two things the sym-keyed sites need: the
@@ -438,8 +263,7 @@ static inline bool ray_head_is_fn_value(ray_t* head, int64_t* out_sym,
                  * binding of its aux-name but explicitly opts into routing by
                  * that canonical name (== != take drop), so it hits the same
                  * DAG op / decline as the like-named builtin.  Its own impl
-                 * still runs when the value is CALLED (compile.c uses head_fn;
-                 * eval uses the fn pointer), so string `=` / arg-swap `#`
+                 * still runs when called directly, so string `=` / arg-swap `#`
                  * semantics survive.  Gating on `!env_identical` keeps the
                  * blessing scoped to genuine wrappers: an accidental flag on a
                  * real builtin would already route canonically above, and a

@@ -102,8 +102,6 @@ void q_ctx_run_value_src(const char* s, size_t n, FILE* out, FILE* err);
  * abort the load.  An abort is reported here; the return is q_ctx_run_src's. */
 int q_ctx_run_console_src(const char* s, FILE* out, FILE* err);
 
-void q_ctx_install_remote_hooks(void);   /* handle 0's answer (q_ctx_remote_call, fn NULL); q_runtime tears down */
-
 int q_ctx_interrupt_take(int served);   /* consume the pending SIGINT (eval + editor flags), 1 if any; served: seen */
 
 void q_ctx_callback_begin(void);   /* an event-loop callback runs inside: the outermost drops a stale SIGINT */

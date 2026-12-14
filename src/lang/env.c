@@ -109,17 +109,13 @@ static struct {
 /* ---- Local scope stack ---- */
 
 /* The scope stack lives on the per-thread VM (core/runtime.h) — one
- * per thread, stable across bytecode invocations.  ray_scope_frame_t
+ * per thread, stable across calls.  ray_scope_frame_t
  * and the caps (RAY_SCOPE_CAP / RAY_FRAME_CAP) are defined there.
  * Callers reach env state through eval, whose entry guard rejects
  * threads with no bound VM, so plain __VM derefs are safe below. */
 
 int32_t ray_env_scope_depth(void) { return __VM ? __VM->scope_depth : 0; }
 int32_t ray_env_global_count(void) { return g_env.count; }
-
-/* Cached `self` sym id for ray_env_scope_bind — interned once per sym
- * table generation; invalidated in ray_env_destroy. */
-static int64_t g_self_sym = -1;
 
 ray_err_t ray_env_init(void) {
     memset(&g_env, 0, sizeof(g_env));
@@ -134,9 +130,6 @@ void ray_env_destroy(void) {
         if (g_env.vals[i]) ray_release(g_env.vals[i]);
     }
     memset(&g_env, 0, sizeof(g_env));
-    /* The runtime destroy path tears the sym table down too, so the cached
-     * `self` id is stale by the time the next runtime spins up. */
-    g_self_sym = -1;
 }
 
 /* Flat (non-dotted) lookup — scope stack top-down, then global env.
@@ -158,7 +151,7 @@ static ray_t* env_lookup_flat(int64_t sym_id) {
 
 ray_t* ray_env_get(int64_t sym_id) {
     /* Flat lookup first — covers every non-dotted name AND every
-     * reserved builtin like `.sys.gc` which is bound both flat (for
+     * reserved builtin like `.idx.zone` which is bound both flat (for
      * O(1) resolution + prefix enumeration) and inside the `.sys`
      * namespace dict (for REPL introspection). */
     ray_t* flat = env_lookup_flat(sym_id);
@@ -194,7 +187,7 @@ ray_t* ray_env_get(int64_t sym_id) {
  * has a different retain contract from ray_env_get. */
 ray_t* ray_env_resolve(int64_t sym_id) {
     /* Flat lookup first — short-circuits dotted reserved builtins
-     * (`.sys.gc`, `.os.getenv`, …) that are additionally bound flat
+     * (`.idx.zone`, `.attr.get`, …) that are additionally bound flat
      * alongside their namespace dict.  Non-dotted names take the
      * same path. */
     ray_t* flat = env_lookup_flat(sym_id);
@@ -622,56 +615,6 @@ void ray_env_pop_scope(void) {
     f->count = 0;
 }
 
-/* Materialize compiled-lambda locals into a fresh scope frame — the
- * compiled counterpart of call_lambda's tree-walk frame.  A runtime
- * special form re-evaluates its argument ASTs via ray_eval, which
- * resolves names through scope frames + globals and cannot see the
- * caller's bytecode slots; this bridges the two.  NULL slots are
- * let-locals whose initializer hasn't executed yet: in the tree walker
- * they wouldn't be bound at this point either, so they're skipped. */
-ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
-                             ray_t* self_obj) {
-    ray_err_t err = ray_env_push_scope();
-    if (err != RAY_OK) return err;
-    if (self_obj) {
-        if (g_self_sym < 0) g_self_sym = ray_sym_intern("self", 4);
-        (void)ray_env_set_local(g_self_sym, self_obj);
-    }
-    for (int32_t i = 0; i < n; i++) {
-        if (!slots[i]) continue;
-        ray_err_t e = ray_env_set_local(syms[i], slots[i]);
-        if (e != RAY_OK && e != RAY_ERR_RESERVED) {
-            ray_env_pop_scope();
-            return e;
-        }
-    }
-    return RAY_OK;
-}
-
-/* Sync the materialized frame back into the slots and pop it.  Only
- * syms from the compiler's table sync — a `let` inside the dynamic
- * eval that introduced a name the compiler never saw has no slot to
- * land in (the tree walker would keep it in the lambda frame; compiled
- * code drops it with this frame — names must be introduced lexically
- * for the compiler to allocate a slot, same as before). */
-void ray_env_scope_sync(const int64_t* syms, int32_t n, ray_t** slots) {
-    if (__VM->scope_depth > 0) {
-        ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
-        for (int32_t i = 0; i < n; i++) {
-            for (int32_t k = 0; k < f->count; k++) {
-                if (f->keys[k] != syms[i]) continue;
-                if (f->vals[k] != slots[i]) {
-                    ray_retain(f->vals[k]);
-                    if (slots[i]) ray_release(slots[i]);
-                    slots[i] = f->vals[k];
-                }
-                break;
-            }
-        }
-    }
-    ray_env_pop_scope();
-}
-
 /* ---- Iteration ---- */
 
 int32_t ray_env_list(int64_t* sym_ids, ray_t** vals, int32_t max_entries) {
@@ -748,8 +691,8 @@ int64_t ray_env_lookup_prefix(const char* prefix, int64_t len,
 ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val) {
     /* Reserved names (.sys.*, .os.*, .csv.*, .ipc.*) can only be
      * populated by builtin registration (ray_env_bind).  Refuse at
-     * every user-reachable binding path so `(let .sys.gc 99)` or a
-     * lambda parameter named `.sys.gc` cannot shadow the builtin. */
+     * every user-reachable binding path so `(let .idx.zone 99)` or a
+     * lambda parameter named `.idx.zone` cannot shadow the builtin. */
     if (ray_sym_is_reserved(sym_id))
         return RAY_ERR_RESERVED;
     if (__VM->scope_depth <= 0) return ray_env_set(sym_id, val);

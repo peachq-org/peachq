@@ -701,16 +701,9 @@ ray_t* ray_xrank_fn(ray_t* n_obj, ray_t* vec);
 
 /* System builtins (formerly static in eval.c, now in system.c) */
 ray_t* ray_eval_builtin_fn(ray_t* x);
-ray_t* ray_parse_builtin_fn(ray_t* x);
 ray_t* ray_print_fn(ray_t** args, int64_t n);
 ray_t* ray_meta_fn(ray_t* x);
-ray_t* ray_gc_fn(ray_t** args, int64_t n);
-ray_t* ray_system_fn(ray_t* x);
 ray_t* ray_getenv_fn(ray_t* x);
-/* Filesystem metadata under .fs.* (issue #36).  Lean two: size +
- * directory-list.  Existence/is-file/is-dir reachable via try on
- * either of these. */
-ray_t* ray_fs_size_fn(ray_t* x);
 ray_t* ray_fs_list_fn(ray_t* x);
 ray_t* ray_setenv_fn(ray_t* name, ray_t* val);
 ray_t* ray_quote_fn(ray_t** args, int64_t n);
@@ -719,19 +712,10 @@ ray_t* ray_rc_fn(ray_t* x);
 ray_t* ray_diverse_fn(ray_t* x);
 ray_t* ray_get_fn(ray_t* dict, ray_t* key);
 ray_t* ray_remove_fn(ray_t* dict, ray_t* key);
-ray_t* ray_time_now_fn       (ray_t** args, int64_t n);
-ray_t* ray_time_timer_set_fn (ray_t** args, int64_t n);
-ray_t* ray_time_timer_del_fn (ray_t*  id);
 ray_t* ray_env_fn(ray_t* x);
-ray_t* ray_internals_fn(ray_t** args, int64_t n);
-ray_t* ray_memstat_fn(ray_t** args, int64_t n);
-ray_t* ray_sysinfo_fn(ray_t** args, int64_t n);
-ray_t* ray_sys_args_fn(ray_t** args, int64_t n);
-ray_t* ray_hopen_fn(ray_t** args, int64_t n);
 ray_t* ray_hclose_fn(ray_t* x);
 ray_t* ray_hsend_fn(ray_t* handle, ray_t* msg);
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg);
-ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n);
 ray_t* ray_guid_fn(ray_t* n_arg);
 
 /* Group (formerly static in eval.c, now extern for query.c) */
@@ -747,7 +731,6 @@ ray_t* ray_exit_fn(ray_t* arg);
 ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val);
 ray_t* ray_type_fn(ray_t* val);
 ray_t* ray_read_file_fn(ray_t* path_obj);
-ray_t* ray_load_file_fn(ray_t* path_obj);
 ray_t* ray_write_file_fn(ray_t* path_obj, ray_t* content);
 
 /* Misc builtins (formerly in eval.c, now in ops/builtins.c) */

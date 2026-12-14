@@ -55,16 +55,7 @@ ray_t* ray_temporal_extract(ray_t* input, int field);
  * dotted walk that has no container-type-dependent dispatch. */
 int ray_temporal_field_from_sym(int64_t sym_id);
 
-/* Truncate a temporal value/vector to day boundary (`kind == 0`) or to
- * time-of-day (`kind == 1`, i.e. microseconds within the current day).
- * Returns a freshly-allocated RAY_TIMESTAMP-typed ray_t* (caller-owned);
- * nulls in the input propagate to nulls in the output.  `kind` uses
- * RAY_EXTRACT_DAY (for `.date`) or RAY_EXTRACT_SECOND (for `.time`) so
- * the set of codes stays consistent with exec_date_trunc.  Returns
- * ray_error("type", ...) if input isn't a supported temporal type. */
-ray_t* ray_temporal_truncate(ray_t* input, int kind);
-
-/* Dotted-segment sym → truncate kind (see above).  Returns -1 if the
+/* Dotted-segment sym → truncate kind (RAY_EXTRACT_*).  Returns -1 if the
  * segment isn't one of the truncate-flavoured names (`date` / `time`). */
 int ray_temporal_trunc_from_sym(int64_t sym_id);
 
@@ -80,11 +71,5 @@ ray_t* ray_extract_mm_fn(ray_t* x);
 ray_t* ray_extract_dd_fn(ray_t* x);
 ray_t* ray_extract_dow_fn(ray_t* x);
 ray_t* ray_extract_doy_fn(ray_t* x);
-
-/* Dotted-segment sym → the unary accessor kernel: the extract wrappers
- * above plus the date/time clocks (`ts.hh`, `d.dd`, `p.date`).  NULL when
- * the segment is not an accessor — the ONE spelling roster for dotted-walk
- * resolvers. */
-ray_t* (*ray_temporal_accessor(int64_t sym_id))(ray_t*);
 
 #endif /* RAY_OPS_TEMPORAL_H */

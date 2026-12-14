@@ -45,9 +45,7 @@
  *              grammar).  Whole-payload consumption is enforced; trailing
  *              bytes are protocol corruption and close the connection.
  *   dispatch   `.z.pg` / `.z.ps` take precedence (they receive the
- *              decoded object); otherwise ray_eval_remote_value answers as
- *              handle 0 — `value` of the message, one application, never
- *              ray_eval (rayfall source strings in the bare engine binary).
+ *              decoded object). Otherwise q evaluates the message as handle 0.
  *   auth/eval  matches kdb: an authenticated connection gets full eval;
  *              restriction only via the -u restricted flag, which still
  *              wraps every inbound eval.
@@ -276,12 +274,8 @@ static bool validate_creds_file(const uint8_t* buf, size_t cred_len) {
  * They are ORDINARY q globals (ref/dotz.md): the environment stores them
  * under their kdb names and this file resolves one when it fires.
  *
- * `__VM->ipc_handle` is the per-thread value `.ipc.handle` reads back
- * to Rayfall.  Each dispatch saves/restores it around the invocation,
- * so a hook that opens its own connection (calling `.ipc.handle` inside
- * a nested `.ipc.send` round-trip) still sees the outer handle when its
- * body resumes.  Default value -1 means "no hook is currently on the
- * stack" — exposed verbatim through the builtin.
+ * Each dispatch saves and restores the current selector id so nested
+ * round trips see the right connection. Outside dispatch it is -1.
  *
  * Errors:
  *   - .z.po / .z.pc / .z.ps / .z.bm: logged to stderr, swallowed.
@@ -342,14 +336,6 @@ int64_t ray_ipc_current_fd(void) {
     return (sel && sel->type == RAY_SEL_SOCKET) ? sel->fd : -1;
 }
 
-/* Is this a q value the q apply seam can apply?  A carrier, and every native —
- * `.z.pg:value` is the documented default handler (ref/dotz.md:670), so a
- * primitive must install exactly as `{value x}` does. */
-static bool hook_is_q(const ray_t* fn) {
-    return fn->type == RAY_QFN   || fn->type == RAY_UNARY ||
-           fn->type == RAY_BINARY || fn->type == RAY_VARY;
-}
-
 /* Fetch the hook if one is installed and is in fact applicable.
  * Non-function bindings (`.z.po:22` is legal in kdb) yield NULL — caller
  * falls back to default behaviour.  Returns a borrowed ref; do not
@@ -357,19 +343,11 @@ static bool hook_is_q(const ray_t* fn) {
 static ray_t* hook_lookup(int idx) {
     if (idx < 0 || idx >= IPC_HOOK_COUNT) return NULL;
     ray_t* fn = q_env_get(ray_sym_intern_runtime(IPC_HOOK_NAMES[idx], 5));
-    if (!fn || (fn->type != RAY_LAMBDA && !hook_is_q(fn))) return NULL;
-    return fn;
+    return fn && (fn->type == RAY_QFN || fn->type == RAY_LAMBDA || q_eval_apply_is_fnval(fn)) ? fn : NULL;
 }
-
-/* Fire a hook value: q values go through the q value-apply entry, engine
- * lambdas through the base call path (ipc.c is peachq-owned — the one
- * core-file consumer of the q apply seam). */
 static ray_t* hook_fire(ray_t* fn, ray_t** args, int64_t n) {
     ray_retain(fn);                     /* a body that rebinds `.z` or its own name frees what we hold */
-    ray_t* r = hook_is_q(fn) ? q_eval_apply_value(fn, args, n)
-             : n == 1        ? call_fn1(fn, args[0])
-             : n == 2        ? call_fn2(fn, args[0], args[1])
-             :                 call_lambda(fn, args, n);
+    ray_t* r = q_eval_apply_value(fn, args, n);
     ray_release(fn);
     return r;
 }
@@ -391,28 +369,20 @@ static ray_ipc_closed_fn g_closed_fn = NULL;
 void ray_ipc_set_closed_fn(ray_ipc_closed_fn fn) { g_closed_fn = fn; }
 
 /* The handle a hook receives: a q hook (.z.po/.z.pc/.z.bm) gets the socket fd
- * as an int — what `.z.w` answers and `.z.H` lists, unless the q layer answers
- * for that connection (fd, stamp) — while an engine lambda keeps the selector
- * id `.ipc.post` / `.ipc.send` / `.ipc.close` expect. */
-static int64_t hook_handle(ray_t* fn, int64_t handle, int64_t fd, int64_t stamp) {
-    if (!hook_is_q(fn)) return handle;
+ * as an int, using the q mapping for the connection when installed. */
+static int32_t hook_handle(int64_t fd, int64_t stamp) {
     return (int32_t)(g_hook_fd_fn ? g_hook_fd_fn(fd, stamp) : fd);
-}
-
-static ray_t* hook_handle_arg(ray_t* fn, int64_t h) {
-    return hook_is_q(fn) ? make_i32((int32_t)h) : make_i64(h);
 }
 
 /* Call a single-arg hook for lifecycle events (on.open / on.close).
  * Errors are logged and swallowed — a buggy logging hook must never
  * wedge connection teardown.  `poll` is the poll the connection lives
- * in, exposed thread-locally so the hook body can use the handle with
- * `.ipc.post` / `.ipc.send` / `.ipc.close`. */
+ * in, exposed thread-locally while the hook runs. */
 static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle, int64_t fd, int64_t stamp) {
     ray_t* fn = hook_lookup(idx);
     if (!fn) return;
-    int64_t h = hook_handle(fn, handle, fd, stamp);
-    ray_t* arg = hook_handle_arg(fn, h);
+    int32_t h = hook_handle(fd, stamp);
+    ray_t* arg = make_i32(h);
     if (!arg || RAY_IS_ERR(arg)) { if (arg) ray_release(arg); return; }
     int64_t prev = ipc_ctx_handle();
     ray_poll_t* prev_poll = ipc_ctx_poll();
@@ -443,8 +413,8 @@ static void hook_call_badmsg(ray_poll_t* poll, int64_t handle, int64_t fd, int64
     if (!mb || RAY_IS_ERR(mb)) { if (mb) ray_error_free(mb); return; }
     memcpy(ray_data(mb), bytes, len);
     mb->len = (int64_t)len;
-    int64_t hv = hook_handle(fn, handle, fd, stamp);
-    ray_t* h = hook_handle_arg(fn, hv);
+    int32_t hv = hook_handle(fd, stamp);
+    ray_t* h = make_i32(hv);
     if (!h || RAY_IS_ERR(h)) {
         if (h) ray_error_free(h);
         ray_release(mb);
@@ -496,23 +466,16 @@ static int hook_call_auth(ray_poll_t* poll, int64_t handle,
     /* Dialect seam: `.z.pw` receives "the user ID (as a symbol) and password
      * (as a string)" (ref/dotz.md) — asymmetric, and the user is the same
      * interned id `.z.u` answers with inside the hook, so a server's own
-     * ``u~`bob`` holds.  The password stays a char vector (string-C3); a
-     * pure-rayfall process keeps the legacy string atoms on both. */
-    int q_dialect = ray_eval_remote_value_installed();
-    ray_t* u;
-    if (q_dialect) {
-        /* Interning HERE, past the no-hook exit, keeps conn_user_sym's rule
-         * that an unconsulted handshake never grows the symbol table.  A
-         * failed intern is id -1, and ray_sym(-1) is a well-formed atom the
-         * RAY_IS_ERR guard below cannot see — so reject, or a hook shaped
-         * `{[u;p] not u in banned}` would ADMIT the unnameable. */
-        int64_t usym = ray_sym_intern_runtime(upart, ulen);
-        if (usym < 0) return 0;
-        u = ray_sym(usym);
-    } else {
-        u = ray_str(upart, ulen);
-    }
-    ray_t* p = q_dialect ? ray_charv(ppart, (int64_t)plen) : ray_str(ppart, plen);
+     * ``u~`bob`` holds. The password stays a char vector. */
+    /* Interning HERE, past the no-hook exit, keeps conn_user_sym's rule
+     * that an unconsulted handshake never grows the symbol table.  A
+     * failed intern is id -1, and ray_sym(-1) is a well-formed atom the
+     * RAY_IS_ERR guard below cannot see — so reject, or a hook shaped
+     * `{[u;p] not u in banned}` would ADMIT the unnameable. */
+    int64_t usym = ray_sym_intern_runtime(upart, ulen);
+    if (usym < 0) return 0;
+    ray_t* u = ray_sym(usym);
+    ray_t* p = ray_charv(ppart, (int64_t)plen);
     if (!u || !p || RAY_IS_ERR(u) || RAY_IS_ERR(p)) {
         if (u && !RAY_IS_ERR(u)) ray_release(u);
         if (p && !RAY_IS_ERR(p)) ray_release(p);
@@ -668,28 +631,9 @@ static int ipc_dispatch(uint8_t msgtype, uint8_t* payload, size_t plen,
     int hook_idx = (msgtype == RAY_IPC_MSG_SYNC) ? IPC_HOOK_SYNC
                                                  : IPC_HOOK_ASYNC;
     ray_t* hook = hook_lookup(hook_idx);
-    ray_t* result = NULL;
-
     int async = msgtype == RAY_IPC_MSG_ASYNC;
-    if (hook && !hook_is_q(hook)) {
-        /* Dialect seam (string-C3): wire text decodes to a char vector; a
-         * pure-rayfall process (no q runtime hook installed) still expects
-         * the legacy string atom. */
-        if (msg->type == RAY_CHARV && !ray_eval_remote_value_installed()) {
-            ray_t* s = ray_str((const char*)ray_data(msg), (size_t)msg->len);
-            ray_release(msg);
-            msg = s;
-        }
-        result = async ? hook_fire_swallowed(hook, &msg, 1) : hook_fire(hook, &msg, 1);
-        ray_release(msg);
-    } else if (ray_eval_remote_value_installed()) {
-        /* q: the handler, or handle 0's `value` of the message, under `\e` — the q layer shows an async error */
-        result = q_ctx_remote_call(hook, msg, async ? Q_CTX_ASYNC : Q_CTX_SYNC, NULL, NULL);
-        ray_release(msg);
-    } else {
-        result = ray_eval_remote_value(msg);
-        ray_release(msg);
-    }
+    ray_t* result = q_ctx_remote_call(hook, msg, async ? Q_CTX_ASYNC : Q_CTX_SYNC, NULL, NULL);
+    ray_release(msg);
     if (async && result && RAY_IS_ERR(result)) {   /* async never sends a response */
         ray_error_free(result);
         result = NULL;
@@ -1261,7 +1205,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     ray_eval_set_restricted(cd->restricted);
     ray_eval_set_blocked(cd->blocked);
 
-    /* Expose this connection's selector id to `.ipc.handle` (and its
+    /* Expose this connection's selector id to the hook (and its
      * poll to handle resolution) for the duration of any hook that
      * runs inside the dispatch.  Save/restore so a hook that itself
      * opens a nested IPC round-trip doesn't leave the wrong handle
@@ -1333,7 +1277,7 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
 {
     bool conn = sel->data != NULL;
     /* Fire `.z.pc` BEFORE tearing the per-conn state down so a
-     * hook reading `.ipc.handle` still sees this connection's id, and
+     * hook reading the current handle still sees this connection's id, and
      * before the listener's own close path (which would otherwise also
      * route through here) runs the hook with a stale fd.  Guard on:
      *   - sel->data: the listener itself has no conn data.
@@ -1444,7 +1388,7 @@ static ray_selector_t* conn_resolve(ray_poll_t** poll_out, int64_t handle)
  * the active poll's selector table for the IPC connection whose fd matches,
  * applying the same read_fn filter conn_resolve uses so a listener/stdin fd
  * can never be selected.  Both return -1 on no match.  These do NOT alter
- * ray_ipc_connect's return value — rayfall still sees the selector id. */
+ * ray_ipc_connect's return value — the C client receives the selector id. */
 int64_t ray_ipc_fd_of_handle(int64_t handle)
 {
     ray_selector_t* sel = conn_resolve(NULL, handle);

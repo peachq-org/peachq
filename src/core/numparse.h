@@ -27,7 +27,7 @@
 /* ============================================================================
  * numparse — unified (ptr, len) → value parsers
  *
- * Used by both the language tokenizer (src/lang/parse.c) and the CSV
+ * Used by both the q tokenizer and the CSV
  * readers.  All parsers share the same shape:
  *
  *     size_t consumed = ray_parse_X(src, len, &out);
