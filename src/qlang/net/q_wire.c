@@ -712,6 +712,7 @@ typedef struct {
     int    serde;       /* serde mode: ext band on, list collapse off */
     int    disk;        /* an image off disk: its attribute bytes are trusted, as kdb trusts them */
     ray_t* verr;        /* the first error that is a value's own, not the structure's (D0731b) */
+    int    malformed;   /* a grammar check failed or a request exceeds the image */
     int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
     int64_t foff;
     size_t  frem;
@@ -725,7 +726,6 @@ static size_t r_left(const rcur_t* c) { return c->rem + c->frem; }
 
 /* p/rem move to the window's start and hold at least n bytes; a byte a caller still points at before p is gone */
 static __attribute__((noinline, cold)) int r_fill(rcur_t* c, size_t n) {
-    if (n > r_left(c)) return 0;
     memmove(c->buf, c->p, c->rem);
     if (n > c->cap) {
         size_t cap = n > 2 * c->cap ? n : 2 * c->cap;
@@ -745,7 +745,8 @@ static __attribute__((noinline, cold)) int r_fill(rcur_t* c, size_t n) {
 
 RAY_INLINE int r_need(rcur_t* c, size_t n) {
     if (RAY_LIKELY(c->rem >= n)) return 1;
-    return c->frem && r_fill(c, n);
+    if (n > r_left(c)) { c->malformed = 1; return 0; }
+    return r_fill(c, n);
 }
 
 /* n bytes into dst: what the window holds, then the rest straight from the file; the caller checked r_left */
@@ -821,6 +822,13 @@ RAY_INLINE int r_cstr(rcur_t* c, const char** s, size_t* n, size_t after) {
     if (RAY_UNLIKELY(!nul || after)) return r_cstr_fill(c, s, n, after);
     r_skip_cstr(c, s, n, nul);
     return 0;
+}
+
+/* A domain error can also come from a failed pread or a decoded value.
+ * Only the grammar checks can tell the file reader a retry cannot help. */
+static ray_t* rd_malformed(rcur_t* c) {
+    c->malformed = 1;
+    return q_err(QE_DOMAIN);
 }
 
 static ray_t* trunc_err(const char* what) {
@@ -913,7 +921,7 @@ static ray_t* rd_fixed_vec(rcur_t* c, int8_t t) {
     int32_t count = r_i32(c);
     uint8_t esz = ray_type_sizes[(uint8_t)t];
     if (count < 0 || (uint64_t)count * esz > r_left(c))
-        return q_err(QE_DOMAIN);
+        return rd_malformed(c);
     ray_t* v = wire_fixed_new(t, count);
     if (!v || RAY_IS_ERR(v)) return v;
     if (r_take(c, (uint8_t*)ray_data(v), (size_t)count * esz)) { ray_release(v); return trunc_err("vector payload"); }
@@ -1114,7 +1122,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
     uint8_t raw = r_u8(c);
     if (raw >= Q_WIRE_EXT_TAG_FIRST && raw <= Q_WIRE_EXT_TAG_LAST) {
         if (c->serde) return rd_ext(c, raw);
-        return q_err(QE_DOMAIN);
+        return rd_malformed(c);
     }
     int8_t t = (int8_t)raw;
 
@@ -1174,7 +1182,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         case RAY_LIST: break;   /* dead: -t >= 1, tag 0 is never an atom — named for totality */
         case RAY_STR: break;    /* wire byte -21 is not a kdb tag (STR is physical-only) */
         }
-        return q_err(QE_DOMAIN);
+        return rd_malformed(c);
     }
 
     /* ---- vectors ---- */
@@ -1199,7 +1207,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             uint8_t wattrs = r_u8(c);
             int32_t count = r_i32(c);
             if (count < 0 || (uint64_t)count > r_left(c))
-                return q_err(QE_DOMAIN);
+                return rd_malformed(c);
             ray_t* v = ray_vec_new(RAY_SYM, count);   /* W64 runtime-domain */
             if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
             v->len = count;
@@ -1214,7 +1222,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         default: {
             uint8_t esz = ray_type_sizes[(uint8_t)t];
             if (esz == 0)
-                return q_err(QE_DOMAIN);
+                return rd_malformed(c);
             return rd_fixed_vec(c, t);
         }
         }
@@ -1224,7 +1232,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         if (r_cstr(c, &name, &nn, 5)) return trunc_err("enum vector header");
         uint8_t wattrs = r_u8(c);
         int32_t count = r_i32(c);
-        if (!nn || count < 0 || (uint64_t)count > r_left(c) / 4) return q_err(QE_DOMAIN);
+        if (!nn || count < 0 || (uint64_t)count > r_left(c) / 4) return rd_malformed(c);
         size_t nb = (size_t)count * 4;
         uint8_t* tmp = NULL;   /* indices widen 4 -> 8, so a file source's land in a staging copy of this column */
         if (nb > c->rem && (!(tmp = (uint8_t*)malloc(nb)) || r_take(c, tmp, nb))) {
@@ -1243,7 +1251,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         uint8_t attrs = r_u8(c);
         int32_t count = r_i32(c);
         if (count < 0 || (uint64_t)count > r_left(c))    /* every element >= 1 byte */
-            return q_err(QE_DOMAIN);
+            return rd_malformed(c);
         ray_t* l = ray_list_new(count);
         if (!l || RAY_IS_ERR(l)) return l ? l : q_err(QE_WSFULL);
         for (int32_t i = 0; i < count; i++) {
@@ -1289,12 +1297,12 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         if (!r_need(c, 2)) return trunc_err("table header");
         uint8_t wattrs = r_u8(c);
         if (r_u8(c) != 99)
-            return q_err(QE_DOMAIN);
+            return rd_malformed(c);
         ray_t* keys = rd_obj(c);
         if (!keys || RAY_IS_ERR(keys)) return keys ? keys : q_err(QE_DOMAIN);
         if (keys->type != RAY_SYM) {
             ray_release(keys);
-            return q_err(QE_DOMAIN);
+            return rd_malformed(c);
         }
         ray_t* cols = rd_obj(c);
         if (!cols || RAY_IS_ERR(cols)) { ray_release(keys); return cols ? cols : q_err(QE_DOMAIN); }
@@ -1308,7 +1316,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         }
         if (cols->type != RAY_LIST || q_count(cols) != q_count(keys)) {
             ray_release(keys); ray_release(cols);
-            return q_err(QE_DOMAIN);
+            return rd_malformed(c);
         }
         ray_t* tbl = ray_table_new(q_count(keys));
         for (int64_t i = 0; i < q_count(keys) && tbl && !RAY_IS_ERR(tbl); i++)
@@ -1430,7 +1438,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         return rd_value_err(c, r);
     }
     default:
-        return q_err(QE_DOMAIN);
+        return rd_malformed(c);
     }
 }
 
@@ -1464,7 +1472,8 @@ ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
     return rd_top(&c, len, consumed, swap, mode, value_err);
 }
 
-ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode) {
+ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mode, int* malformed) {
+    *malformed = 0;
     rcur_t c = {0};
     c.cap = len < Q_WIRE_FILE_WINDOW ? len : Q_WIRE_FILE_WINDOW;
     c.buf = (uint8_t*)malloc(c.cap ? c.cap : 1);
@@ -1474,6 +1483,7 @@ ray_t* q_wire_read_fd(int fd, int64_t off, size_t len, size_t* consumed, int mod
     c.foff = off;
     c.frem = len;
     ray_t* r = rd_top(&c, len, consumed, 0, mode, NULL);
+    *malformed = c.malformed;
     free(c.buf);
     return r;
 }

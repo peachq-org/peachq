@@ -662,18 +662,20 @@ static ray_t* wf_read_folder(const char* dir, size_t n) {
     return r;
 }
 
-/* A plain local shape-A file other than a sym vector, decoded from the file itself; NULL = read it as an image, which
- * decoding failures also do. A general list that runs past its count uses the same log walker as an image. */
+/* NULL asks for the image reader, including on an inconclusive file error.
+ * A plain shape-A table has no append grammar. Keep its structural error
+ * or reject trailing bytes here to avoid reading the entire image again. */
 static ray_t* wf_read_file(ray_t* path) {
     if (!q_io_resource_chunkable(path)) return NULL;
     ray_t* err;
     int64_t size = 0;
     int fd = q_io_open_local(path, &size, &err);
     if (fd < 0) { ray_error_free(err); q_err_drop(); return NULL; }
+    int malformed = 0;
     uint8_t h[3];
     size_t consumed = 0, len = (size_t)size;
     ray_t* r = len > sizeof h && !q_io_pread_all(fd, h, sizeof h, 0) && wf_sniff(h, sizeof h) == WF_A && h[2] != RAY_SYM
-                   ? q_wire_read_fd(fd, 2, len - 2, &consumed, Q_WIRE_READ_DISK) : NULL;
+                   ? q_wire_read_fd(fd, 2, len - 2, &consumed, Q_WIRE_READ_DISK, &malformed) : NULL;
     if (r && !RAY_IS_ERR(r) && h[2] == RAY_LIST && consumed != len - 2) {
         ray_release(r);
         r = q_log_records_fd(fd, size, 0);
@@ -681,8 +683,13 @@ static ray_t* wf_read_file(ray_t* path) {
         return r;
     }
     close(fd);
-    if (r && RAY_IS_ERR(r)) { ray_error_free(r); q_err_drop(); return NULL; }
-    if (r && consumed != len - 2) { ray_release(r); return NULL; }
+    if (r && RAY_IS_ERR(r)) {
+        if (h[2] == RAY_TABLE && malformed) return r;
+        ray_error_free(r);
+        q_err_drop();
+        return NULL;
+    }
+    if (r && consumed != len - 2) { ray_release(r); return h[2] == RAY_TABLE ? q_err(QE_CORRUPT) : NULL; }
     return r;
 }
 
