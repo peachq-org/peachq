@@ -113,7 +113,6 @@ const char* ray_opcode_name(uint16_t op) {
         case OP_WINDOW:        return "WINDOW";
         case OP_ALIAS:         return "ALIAS";
         case OP_MATERIALIZE:   return "MATERIALIZE";
-        case OP_ANN_RERANK:    return "ANN_RERANK";
         case OP_KNN_RERANK:    return "KNN_RERANK";
         case OP_DISTINCT:      return "DISTINCT";
         case OP_ASC:           return "ASC";

@@ -34,7 +34,6 @@
 #include "table/sym.h"
 #include "table/domain.h"
 #include "lang/eval.h"
-#include "store/hnsw.h"
 #include "ops/idxop.h"
 #include <string.h>
 #include <stdlib.h>     /* getenv */
@@ -726,16 +725,6 @@ static void ray_release_owned_refs(ray_t* v) {
             }
             return;
         }
-        /* I64 atom tagged as an HNSW handle owns a ray_hnsw_t — free it
-         * when the atom's rc drops to zero so rebindings and scope-exit
-         * don't leak the (potentially large) index graph. */
-        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_HNSW)) {
-            ray_hnsw_t* idx = (ray_hnsw_t*)(uintptr_t)v->i64;
-            if (idx) ray_hnsw_free(idx);
-            v->i64 = 0;
-            v->attrs &= (uint8_t)~RAY_ATTR_HNSW;
-            return;
-        }
         if (ray_atom_owns_obj(v) && v->obj && !RAY_IS_ERR(v->obj))
             ray_release(v->obj);
         return;
@@ -810,8 +799,8 @@ static void ray_release_owned_refs(ray_t* v) {
     }
 }
 
-bool ray_retain_owned_refs(ray_t* v) {
-    if (!v || RAY_IS_ERR(v)) return true;
+void ray_retain_owned_refs(ray_t* v) {
+    if (!v || RAY_IS_ERR(v)) return;
 
     if (ray_is_atom(v)) {
         if (v->type == RAY_LAMBDA) {
@@ -820,7 +809,7 @@ bool ray_retain_owned_refs(ray_t* v) {
                 if (slots[i] && !RAY_IS_ERR(slots[i]))
                     ray_retain(slots[i]);
             }
-            return true;
+            return;
         }
         if (v->type == RAY_QFN) {
             ray_t** slots = (ray_t**)ray_data(v);
@@ -828,50 +817,32 @@ bool ray_retain_owned_refs(ray_t* v) {
                 if (slots[i] && !RAY_IS_ERR(slots[i]))
                     ray_retain(slots[i]);
             }
-            return true;
+            return;
         }
         /* Lazy handles own their graph uniquely — no retain on copy */
-        if (v->type == RAY_LAZY) return true;
-        /* HNSW handle owns its ray_hnsw_t uniquely.  Deep-clone the index
-         * so the copy is an independent owner with the same semantics as
-         * the source.  On clone-OOM, detach the copy (so caller can free
-         * it cleanly) and signal failure — the caller must not treat the
-         * copy as a valid handle. */
-        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_HNSW)) {
-            ray_hnsw_t* src = (ray_hnsw_t*)(uintptr_t)v->i64;
-            if (src) {
-                ray_hnsw_t* dup = ray_hnsw_clone(src);
-                if (!dup) {
-                    v->i64 = 0;
-                    v->attrs &= (uint8_t)~RAY_ATTR_HNSW;
-                    return false;
-                }
-                v->i64 = (int64_t)(uintptr_t)dup;
-            }
-            return true;
-        }
+        if (v->type == RAY_LAZY) return;
         if (ray_atom_owns_obj(v) && v->obj && !RAY_IS_ERR(v->obj))
             ray_retain(v->obj);
-        return true;
+        return;
     }
 
     if (v->attrs & RAY_ATTR_SLICE) {
         if (v->slice_parent && !RAY_IS_ERR(v->slice_parent))
             ray_retain(v->slice_parent);
-        return true;
+        return;
     }
 
     if (v->type == RAY_INDEX) {
         ray_index_t* ix = ray_index_payload(v);
         ray_index_retain_payload(ix);
         ray_index_retain_saved(ix);
-        return true;
+        return;
     }
 
     if (v->attrs & RAY_ATTR_HAS_INDEX) {
         if (v->index && !RAY_IS_ERR(v->index))
             ray_retain(v->index);
-        if (v->type != RAY_LIST) return true;
+        if (v->type != RAY_LIST) return;
     }
 
     if (v->type == RAY_STR && v->str_pool && !RAY_IS_ERR(v->str_pool))
@@ -881,7 +852,7 @@ bool ray_retain_owned_refs(ray_t* v) {
      * ref.  No-op for the immortal runtime singleton. */
     if (v->type == RAY_SYM && v->sym_domain) {
         ray_sym_domain_retain(v->sym_domain);
-        return true;
+        return;
     }
 
     if (RAY_IS_PARTED(v->type)) {
@@ -891,21 +862,21 @@ bool ray_retain_owned_refs(ray_t* v) {
             if (segs[i] && !RAY_IS_ERR(segs[i]))
                 ray_retain(segs[i]);
         }
-        return true;
+        return;
     }
 
     if (v->type == RAY_MAPCOMMON) {
         ray_t** ptrs = (ray_t**)ray_data(v);
         if (ptrs[0] && !RAY_IS_ERR(ptrs[0])) ray_retain(ptrs[0]);
         if (ptrs[1] && !RAY_IS_ERR(ptrs[1])) ray_retain(ptrs[1]);
-        return true;
+        return;
     }
 
     if (v->type == RAY_TABLE || v->type == RAY_DICT) {
         ray_t** slots = (ray_t**)ray_data(v);
         if (slots[0] && !RAY_IS_ERR(slots[0])) ray_retain(slots[0]);
         if (slots[1] && !RAY_IS_ERR(slots[1])) ray_retain(slots[1]);
-        return true;
+        return;
     }
 
     if (v->type == RAY_LIST) {
@@ -915,7 +886,6 @@ bool ray_retain_owned_refs(ray_t* v) {
             if (child && !RAY_IS_ERR(child)) ray_retain(child);
         }
     }
-    return true;
 }
 
 static void ray_detach_owned_refs(ray_t* v) {
@@ -935,13 +905,6 @@ static void ray_detach_owned_refs(ray_t* v) {
         if (v->type == RAY_LAZY) {
             RAY_LAZY_GRAPH(v) = NULL;
             RAY_LAZY_OP(v)    = NULL;
-            return;
-        }
-        /* HNSW handle: ownership has been transferred elsewhere; stop the
-         * rc→0 cleanup hook from freeing the (now-foreign) index. */
-        if (v->type == -RAY_I64 && (v->attrs & RAY_ATTR_HNSW)) {
-            v->i64 = 0;
-            v->attrs &= (uint8_t)~RAY_ATTR_HNSW;
             return;
         }
         if (ray_atom_owns_obj(v)) v->obj = NULL;
@@ -1339,13 +1302,7 @@ ray_t* ray_alloc_copy(ray_t* v) {
         ray_atomic_store(&copy->rc, 1);
     else
         copy->rc = 1;
-    if (!ray_retain_owned_refs(copy)) {
-        /* Deep-clone of an owned resource failed (e.g. HNSW index OOM).
-         * The copy's owned state has already been neutralized, so a plain
-         * ray_free won't touch the source's resources. */
-        ray_free(copy);
-        return ray_error("oom", NULL);
-    }
+    ray_retain_owned_refs(copy);
     return copy;
 }
 

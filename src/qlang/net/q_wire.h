@@ -56,7 +56,7 @@
  *     function travels as its closed `2:` call, a root 100h lambda the
  *     decoder hands back as the process's own value when it holds it (D501a).
  *   - Engine values with no kdb tag (unmapped builtins,
- *     RAY_INDEX, graph/HNSW handles, lazies) refuse the wire with 'nyi.
+ *     RAY_INDEX, lazies) refuse the wire with 'nyi.
  */
 #ifndef Q_WIRE_H
 #define Q_WIRE_H

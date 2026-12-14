@@ -26,7 +26,6 @@
 
 #include <rayforce.h>
 #include "core/runner.h" /* RAY_MORSEL_ELEMS, RAY_PARALLEL_THRESHOLD */
-#include "store/hnsw.h"  /* ray_hnsw_metric_t, ray_hnsw_t */
 #include "table/sym.h"   /* ray_read_sym — agg_read_key_i64's SYM lane */
 
 #ifdef __cplusplus
@@ -84,7 +83,9 @@ static inline int64_t agg_read_key_i64(ray_t* col, const void* data, int64_t row
 /* ===== Forward Declarations (internal types) ===== */
 
 typedef struct ray_pool      ray_pool_t;
-typedef struct ray_hnsw      ray_hnsw_t;
+
+/* Lower scores rank first, so inner product enters negated. */
+typedef enum { RR_COS_DIST, RR_L2_DIST, RR_IP_NEG } rr_metric_t;
 
 /* ===== Lazy DAG Handle Accessors ===== */
 
@@ -294,7 +295,6 @@ static inline bool agg_type_admitted(uint16_t op, int8_t t) {
 }
 
 /* Opcodes — Vector search */
-#define OP_ANN_RERANK     102   /* index-backed ANN over filtered source  */
 #define OP_KNN_RERANK     103   /* brute-force KNN over filtered source   */
 #define OP_DISTINCT       104   /* unique elements (preserves first occurrence) */
 #define OP_ASC            105   /* sort vector ascending                        */
@@ -411,14 +411,12 @@ typedef struct ray_op_ext {
             int64_t    frame_start_n;
             int64_t    frame_end_n;
         } window;
-        struct {  /* OP_ANN_RERANK / OP_KNN_RERANK */
-            void*     hnsw_idx;       /* ray_hnsw_t* for ANN; NULL for KNN */
-            int64_t   col_sym;        /* sym id of column for KNN; 0 for ANN */
+        struct {  /* OP_KNN_RERANK */
+            int64_t   col_sym;
             float*    query_vec;      /* caller-owned */
             int32_t   dim;
-            int32_t   metric;         /* ray_hnsw_metric_t — KNN variant only */
+            rr_metric_t metric;
             int64_t   k;              /* target result count from `take` */
-            int32_t   ef_search;      /* ANN only */
         } rerank;
         struct {  /* OP_PIVOT */
             uint32_t*   index_cols;   /* OP_SCAN node ids for index columns */
@@ -696,14 +694,11 @@ ray_op_t* ray_tail(ray_graph_t* g, ray_op_t* input, int64_t n);
 uint16_t ray_graph_add_table(ray_graph_t* g, ray_t* table);
 ray_op_t* ray_scan_table(ray_graph_t* g, uint16_t table_id, const char* col_name);
 
-/* Rerank ops: consume a filtered source table and return top-K nearest rows
+/* Rerank: consume a filtered source table and return top-K nearest rows
  * (source columns + _dist appended).  Used by `select ... nearest ... take`. */
-ray_op_t* ray_ann_rerank(ray_graph_t* g, ray_op_t* src,
-                         ray_hnsw_t* idx, const float* query_vec,
-                         int32_t dim, int64_t k, int32_t ef_search);
 ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
                          int64_t col_sym, const float* query_vec,
-                         int32_t dim, int64_t k, ray_hnsw_metric_t metric);
+                         int32_t dim, int64_t k, rr_metric_t metric);
 
 /* ===== Optimizer API ===== */
 

@@ -22,16 +22,14 @@
  */
 
 /*
- * Rerank executors: combine a filtered source table with a top-K
- * nearest-neighbour step (index-backed ANN or brute-force KNN) in
- * one DAG op.  Used by `select ... where <p> nearest (ann|knn ...) take k`.
+ * Exact nearest-neighbour search over a filtered source table.
+ * Used by `select ... where <p> nearest (knn ...) take k`.
  */
 
 #include "ops/internal.h"
 #include "ops/rowsel.h"
 #include "lang/format.h"
 #include "mem/sys.h"
-#include "store/hnsw.h"
 #include <math.h>
 #include <string.h>
 
@@ -55,18 +53,6 @@ static bool rr_is_numeric(ray_t* v) {
     if (!v || !ray_is_vec(v)) return false;
     return v->type == RAY_F32 || v->type == RAY_F64
         || v->type == RAY_I32 || v->type == RAY_I64;
-}
-
-/* Distance metrics — lower is closer, so inner product enters negated. */
-typedef enum { RR_COS_DIST, RR_IP_NEG, RR_L2_DIST } rr_metric_t;
-
-static rr_metric_t rr_metric_from_hnsw(int32_t m) {
-    switch ((ray_hnsw_metric_t)m) {
-        case RAY_HNSW_L2: return RR_L2_DIST;
-        case RAY_HNSW_IP: return RR_IP_NEG;
-        case RAY_HNSW_COSINE:
-        default:          return RR_COS_DIST;
-    }
 }
 
 static double rr_row_dist(rr_metric_t m, ray_t* row,
@@ -311,121 +297,6 @@ static void rr_heap_sort(rr_ent_t* heap, int64_t size) {
     }
 }
 
-/* ==========================================================================
- *  exec_ann_rerank — index-backed, filter-aware iterative scan.
- *
- *  Pushes the filter's accepted-rowid bitmap into HNSW's beam search as
- *  a predicate callback (`ray_hnsw_search_filter`).  Rejected nodes are
- *  still traversed for graph connectivity; only accepted nodes enter the
- *  result heap.  This replaces the prior oversample+refilter loop which
- *  degraded to near-full-scan for highly selective filters with no
- *  recall guarantee.
- * ========================================================================== */
-
-/* Predicate context — membership bitmap over the index's row space. */
-typedef struct {
-    const uint8_t* member;
-    int64_t        n_nodes;
-} rr_member_ctx_t;
-
-static bool rr_member_accept(int64_t node_id, void* ctx) {
-    const rr_member_ctx_t* c = (const rr_member_ctx_t*)ctx;
-    if (node_id < 0 || node_id >= c->n_nodes) return false;
-    return (c->member[node_id / 8] >> (node_id % 8)) & 1;
-}
-
-ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
-    ray_op_ext_t* ext = find_ext(g, op->id);
-    if (!ext) return ray_error("nyi", NULL);
-    if (!src) return ray_error("type", "ann rerank: expects a table source, got null");
-    if (src->type != RAY_TABLE) return ray_error("type", "ann rerank: expects a table source, got %s", ray_type_name(src->type));
-
-    ray_hnsw_t* idx    = (ray_hnsw_t*)ext->rerank.hnsw_idx;
-    const float* query = ext->rerank.query_vec;
-    int32_t      dim   = ext->rerank.dim;
-    int64_t      k     = ext->rerank.k;
-    int32_t      ef    = ext->rerank.ef_search;
-    if (!idx || !query || dim <= 0 || k <= 0) return ray_error("schema", NULL);
-    if (dim != idx->dim) return ray_error("length", "ann rerank: query dim must match index dim %lld, got %lld", (long long)idx->dim, (long long)dim);
-
-    int64_t src_rows = ray_table_nrows(src);
-
-    /* Special-case empty source: return a well-shaped empty result. */
-    if (src_rows == 0) {
-        if (g->selection) { ray_release(g->selection); g->selection = NULL; }
-        ray_t* r = empty_result_with_dist(src);
-        return r ? r : ray_error("oom", NULL);
-    }
-
-    int64_t accepted_count = 0;
-    int64_t* accepted = accepted_rowids(g, src_rows, &accepted_count);
-    if (accepted_count < 0) return ray_error("oom", NULL);
-    if (accepted_count == 0) {
-        ray_t* r = empty_result_with_dist(src);
-        return r ? r : ray_error("oom", NULL);
-    }
-
-    int64_t n_nodes = idx->n_nodes;
-    int32_t ef_search = ef;
-    if ((int64_t)ef_search < k) ef_search = (int32_t)k;
-
-    int64_t* out_ids = (int64_t*)ray_sys_alloc((size_t)k * sizeof(int64_t));
-    double*  out_ds  = (double*)ray_sys_alloc((size_t)k * sizeof(double));
-    if (!out_ids || !out_ds) {
-        if (out_ids) ray_sys_free(out_ids);
-        if (out_ds)  ray_sys_free(out_ds);
-        if (accepted) ray_sys_free(accepted);
-        return ray_error("oom", NULL);
-    }
-
-    int64_t n_found;
-    if (!accepted) {
-        /* No filter — plain search with no per-candidate callback. */
-        n_found = ray_hnsw_search(idx, query, dim, k, ef_search, out_ids, out_ds);
-    } else {
-        /* Build membership bitmap over the index's row space and hand it
-         * to the filtered iterative scan as a predicate callback. */
-        size_t bm_size = ((size_t)n_nodes + 7) / 8;
-        uint8_t* member = (uint8_t*)ray_sys_alloc(bm_size);
-        if (!member) {
-            ray_sys_free(out_ids); ray_sys_free(out_ds); ray_sys_free(accepted);
-            return ray_error("oom", NULL);
-        }
-        memset(member, 0, bm_size);
-        for (int64_t i = 0; i < accepted_count; i++) {
-            int64_t rid = accepted[i];
-            if (rid >= 0 && rid < n_nodes) member[rid / 8] |= (uint8_t)(1u << (rid % 8));
-        }
-        ray_sys_free(accepted);
-        accepted = NULL;
-
-        rr_member_ctx_t cb_ctx = { .member = member, .n_nodes = n_nodes };
-        n_found = ray_hnsw_search_filter(idx, query, dim, k, ef_search,
-                                          rr_member_accept, &cb_ctx,
-                                          out_ids, out_ds);
-        ray_sys_free(member);
-    }
-    if (accepted) ray_sys_free(accepted);
-
-    /* ray_hnsw_search / _filter return -1 on internal OOM — surface it as
-     * an error rather than silently returning a zero-row table. */
-    if (n_found < 0) {
-        ray_sys_free(out_ids);
-        ray_sys_free(out_ds);
-        return ray_error("oom", NULL);
-    }
-
-    ray_t* result = gather_rows_with_dist(src, out_ids, out_ds, n_found);
-    ray_sys_free(out_ids);
-    ray_sys_free(out_ds);
-    if (!result) return ray_error("oom", NULL);
-    return result;
-}
-
-/* ==========================================================================
- *  exec_knn_rerank — brute force over a filtered column
- * ========================================================================== */
-
 ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!ext) return ray_error("nyi", NULL);
@@ -436,7 +307,7 @@ ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
     const float* query   = ext->rerank.query_vec;
     int32_t      dim     = ext->rerank.dim;
     int64_t      k       = ext->rerank.k;
-    rr_metric_t  metric  = rr_metric_from_hnsw(ext->rerank.metric);
+    rr_metric_t  metric  = ext->rerank.metric;
     if (col_sym <= 0 || !query || dim <= 0 || k <= 0) return ray_error("schema", NULL);
 
     /* Special-case empty source: return a well-shaped empty result rather

@@ -52,7 +52,6 @@
  *
  *   Bits 0x01-0x03  RAY_SYM vectors:  sym index width (RAY_SYM_W8/W16/W32/W64)
  *   Bits 0x01-0x10  function objects (RAY_UNARY/BINARY/VARY): RAY_FN_* flags
- *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
  *   Bit  0x10       vectors:         RAY_ATTR_SLICE
  *   Bit  0x20       -RAY_SYM:        ATTR_QUOTED (quoted/literal symbol; default = name reference)
@@ -93,10 +92,6 @@ static inline void ray_list_unmark(ray_t* v) {
     if (ray_list_mapmark(v)) v->aux[0] = v->aux[1] = v->aux[2] = v->aux[3] = 0;
 }
 
-/* I64 atom carries an owning ray_hnsw_t* in its .i64 slot.
- * Checked by HNSW builtins before dereferencing.  User must (hnsw-free h). */
-#define RAY_ATTR_HNSW         0x04
-
 /* Vector is a linked column.  The 8 bytes of the aux union at offset
  * 8 (i.e. parent->_idx_pad / parent->slice_offset / parent->str_pool
  * slot, depending on which arm is in use) hold an int64
@@ -107,10 +102,7 @@ static inline void ray_list_unmark(ray_t* v) {
  *
  * Coexists with HAS_INDEX: bytes 0-7 carry the index pointer (or saved
  * aux), bytes 8-15 carry the link sym; both bits can be set on the
- * same column.
- *
- * Same numeric value as RAY_ATTR_HNSW (HNSW handles are -RAY_I64 atoms,
- * the type tag disambiguates). */
+ * same column. */
 #define RAY_ATTR_HAS_LINK     0x04
 
 /* Vector carries an attached accelerator index in aux[0..7] (a ray_t*
@@ -449,14 +441,8 @@ static inline void ray_scratch_arena_init(ray_scratch_arena_t* a) {
 }
 
 /* Retain all child/owned refs inside a compound block (STR/LIST/TABLE/etc.).
- * Used by ray_alloc_copy after shallow-copying a block.
- *
- * Returns true on success, false if a deep-clone of a uniquely-owned
- * resource (e.g. an HNSW index) failed.  On failure, any owned state that
- * was memcpy'd into the copy has been neutralized (attr flags cleared,
- * pointers zeroed) so the caller may safely ray_free(v) without leaks or
- * double-frees. */
-bool ray_retain_owned_refs(ray_t* v);
+ * Used by ray_alloc_copy after shallow-copying a block. */
+void ray_retain_owned_refs(ray_t* v);
 
 void* ray_scratch_arena_push(ray_scratch_arena_t* a, size_t nbytes);
 void  ray_scratch_arena_reset(ray_scratch_arena_t* a);

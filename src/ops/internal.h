@@ -36,7 +36,6 @@
 #include "exec.h"
 #include "core/pool.h"
 #include "core/profile.h"
-#include "store/hnsw.h"
 #include "mem/heap.h"
 #include "table/sym.h"
 #include "table/table.h"
@@ -1174,8 +1173,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl);
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_pivot(ray_graph_t* g, ray_op_t* op, ray_t* tbl);
 
-/* ── embedding_exec.c ── */
-ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
+/* ── rerank.c ── */
 ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 
 /* ── temporal_exec.c ── */
