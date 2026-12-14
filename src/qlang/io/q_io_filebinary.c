@@ -238,7 +238,7 @@ ray_t* q_io_filebinary_wrap(ray_t* x, ray_t* y) {
                 return q_err(QE_TYPE);
             if (y && !fb_width(y))
                 return q_wirefile_write_zip(e[0], y, q_io_zip_param(lbs), q_io_zip_param(alg), q_io_zip_param(lvl));
-            if (alg == 3 || alg == 5) return q_err(QE_NYI);
+            if (alg == 5) return q_err(QE_NYI);
             if (alg == 0) return fb_save(e[0], y);
             if (!y || ray_is_atom(y) || y->type != RAY_BYTE_ONLY)
                 return q_err(QE_NYI);            /* raw-byte payloads only */

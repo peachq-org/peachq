@@ -20,6 +20,7 @@
 #include "qlang/io/q_csv.h"     /* the CSV/TSV decoder behind a recognised tabular suffix */
 #include "qlang/io/q_json.h"    /* the JSON decoder, and the framing a suffix declares to it */
 #include "qlang/io/q_zip.h"     /* q_zip_* — a detected zip archive */
+#include "qlang/io/q_snappy.h"  /* raw Snappy blocks (algorithm 3) */
 #include "qlang/io/q_tar.h"     /* q_tar_* — a detected tar archive */
 #include "qlang/io/q_s3.h"      /* q_s3_* — the s3:// transport of the byte reader */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_call_name — the .parquet doors and the .duckdb transport are bound by `\l pq`, not linked */
@@ -1246,13 +1247,17 @@ static ray_t* zip_trailer(const uint8_t* t, int64_t nb, int64_t file_len, zip_hd
     return NULL;
 }
 
+int q_io_zip_supported(int alg) {
+    return alg == ZIP_IPC || alg == ZIP_GZIP || alg == ZIP_SNAPPY || alg == ZIP_LZ4;
+}
+
 /* Stored blocks sit anywhere, whatever the file requested (format findings Q4), so each block is decoded by its own
  * algorithm.  'nyi when one names a codec without a decoder, checked before any block is touched: the splay fault
  * handler that decodes later cannot raise. */
 static ray_t* zip_codecs(const uint8_t* t, int64_t nb) {
     for (int64_t k = 0; k < nb; k++) {
         int32_t a = zip_balg(t, k);
-        if (a != ZIP_NONE && a != ZIP_IPC && a != ZIP_GZIP && a != ZIP_LZ4) return q_err(QE_NYI);
+        if (a != ZIP_NONE && !q_io_zip_supported(a)) return q_err(QE_NYI);
     }
     return NULL;
 }
@@ -1264,7 +1269,7 @@ static int zip_ipc_decode(const uint8_t* src, size_t clen, uint8_t* dst, size_t 
     return q_wire_uncompress_into(src + 8, clen - 8, 0, dst, plain) == (int64_t)plain ? 0 : -1;
 }
 
-/* One block into exactly `plain` bytes: 0, else -1.  A zlib, lz4 or IPC stream must end exactly at the block's end.
+/* One block into exactly `plain` bytes: 0, else -1.  Each stream must end exactly at the block's end.
  * `work` (Q_GZ_INFLATE_WORK bytes, or NULL for the heap) is where a gzip block's inflate state lives, so a caller
  * that hands one in allocates nothing whatever the codec. */
 static int zip_block_decode(int32_t alg, const uint8_t* src, size_t clen, uint8_t* dst, size_t plain, void* work) {
@@ -1274,6 +1279,7 @@ static int zip_block_decode(int32_t alg, const uint8_t* src, size_t clen, uint8_
         return 0;
     }
     if (alg == ZIP_IPC) return zip_ipc_decode(src, clen, dst, plain);
+    if (alg == ZIP_SNAPPY) return q_snappy_decode(src, clen, dst, plain);
     if (alg == ZIP_LZ4)
         return LZ4_decompress_safe((const char*)src, (char*)dst, (int)clen, (int)plain) == (int)plain ? 0 : -1;
     size_t got = 0, used = 0;
@@ -1643,8 +1649,10 @@ static uint8_t* zip_ipc_encode(const uint8_t* src, size_t plain, size_t* len) {
 }
 
 ray_t* q_io_zip_refuse(int lbs, int alg, int lvl) {
-    if (alg != ZIP_IPC && alg != ZIP_GZIP && alg != ZIP_LZ4) return q_err(QE_NYI);       /* 3/5: the request site */
-    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX || lvl < 0 || (alg == ZIP_GZIP && lvl > 9)) return q_err(QE_DOMAIN);
+    if (!q_io_zip_supported(alg)) return q_err(QE_NYI);
+    /* kb/file-compression.md: Snappy has only level zero. */
+    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX || lvl < 0 ||
+        (alg == ZIP_GZIP && lvl > 9) || (alg == ZIP_SNAPPY && lvl != 0)) return q_err(QE_DOMAIN);
     return NULL;
 }
 
@@ -1669,6 +1677,9 @@ ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
         } else if (alg == ZIP_GZIP) {
             const char* gerr = NULL;
             blk[k] = q_gz_deflate_zlib(src, plain, lvl, &bl[k], &gerr);
+        } else if (alg == ZIP_SNAPPY) {
+            blk[k] = (uint8_t*)malloc(plain);
+            if (blk[k]) bl[k] = q_snappy_encode(src, plain, blk[k]);
         } else {
             int cap = LZ4_compressBound((int)plain);
             blk[k] = (uint8_t*)malloc((size_t)cap);
@@ -1693,7 +1704,7 @@ ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
         uint8_t* w = out;
         memcpy(w, ZIP_MAGIC, ZIP_MAGIC_LEN); w += ZIP_MAGIC_LEN;
         for (int64_t k = 0; k < nb; k++) { memcpy(w, blk[k] ? blk[k] : img + k * bs, bl[k]); w += bl[k]; }
-        int32_t ver = alg == ZIP_IPC ? 2 : 3;        /* as kdb stamps each codec: 156/156 alg-1 files say 2 */
+        int32_t ver = alg == ZIP_IPC ? 2 : 3;        /* 156/156 alg-1 files say 2; default to 3 otherwise */
         int64_t unc = (int64_t)n, bsz = bs, nbl = nb;
         int64_t cim = (int64_t)(ZIP_MAGIC_LEN + C);
         memcpy(w, &ver, 4); w += 4;
