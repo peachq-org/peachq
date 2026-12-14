@@ -360,6 +360,19 @@ static size_t wf_any_width(int t) {
     return t == RAY_SYM ? 4 : tag ? ray_type_sizes[(uint8_t)tag] : 0;
 }
 
+/* Inspect only a non-atom's header. A splay append can check the type and span without decoding the vector. */
+static ray_t* wf_any_header(const uint8_t* a, size_t room, int* t, uint8_t* attr, int64_t* n, size_t* hdr) {
+    if (a[0] == WF_ANY_LONG) {
+        if (room < 16) return q_err(QE_CORRUPT);
+        if (a[1]) return q_err(QE_NYI);
+        *t = (int8_t)a[2]; *attr = a[3]; *n = wf_i64(a + 8); *hdr = 16;
+    } else if (a[0] & 0x80) {
+        if (room < 2) return q_err(QE_CORRUPT);
+        *t = (a[0] & 0x7f) + 1; *attr = 0; *n = a[1]; *hdr = 2;
+    } else return q_err(QE_NYI);
+    return NULL;
+}
+
 static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
     if (o >= c->n) return q_err(QE_CORRUPT);
     const uint8_t* a = c->a + o;
@@ -367,14 +380,7 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
     uint8_t lead = a[0], attr = 0;
     int t;
     int64_t n;
-    if (lead == WF_ANY_LONG) {
-        if (room < 16) return q_err(QE_CORRUPT);
-        if (a[1]) return q_err(QE_NYI);
-        t = (int8_t)a[2]; attr = a[3]; n = wf_i64(a + 8); hdr = 16;
-    } else if (lead & 0x80) {
-        if (room < 2) return q_err(QE_CORRUPT);
-        t = (lead & 0x7f) + 1; n = a[1]; hdr = 2;
-    } else if (lead >= 0x6c && lead <= 0x7e) {
+    if (lead >= 0x6c && lead <= 0x7e) {
         t = 0x7f - lead;
         size_t w = wf_any_width(t);
         if (!w) return q_err(QE_NYI);
@@ -389,8 +395,9 @@ static ray_t* wf_any_obj(wf_any_t* c, size_t o) {
         ray_t* atom = q_index_elem_at(one, 0);
         ray_release(one);
         return atom ? atom : q_err(QE_OOM);
-    } else
-        return q_err(QE_NYI);
+    }
+    ray_t* bad = wf_any_header(a, room, &t, &attr, &n, &hdr);
+    if (bad) return bad;
     room -= hdr;
     int box = t == RAY_LIST || t == WF_NEST_BIAS || t == WF_ANY_TABLE || t == RAY_DICT;
     int8_t tag = box || t == RAY_SYM || t < 0 || t > 0xff ? 0 : wf_simple_tag((uint8_t)t);
@@ -1235,7 +1242,9 @@ typedef struct {
     const uint8_t* p;
     size_t   n, at;             /* the -8! body, read front to back */
     uint8_t* a;
-    size_t   len, cap;          /* the arena: its page, then the objects */
+    size_t   len, cap;          /* arena bytes being written */
+    int64_t  base;              /* offset of a[0] relative to the first byte AFTER the arena page */
+    int64_t* slots;             /* one slot for each new row */
     int64_t* sym;               /* each symbol's id in arena order, and where its position goes */
     size_t*  symat;
     size_t   nsym, symcap;
@@ -1251,7 +1260,7 @@ static size_t wf_am_room(wf_am_t* c, size_t k) {
         c->a = na;
         c->cap = nc;
     }
-    memset(c->a + c->len, 0, k);
+    if (k) memset(c->a + c->len, 0, k);
     c->len += k;
     return c->len - k;
 }
@@ -1277,7 +1286,8 @@ static int wf_am_name(wf_am_t* c, size_t o) {
 }
 
 static size_t wf_am_long(wf_am_t* c, int t, uint8_t attr, int64_t n, size_t body) {
-    if (wf_am_room(c, (16 - c->len % 16) % 16) == SIZE_MAX) return SIZE_MAX;   /* the page is 16-aligned too */
+    size_t pad = (16 - (c->base + (int64_t)c->len) % 16) % 16;
+    if (wf_am_room(c, pad) == SIZE_MAX) return SIZE_MAX;
     size_t o = wf_am_room(c, 16 + body);
     if (o == SIZE_MAX) return o;
     c->a[o] = WF_ANY_LONG;
@@ -1301,7 +1311,7 @@ static int wf_am_box(wf_am_t* c, int t, int64_t n, int64_t* slot) {
         wf_set_i64(c->a + o + 16 + 8 * i, s);
     }
     c->depth--;
-    *slot = ((int64_t)(t != WF_NEST_BIAS) << 56) | (int64_t)(o - WF_D_OFF);
+    *slot = ((int64_t)(t != WF_NEST_BIAS) << 56) | (c->base + (int64_t)o);
     return 0;
 }
 
@@ -1325,7 +1335,7 @@ static int wf_am_vec(wf_am_t* c, int t, uint8_t attr, int64_t n, int64_t* slot) 
         c->a[o] = (uint8_t)(0x80 | (t - 1));
         c->a[o + 1] = (uint8_t)n;
     }
-    *slot = ((int64_t)1 << 56) | (int64_t)(o - WF_D_OFF);
+    *slot = ((int64_t)1 << 56) | (c->base + (int64_t)o);
     return wf_am_cells(c, o + (sh ? 2 : 16), t, n, w);
 }
 
@@ -1334,7 +1344,7 @@ static int wf_am_atom(wf_am_t* c, int t, int64_t* slot) {
     size_t o = w ? wf_am_room(c, 1 + w) : SIZE_MAX;
     if (o == SIZE_MAX) return 1;
     c->a[o] = (uint8_t)(0x7f - t);
-    *slot = ((int64_t)1 << 56) | (int64_t)(o - WF_D_OFF);
+    *slot = ((int64_t)1 << 56) | (c->base + (int64_t)o);
     return wf_am_cells(c, o + 1, t, 1, w);
 }
 
@@ -1380,43 +1390,67 @@ static ray_t* wf_am_domain(wf_am_t* c, ray_t** dom) {
     return NULL;
 }
 
-/* The trio for a non-empty general list x: 1 when it is written (or *bad), 0 when x is not one or holds a form the
- * grammar has not got — the caller writes shape A, as for an empty list (a tickerplant log starts as one). */
-static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray_t** bad) {
+static void wf_am_free(wf_am_t* c) {
+    free(c->slots);
+    free(c->a);
+    free(c->sym);
+    free(c->symat);
+}
+
+/* Encode a new arena (base = -page size) or just its suffix (base = old payload length).
+ * A suffix accepts fixed-width vectors only. It never needs to touch the ## symbol domain. */
+static int wf_am_encode(ray_t* x, int64_t base, wf_am_t* out, ray_t** bad) {
     int64_t n = q_count(x);
-    if ((x->type != RAY_LIST && x->type != RAY_STR) || n <= 0) return 0;
     q_wire_wbuf_t b = { 0 };
     int32_t cnt = -1;
     if (q_wire_write_obj(&b, x)) {
         *bad = q_wire_wbuf_take_err(&b);
         q_wire_wbuf_free(&b);
-        return 1;
+        return 0;
     }
     if (b.len >= 6 && b.p[0] == RAY_LIST && !b.p[1]) memcpy(&cnt, b.p + 2, 4);
-    wf_am_t c = { .p = b.p, .n = b.len, .at = 6 };
+    wf_am_t c = { .base = base, .p = b.p, .n = b.len, .at = 6 };
     int64_t* slots = cnt == n ? (int64_t*)malloc((size_t)n * sizeof *slots) : NULL;
+    c.slots = slots;
     c.oom = cnt == n && !slots;
-    int skip = !slots || wf_am_room(&c, WF_D_OFF) == SIZE_MAX;
+    int suffix = base >= 0;
+    int skip = !slots || (!suffix && wf_am_room(&c, WF_D_OFF) == SIZE_MAX);
     ray_t** items = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
     for (int64_t i = 0; i < n && !skip; i++) {
+        if (suffix && (c.at >= c.n || !wf_simple_tag(c.p[c.at]))) { skip = 1; break; }
         size_t len = c.len, nsym = c.nsym;
         if ((skip = wf_am_obj(&c, &slots[i])) || !i || !items || items[i] != items[i - 1]) continue;
-        const uint8_t* o = c.a + WF_D_OFF + (slots[i] & WF_ANY_OFF);
-        if (o[0] != WF_ANY_LONG || o[2] < WF_NEST_BIAS) {
-            c.len = len;
-            c.nsym = nsym;
-            slots[i] = slots[i - 1];
+        if (!suffix) {
+            const uint8_t* o = c.a + WF_D_OFF + (slots[i] & WF_ANY_OFF);
+            if (o[0] == WF_ANY_LONG && o[2] >= WF_NEST_BIAS) continue;
         }
+        c.len = len;
+        c.nsym = nsym;
+        slots[i] = slots[i - 1];
     }
+    q_wire_wbuf_free(&b);
+    c.p = NULL;
+    *out = c;
+    *bad = c.oom ? q_err(QE_OOM) : NULL;
+    return !skip;
+}
+
+/* The trio for a non-empty general list x: 1 when it is written (or *bad), 0 when x is not one or holds a form the
+ * grammar has not got — the caller writes shape A, as for an empty list (a tickerplant log starts as one). */
+static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray_t** bad) {
+    int64_t n = q_count(x);
+    if ((x->type != RAY_LIST && x->type != RAY_STR) || n <= 0) return 0;
+    wf_am_t c = { 0 };
+    int ok = wf_am_encode(x, -(int64_t)WF_D_OFF, &c, bad);
     ray_t* dom = NULL;
     struct stat st;
-    *bad = c.oom ? q_err(QE_OOM) : skip ? NULL : c.nsym ? wf_am_domain(&c, &dom) : NULL;
-    if (!skip && !*bad) {
+    if (ok && c.nsym) *bad = wf_am_domain(&c, &dom);
+    if (ok && !*bad) {
         wf_page_d(c.a, 0, RAY_BYTE_ONLY);
         uint8_t* h = (uint8_t*)calloc(1, WF_D_OFF + (size_t)n * 8);
         if (h) {
             wf_page_d(h, 1, WF_NEST_BIAS);
-            memcpy(h + WF_D_OFF, slots, (size_t)n * 8);
+            memcpy(h + WF_D_OFF, c.slots, (size_t)n * 8);
         }
         ray_t* head = h ? ray_str((const char*)h, WF_D_OFF + (size_t)n * 8) : NULL;
         ray_t* arena = ray_str((const char*)c.a, c.len);
@@ -1436,12 +1470,8 @@ static int wf_write_anymap(ray_t* path, ray_t* x, int lbs, int alg, int lvl, ray
         free(h);
     }
     if (dom) ray_release(dom);
-    free(slots);
-    free(c.a);
-    free(c.sym);
-    free(c.symat);
-    q_wire_wbuf_free(&b);
-    return !skip || *bad;
+    wf_am_free(&c);
+    return ok || *bad;
 }
 
 static ray_t* wf_write_flat_path(ray_t* path, ray_t* y, int lbs, int alg, int lvl) {
@@ -1706,7 +1736,7 @@ static ray_t* wf_append_path(ray_t* path, ray_t* y, int fd) {
     q_wf_colhdr h;
     ray_t* e = q_wirefile_probe(path, &h, 1);
     if (e) { ray_release(y); return e; }
-    if (h.anymap || h.is_enum) {                     /* an anymap has no in-place form: its trio is rewritten */
+    if (h.anymap || h.is_enum) {                     /* a standalone anymap rewrites its trio */
         bad = h.anymap ? wf_append_rewrite(path, y, &h) : wf_append_enum(path, y, &h);
         ray_release(y);
         return bad;
@@ -2195,7 +2225,8 @@ typedef struct {
     ray_t*      arena_saved;   /* a compressed nested column's arena as stored, for the undo of its rewrite */
     q_wf_colhdr h;
     q_wire_wbuf_t pos32; /* shape C positions prepared before any column changes */
-    char        kind;     /* 'B' fixed width, 'E' enum, 'N' nested, 'A' general list; rewritten: 'R' an empty
+    wf_am_t     am;      /* new slots and arena bytes prepared before any column changes */
+    char        kind;     /* 'B' fixed width, 'E' enum, 'N' nested, 'M' anymap, 'A' general list; rewritten: 'R' an empty
                            * general list, 'Z' a container */
     int64_t     size;
     int64_t     asize;    /* the arena's bytes, -1 when there was none */
@@ -2212,8 +2243,11 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     c->size = c->end = wf_size(ray_str_ptr(c->path));
     c->attr_at = -1;
     c->hlen = h->payload;
-    if (h->anymap || (h->is_enum && !wf_enum_appendable(h))) return q_err(QE_NYI);   /* Dlwoab, Dvvddq */
-    if (h->zipped) c->kind = 'Z';
+    if (h->is_enum && !wf_enum_appendable(h)) return q_err(QE_NYI);   /* Dvvddq */
+    if (h->anymap) {
+        if (h->zipped || h->layout != 'D' || h->disk_attr || !h->count) return q_err(QE_NYI);   /* Dlwoab */
+        c->kind = 'M';
+    } else if (h->zipped) c->kind = 'Z';
     else if (h->nested) c->kind = 'N';
     else if (h->is_enum && (h->mappable || h->layout == 'C')) c->kind = 'E';
     else if (h->mappable && h->layout) c->kind = 'B';
@@ -2223,10 +2257,19 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     if (c->kind == 'R' || c->kind == 'Z') c->hlen = (size_t)c->size;
     if (c->kind == 'B' || c->kind == 'E') c->end -= (int64_t)h->tail;
     if (h->disk_attr && h->layout && c->kind != 'Z') c->attr_at = (h->layout == 'D' ? WF_D_DESC : 0) + 3;
-    if (c->kind == 'N' || c->kind == 'R' || h->nested) {
+    if (c->kind == 'R' || h->nested) {
         c->arena = wf_join(ray_str_ptr(c->path), ray_str_len(c->path), "#", 1);
         if (!c->arena) return q_err(QE_OOM);
-        c->asize = wf_size(ray_str_ptr(c->arena));
+        if (c->kind != 'M') c->asize = wf_size(ray_str_ptr(c->arena));
+    }
+    if (c->kind == 'M') {
+        q_wf_colhdr a;
+        e = q_wirefile_probe(c->arena, &a, 0);
+        if (e) return e;
+        if (a.zipped || a.layout != 'D' || !a.mappable || a.tag != RAY_BYTE_ONLY || a.disk_attr) return q_err(QE_NYI);
+        if (a.count > (int64_t)WF_ANY_OFF) return q_err(QE_LIMIT);
+        c->asize = a.payload + a.count;
+        return NULL;
     }
     int zipped = 0;
     ray_t* head = c->kind == 'N' && c->asize > 0 ? q_io_read_slice(c->arena, 0, 1, &zipped) : NULL;
@@ -2235,13 +2278,44 @@ static ray_t* wf_sa_probe(wf_sa_col* c) {
     return zipped ? q_err(QE_NYI) : NULL;            /* a compressed `<col>#` beside plain offsets */
 }
 
-/* The column's last cell (none when it is empty), read alone whatever its letter: the template the row law types
- * the new rows by, and the stored value `s#` must not fall below. */
+/* Type 77 has no uniformity requirement (releases/ChangesIn3.6.md#anymap). The row law needs
+ * the last vector's rank and null fill, not its contents or a type constraint on the new rows. */
+static ray_t* wf_sa_any_last(wf_sa_col* c) {
+    ray_t* b = wf_exact(c->path, c->size - 8, 8);
+    if (RAY_IS_ERR(b)) return b;
+    uint64_t slot = (uint64_t)wf_i64(ray_data(b));
+    ray_release(b);
+    if ((slot >> 56) > 1) return q_err(QE_NYI);
+    int64_t pos = WF_D_OFF + (int64_t)(slot & WF_ANY_OFF);
+    int64_t room = c->asize - pos;
+    if (room < 2) return q_err(QE_CORRUPT);
+    b = wf_exact(c->arena, pos, room < 16 ? room : 16);
+    if (RAY_IS_ERR(b)) return b;
+    int t;
+    uint8_t attr;
+    int64_t n;
+    size_t hdr;
+    ray_t* bad = wf_any_header(ray_data(b), (size_t)q_count(b), &t, &attr, &n, &hdr);
+    ray_release(b);
+    if (bad) return bad;
+    int8_t tag = wf_simple_tag((uint8_t)t);
+    if (!tag) return q_err(QE_NYI);
+    if (n < 0 || n > (room - (int64_t)hdr) / ray_type_sizes[(uint8_t)tag]) return q_err(QE_CORRUPT);
+    ray_t* empty = q_type_empty(tag);
+    if (!empty || RAY_IS_ERR(empty)) return empty ? empty : q_err(QE_OOM);
+    ray_t* col = q_table_bcast_col(empty, 1);
+    ray_release(empty);
+    return col;
+}
+
+/* The row law's template: the last cell (none when empty) for the sorted check,
+ * or a typed empty vector for an unattributed anymap. */
 static ray_t* wf_sa_last(wf_sa_col* c) {
     q_wf_colhdr h = c->h;
     h.disk_attr = 0;
     int64_t n = h.count > 0;
     if (c->kind == 'R') return ray_list_new(0);
+    if (c->kind == 'M') return wf_sa_any_last(c);
     ray_t* r = q_wirefile_read_rows(c->path, &h, h.count - n, n);
     if (r) return r;
     ray_t* all = wf_read_path(c->path, 1);
@@ -2271,6 +2345,12 @@ static int wf_sa_sorted(ray_t* last, ray_t* cells) {
  * still sorted (the stored last cell and the new ones, owner 2026-11-15), every other letter is dropped. */
 static ray_t* wf_sa_prepare(wf_sa_col* c, ray_t* last, ray_t* cells) {
     const q_wf_colhdr* h = &c->h;
+    if (c->kind == 'M') {
+        ray_t* bad = NULL;
+        int64_t base = c->asize - WF_D_OFF;
+        if (!wf_am_encode(cells, base, &c->am, &bad)) return bad ? bad : q_err(QE_TYPE);
+        return c->am.len > WF_ANY_OFF - (uint64_t)base ? q_err(QE_LIMIT) : NULL;
+    }
     int ok = 1;
     if (h->is_enum) ok = q_enum_is(cells) && q_enum_domain(cells) == ray_sym_intern_runtime(h->domain, strlen(h->domain));
     else if (c->kind == 'B' || (c->kind == 'Z' && !h->nested)) ok = cells->type == h->tag;
@@ -2289,6 +2369,7 @@ static ray_t* wf_sa_prepare(wf_sa_col* c, ray_t* last, ray_t* cells) {
 }
 
 static ray_t* wf_sa_save(wf_sa_col* c) {
+    if (c->kind == 'M') return NULL;   /* Both files only grow. Their old lengths suffice for undo. */
     size_t tail = (size_t)(c->size - c->end);
     c->saved = (uint8_t*)malloc(c->hlen + tail + 1);
     if (!c->saved) return q_err(QE_OOM);
@@ -2334,6 +2415,10 @@ static ray_t* wf_sa_write(wf_sa_col* c, ray_t* cells) {
         ray_t* dompath = NULL;
         return wf_write_col(c->path, cells, NULL, &dompath, 0, 0, 0);
     }
+    if (c->kind == 'M') {
+        ray_t* bad = wf_append_bytes(c->arena, c->am.a, c->am.len, 0, NULL, 0);
+        return bad ? bad : wf_append_bytes(c->path, c->am.slots, (size_t)q_count(cells) * 8, 0, NULL, 0);
+    }
     if (c->h.layout == 'C') return wf_append_bytes(c->path, c->pos32.p, c->pos32.len, 0, NULL, 0);
     if (c->kind == 'A') return wf_append_a_list(c->path, cells, c->h.count, NULL);
     if (c->kind == 'Z') return wf_append_rewrite(c->path, cells, &c->h);   /* a container is rewritten with its codec */
@@ -2361,7 +2446,7 @@ static void wf_sa_undo(wf_sa_col* c) {
         ray_t* e = q_io_write_all(c->path, c->saved, c->hlen);
         if (e) { ray_error_free(e); q_err_drop(); }
     } else {
-        FILE* fp = q_io_fopen(p, "r+b");
+        FILE* fp = c->saved ? q_io_fopen(p, "r+b") : NULL;
         if (fp) {
             if (fwrite(c->saved, 1, c->hlen, fp) == c->hlen && c->end < c->size && fseek(fp, (long)c->end, SEEK_SET) == 0)
                 (void)!fwrite(c->saved + c->hlen, 1, (size_t)(c->size - c->end), fp);
@@ -2462,6 +2547,7 @@ static ray_t* wf_splay_append_dir(ray_t* dir, ray_t* y, int law, int create, int
         if (cols[i].path) ray_release(cols[i].path);
         if (cols[i].arena) ray_release(cols[i].arena);
         if (cols[i].arena_saved && !RAY_IS_ERR(cols[i].arena_saved)) ray_release(cols[i].arena_saved);
+        wf_am_free(&cols[i].am);
         q_wire_wbuf_free(&cols[i].pos32);
         free(cols[i].saved);
     }
