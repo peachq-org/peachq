@@ -1227,7 +1227,7 @@ static ray_t* ipc_read_ws(ray_poll_t* poll, ray_selector_t* sel)
     ipc_ctx_set(prev, pp);
     ray_eval_set_restricted(prev_restricted);
     ray_eval_set_blocked(prev_blocked);
-    ray_poll_buf_free(buf);
+    ray_poll_rx_release(poll, buf);
     /* Re-resolve: the handler may have closed us.  The read_fn check also
      * defeats slot-id/allocation reuse (a fresh conn can never be parked on
      * ipc_read_ws synchronously — an upgrade needs its own poll cycles). */
@@ -1342,7 +1342,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             uz = NULL;
             zbad = true;
         } else {
-            ray_poll_buf_free(payload);
+            ray_poll_rx_release(poll, payload);
             payload = NULL;
             pdata = (uint8_t*)ray_data(uz);
             plen  = (uint32_t)uz->len;
@@ -1362,7 +1362,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
                                                       &is_wire_err, NULL);
         if (!obj) {              /* malformed data structure — .z.bm (dotz.md) */
             hook_call_badmsg(poll, id, sel->fd, cd->open_ns, pdata, (size_t)plen);  /* (1) */
-            if (payload) ray_poll_buf_free(payload);
+            ray_poll_rx_release(poll, payload);
             if (uz) ray_release(uz);
             /* the hook may itself have closed this handle — revalidate
              * before touching cd */
@@ -1378,7 +1378,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             }
             return NULL;
         }
-        if (payload) ray_poll_buf_free(payload);
+        ray_poll_rx_release(poll, payload);
         if (uz) ray_release(uz);
         if (async_taken) {
             cd->sync_resp  = obj;
@@ -1439,12 +1439,12 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
                 ray_error_free(e);
             }
         }
-        if (payload) ray_poll_buf_free(payload);
+        ray_poll_rx_release(poll, payload);
         if (uz) ray_release(uz);
         ray_poll_deregister(poll, id);        /* close + .z.pc (2) */
         return NULL;
     }
-    if (payload) ray_poll_buf_free(payload);
+    ray_poll_rx_release(poll, payload);
     if (uz) ray_release(uz);
 
     /* Send response for sync messages — unless the callback deferred THIS
@@ -2497,7 +2497,7 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
  * handles share that one frame (and one compressed copy of it); a WS handle gets its own framing (q_ws.c).
  * RAY_ERR_TYPE for a bad handle or a message a WS handle cannot carry (RAY_ERR_UTF8 for text that is not UTF-8), the
  * serializer's own code for a value with
- * no wire form, RAY_ERR_OOM when a queue node cannot be allocated. */
+ * no wire form, RAY_ERR_OOM when a queue block cannot be allocated. */
 ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
 {
     bool owned = false;

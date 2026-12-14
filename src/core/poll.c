@@ -40,52 +40,56 @@ ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)
     return poll->sels[id];
 }
 
-ray_poll_buf_t* ray_poll_buf_new(int64_t size)
-{
-    ray_poll_buf_t* buf = (ray_poll_buf_t*)ray_sys_alloc(
-        sizeof(ray_poll_buf_t) + (size_t)size);
-    if (!buf) return NULL;
-    buf->next   = NULL;
-    buf->size   = size;
-    buf->offset = 0;
-    return buf;
-}
+/* Leave room for both headers in the smallest sys mapping. Larger reads still
+ * allocate their exact size. A handler can re-enter the pump or close its own
+ * selector, so only recycle a detached buffer once its last reader is done. */
+#define RX_SMALL 4000
 
-void ray_poll_buf_free(ray_poll_buf_t* buf)
+void ray_poll_rx_release(ray_poll_t* poll, ray_poll_buf_t* buf)
 {
-    while (buf) {
-        ray_poll_buf_t* next = buf->next;
+    if (buf && buf->capacity == RX_SMALL && !poll->rx_spare)
+        poll->rx_spare = buf;
+    else
         ray_sys_free(buf);
-        buf = next;
-    }
 }
 
 void ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel, int64_t size)
 {
-    (void)poll;
-    if (sel->rx.buf) {
-        /* Reuse if large enough, otherwise reallocate */
-        if (sel->rx.buf->size >= size) {
-            sel->rx.buf->offset = 0;
-            sel->rx.buf->size   = size;
-            return;
-        }
-        ray_poll_buf_free(sel->rx.buf);
+    ray_poll_buf_t* buf = sel->rx.buf;
+    if (buf && buf->capacity < size) {
+        ray_poll_rx_release(poll, buf);
+        buf = NULL;
     }
-    sel->rx.buf = ray_poll_buf_new(size);
+    if (!buf && size <= RX_SMALL && poll->rx_spare) {
+        buf = poll->rx_spare;
+        poll->rx_spare = NULL;
+    }
+    if (!buf) {
+        int64_t cap = size > RX_SMALL ? size : RX_SMALL;
+        buf = ray_sys_alloc(sizeof *buf + (size_t)cap);
+        if (buf) buf->capacity = cap;
+    }
+    if (buf) {
+        buf->size = size;
+        buf->offset = 0;
+    }
+    sel->rx.buf = buf;
 }
 
 int ray_poll_tx_push(ray_selector_t* sel, ray_t* frame)
 {
-    ray_poll_tx_t* n = (ray_poll_tx_t*)ray_sys_alloc(sizeof *n);
-    if (!n) return -1;
+    ray_poll_tx_t* tail = sel->tx.tail;
+    if (!tail || tail->end == RAY_POLL_TX_FRAMES) {
+        ray_poll_tx_t* block = tail ? ray_sys_alloc(sizeof *block) : &sel->tx.local;
+        if (!block) return -1;
+        block->first = block->end = 0;
+        block->next = NULL;
+        if (tail) tail->next = block;
+        else      sel->tx.head = block;
+        sel->tx.tail = tail = block;
+    }
     ray_retain(frame);
-    n->next   = NULL;
-    n->frame  = frame;
-    n->offset = 0;
-    if (sel->tx.tail) sel->tx.tail->next = n;
-    else              sel->tx.head       = n;
-    sel->tx.tail   = n;
+    tail->frames[tail->end++] = frame;
     sel->tx.bytes += frame->len;
     sel->tx.msgs  += 1;
     return 0;
@@ -93,28 +97,33 @@ int ray_poll_tx_push(ray_selector_t* sel, ray_t* frame)
 
 static void tx_pop(ray_selector_t* sel)
 {
-    ray_poll_tx_t* n = sel->tx.head;
-    sel->tx.head = n->next;
-    if (!sel->tx.head) sel->tx.tail = NULL;
-    sel->tx.bytes -= n->frame->len - n->offset;
-    sel->tx.msgs  -= 1;
-    ray_release(n->frame);
-    ray_sys_free(n);
+    ray_poll_tx_t* head = sel->tx.head;
+    ray_t* frame = head->frames[head->first++];
+    if (head->first == head->end) {
+        sel->tx.head = head->next;
+        if (!sel->tx.head) sel->tx.tail = NULL;
+        if (head != &sel->tx.local) ray_sys_free(head);
+    }
+    sel->tx.bytes -= frame->len - sel->tx.offset;
+    sel->tx.offset = 0;
+    sel->tx.msgs -= 1;
+    ray_release(frame);
 }
 
 int ray_poll_tx_write(ray_selector_t* sel)
 {
     sel->tx.want_read = false;
     while (sel->tx.head) {
-        ray_poll_tx_t* n = sel->tx.head;
-        int64_t w = sel->tx.send_fn(sel->fd, (uint8_t*)ray_data(n->frame) + n->offset,
-                                    n->frame->len - n->offset);
+        ray_poll_tx_t* head = sel->tx.head;
+        ray_t* frame = head->frames[head->first];
+        int64_t w = sel->tx.send_fn(sel->fd, (uint8_t*)ray_data(frame) + sel->tx.offset,
+                                    frame->len - sel->tx.offset);
         if (w == RAY_SOCK_WANT_READ) { sel->tx.want_read = true; return 1; }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 1 : -1;
-        n->offset     += w;
-        sel->tx.bytes -= w;
-        if (n->offset >= n->frame->len) tx_pop(sel);
+        sel->tx.offset += w;
+        sel->tx.bytes  -= w;
+        if (sel->tx.offset >= frame->len) tx_pop(sel);
     }
     return 0;
 }

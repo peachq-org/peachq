@@ -45,18 +45,20 @@ typedef ray_t*  (*ray_poll_data_fn)(ray_poll_t* poll, ray_selector_t* sel, void*
 /* ===== Buffer ===== */
 
 typedef struct ray_poll_buf {
-    struct ray_poll_buf* next;
-    int64_t              size;
-    int64_t              offset;
-    uint8_t              data[];
+    int64_t capacity;
+    int64_t size;
+    int64_t offset;
+    uint8_t data[];
 } ray_poll_buf_t;
 
-/* ===== Outbound queue node: one serialized frame, retained until written (a frame may sit on many queues) ===== */
+/* ===== Outbound queue: a block of retained frames. Only the head frame can be partially written. ===== */
+
+#define RAY_POLL_TX_FRAMES 256
 
 typedef struct ray_poll_tx {
     struct ray_poll_tx* next;
-    ray_t*              frame;
-    int64_t             offset;
+    unsigned            first, end;
+    ray_t*              frames[RAY_POLL_TX_FRAMES];
 } ray_poll_tx_t;
 
 /* ===== Selector — one per registered fd ===== */
@@ -71,8 +73,16 @@ struct ray_selector {
     ray_event_fn     error_fn;
     ray_poll_data_fn      data_fn;
     struct { ray_poll_buf_t* buf; ray_io_fn recv_fn; ray_read_fn read_fn; } rx;
-    struct { ray_poll_tx_t* head; ray_poll_tx_t* tail; int64_t bytes; int64_t msgs;
-             ray_io_fn send_fn; bool armed; bool want_read; }               tx;
+    struct {
+        ray_poll_tx_t* head;
+        ray_poll_tx_t* tail;
+        int64_t        offset;  /* bytes written from the head frame */
+        int64_t        bytes;
+        int64_t        msgs;
+        ray_io_fn      send_fn;
+        bool           armed, want_read;
+        ray_poll_tx_t  local;   /* fits in the page already mapped for the selector */
+    } tx;
 };
 
 /* ===== Registration ===== */
@@ -96,6 +106,7 @@ struct ray_poll {
     int64_t          fd;       /* epoll/kqueue/iocp handle */
     int64_t          code;     /* exit code (-1 = running) */
     ray_selector_t** sels;     /* selector array */
+    ray_poll_buf_t*  rx_spare; /* one idle small buffer across all selectors */
     uint32_t         n_sels;
     uint32_t         sel_cap;
     char             auth_secret[256]; /* password from -u/-U, empty = no auth */
@@ -114,8 +125,7 @@ int64_t         ray_poll_run(ray_poll_t* poll);
 void            ray_poll_exit(ray_poll_t* poll, int64_t code);
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id);
 
-ray_poll_buf_t* ray_poll_buf_new(int64_t size);
-void            ray_poll_buf_free(ray_poll_buf_t* buf);
+void            ray_poll_rx_release(ray_poll_t* poll, ray_poll_buf_t* buf);
 void            ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel,
                                     int64_t size);
 

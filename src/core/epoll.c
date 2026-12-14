@@ -68,12 +68,13 @@ void ray_poll_destroy(ray_poll_t* poll)
         if (!sel) continue;
         if (sel->close_fn) sel->close_fn(poll, sel);
         epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
+        ray_poll_rx_release(poll, sel->rx.buf);
         ray_poll_tx_clear(sel);
         ray_sys_free(sel);
         poll->sels[i] = NULL;
     }
 
+    ray_sys_free(poll->rx_spare);
     if (poll->sels) ray_sys_free(poll->sels);
     close((int)poll->fd);
     if (poll->timers) {
@@ -150,7 +151,7 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 
     epoll_ctl((int)poll->fd, EPOLL_CTL_DEL, (int)sel->fd, NULL);
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
+    ray_poll_rx_release(poll, sel->rx.buf);
     ray_poll_tx_clear(sel);
     ray_sys_free(sel);
     poll->sels[id] = NULL;

@@ -233,7 +233,7 @@ void ray_poll_destroy(ray_poll_t* poll)
             CancelIoEx((HANDLE)(intptr_t)sel->fd, &is->ov);
         iocp_tx_disarm(is);
         if (sel->close_fn) sel->close_fn(poll, sel);
-        if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
+        ray_poll_rx_release(poll, sel->rx.buf);
         ray_poll_tx_clear(sel);
         sel->rx.buf = NULL;
         if (is->in_flight) {
@@ -283,6 +283,7 @@ void ray_poll_destroy(ray_poll_t* poll)
     }
     ip->zombies = NULL;   /* stragglers (if any) intentionally leaked — see above */
 
+    ray_sys_free(poll->rx_spare);
     if (poll->sels) ray_sys_free(poll->sels);
     CloseHandle(ip->port);
     if (ip->stdin_ack)  CloseHandle(ip->stdin_ack);
@@ -407,7 +408,7 @@ void ray_poll_deregister(ray_poll_t* poll, int64_t id)
     iocp_tx_disarm(is);
 
     if (sel->close_fn) sel->close_fn(poll, sel);
-    if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
+    ray_poll_rx_release(poll, sel->rx.buf);
     ray_poll_tx_clear(sel);
     sel->rx.buf = NULL;
 
