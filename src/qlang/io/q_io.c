@@ -26,6 +26,7 @@
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_call_name — the .parquet doors and the .duckdb transport are bound by `\l pq`, not linked */
 #include "qlang/q_env.h"        /* q_env_get — `.h.tx`, the format table `set` reads at call time */
 #include "qlang/net/q_gz.h"     /* q_gz_inflate_zlib — the kxzip block codec */
+#include "qlang/io/q_zstd.h"    /* optional Zstandard frames (algorithm 5) */
 #include "lz4hc.h"               /* the lz4hc (algorithm 4) block codec */
 #include "qlang/net/q_wire.h"   /* q_wire_uncompress_into, q_wire_compress — the kdb-IPC (algorithm 1) block codec */
 #include "qlang/net/q_wirefile.h" /* the format writers behind q_io_set */
@@ -1185,7 +1186,7 @@ ray_t* q_io_file_triple(ray_t* fsym, ray_t* offv, ray_t* wantv, int clamp,
 
 /* ---- the kxzip container (kb/file-compression.md) ----------------------- */
 
-enum { ZIP_NONE = 0, ZIP_IPC = 1, ZIP_GZIP = 2, ZIP_SNAPPY = 3, ZIP_LZ4 = 4, ZIP_ENCRYPTED = 16 };
+enum { ZIP_NONE = 0, ZIP_IPC = 1, ZIP_GZIP = 2, ZIP_SNAPPY = 3, ZIP_LZ4 = 4, ZIP_ZSTD = 5, ZIP_ENCRYPTED = 16 };
 
 /* kb/file-compression.md: a power of 2 between 12 and 20. */
 #define ZIP_LOG2_MIN 12
@@ -1220,7 +1221,7 @@ static int64_t zip_nblocks(const uint8_t* last8, int64_t file_len) {
 static int32_t zip_blen(const uint8_t* t, int64_t k) { return io_i32(t + ZIP_HEAD_LEN + 8 * k); }
 static int32_t zip_balg(const uint8_t* t, int64_t k) { return io_i32(t + ZIP_HEAD_LEN + 8 * k + 4); }
 
-/* Decode the tail at `t` of an nb-block container: version i32 | codec u8 | level u8 | pad u16 | decompressedLength
+/* Decode the tail at `t` of an nb-block container: version i32 | codec u8 | level byte | pad u16 | decompressedLength
  * i64 | compressedLength-incl-magic i64 | logicalBlockSize i64 | (length i32; algorithm i32) per block | numBlocks
  * i64.  The blocks sit back to back after the magic; the two-block layout is a KDB-X-written file's (uqf
  * tests/q/test_compression_primitives.q:44-49).  `file_len` closes the arithmetic, so a truncation is detectable.
@@ -1228,7 +1229,8 @@ static int32_t zip_balg(const uint8_t* t, int64_t k) { return io_i32(t + ZIP_HEA
 static ray_t* zip_trailer(const uint8_t* t, int64_t nb, int64_t file_len, zip_hdr_t* z) {
     z->version      = io_i32(t);
     z->algorithm    = t[4];
-    z->level        = t[5];
+    /* Interpret the level byte as i8 for Zstandard only (negative levels lack a KX file witness). */
+    z->level        = z->algorithm == ZIP_ZSTD ? (int8_t)t[5] : t[5];
     z->uncompressed = io_i64(t + 8);
     z->block_size   = io_i64(t + 24);
     z->num_blocks   = nb;
@@ -1248,18 +1250,20 @@ static ray_t* zip_trailer(const uint8_t* t, int64_t nb, int64_t file_len, zip_hd
 }
 
 int q_io_zip_supported(int alg) {
-    return alg == ZIP_IPC || alg == ZIP_GZIP || alg == ZIP_SNAPPY || alg == ZIP_LZ4;
+    return alg == ZIP_IPC || alg == ZIP_GZIP || alg == ZIP_SNAPPY || alg == ZIP_LZ4 || alg == ZIP_ZSTD;
 }
 
 /* Stored blocks sit anywhere, whatever the file requested (format findings Q4), so each block is decoded by its own
- * algorithm.  'nyi when one names a codec without a decoder, checked before any block is touched: the splay fault
- * handler that decodes later cannot raise. */
+ * algorithm.  Check actual tags and bind optional codecs before any decode.  A container with only stored
+ * blocks needs no decoder, even when its requested codec was Zstandard. */
 static ray_t* zip_codecs(const uint8_t* t, int64_t nb) {
+    int zstd = 0;
     for (int64_t k = 0; k < nb; k++) {
         int32_t a = zip_balg(t, k);
         if (a != ZIP_NONE && !q_io_zip_supported(a)) return q_err(QE_NYI);
+        if (a == ZIP_ZSTD) zstd = 1;
     }
-    return NULL;
+    return zstd ? q_zstd_require() : NULL;
 }
 
 /* An algorithm-1 block is one whole compressed IPC message: 01 00 01 00, its own length, then the payload. */
@@ -1271,7 +1275,7 @@ static int zip_ipc_decode(const uint8_t* src, size_t clen, uint8_t* dst, size_t 
 
 /* One block into exactly `plain` bytes: 0, else -1.  Each stream must end exactly at the block's end.
  * `work` (Q_GZ_INFLATE_WORK bytes, or NULL for the heap) is where a gzip block's inflate state lives, so a caller
- * that hands one in allocates nothing whatever the codec. */
+ * that hands one in needs no heap for zlib.  Zstandard may allocate. */
 static int zip_block_decode(int32_t alg, const uint8_t* src, size_t clen, uint8_t* dst, size_t plain, void* work) {
     if (alg == ZIP_NONE) {
         if (clen != plain) return -1;
@@ -1282,6 +1286,7 @@ static int zip_block_decode(int32_t alg, const uint8_t* src, size_t clen, uint8_
     if (alg == ZIP_SNAPPY) return q_snappy_decode(src, clen, dst, plain);
     if (alg == ZIP_LZ4)
         return LZ4_decompress_safe((const char*)src, (char*)dst, (int)clen, (int)plain) == (int)plain ? 0 : -1;
+    if (alg == ZIP_ZSTD) return q_zstd_decode(src, clen, dst, plain);
     size_t got = 0, used = 0;
     const char* err = NULL;
     return q_gz_inflate_zlib_in(src, clen, dst, plain, &got, &used, &err, work, work ? Q_GZ_INFLATE_WORK : 0) == 0 &&
@@ -1475,6 +1480,7 @@ ray_t* q_io_zip_open(ray_t* pathstr, q_io_zipmap_t* zm) {
         int64_t c = zm->ends[k] - (k ? zm->ends[k - 1] : 0);
         if (c > mx) mx = c;
         if (zm->algs[k] == ZIP_GZIP) zm->gzip = 1;
+        if (zm->algs[k] == ZIP_ZSTD) zm->eager = 1;
     }
     zm->maxblock = ((size_t)mx + 15) & ~(size_t)15;
     zm->uncompressed = z.uncompressed;
@@ -1650,10 +1656,11 @@ static uint8_t* zip_ipc_encode(const uint8_t* src, size_t plain, size_t* len) {
 
 ray_t* q_io_zip_refuse(int lbs, int alg, int lvl) {
     if (!q_io_zip_supported(alg)) return q_err(QE_NYI);
-    /* kb/file-compression.md: Snappy has only level zero. */
-    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX || lvl < 0 ||
+    /* kb/file-compression.md: Snappy has only level zero.  Only Zstandard accepts negative levels. */
+    if (lbs < ZIP_LOG2_MIN || lbs > ZIP_LOG2_MAX ||
+        (alg == ZIP_ZSTD ? (lvl < -7 || lvl > 22) : lvl < 0) ||
         (alg == ZIP_GZIP && lvl > 9) || (alg == ZIP_SNAPPY && lvl != 0)) return q_err(QE_DOMAIN);
-    return NULL;
+    return alg == ZIP_ZSTD ? q_zstd_require() : NULL;
 }
 
 ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
@@ -1680,6 +1687,8 @@ ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
         } else if (alg == ZIP_SNAPPY) {
             blk[k] = (uint8_t*)malloc(plain);
             if (blk[k]) bl[k] = q_snappy_encode(src, plain, blk[k]);
+        } else if (alg == ZIP_ZSTD) {
+            blk[k] = q_zstd_encode(src, plain, lvl, &bl[k]);
         } else {
             int cap = LZ4_compressBound((int)plain);
             blk[k] = (uint8_t*)malloc((size_t)cap);

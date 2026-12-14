@@ -2506,8 +2506,6 @@ ray_t* q_wirefile_amend(ray_t** args, int64_t n, int dot) {
 
 ray_t* q_wirefile_write_zip(ray_t* x, ray_t* y, int lbs, int alg, int lvl) {
     if (!y) return q_err(QE_TYPE);
-    if (alg == 5)
-        return q_err(QE_NYI);                        /* the request site */
     ray_t* path = q_io_file_path(x);
     if (!path) return q_err(QE_TYPE);
     size_t n = ray_str_len(path);

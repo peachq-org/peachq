@@ -289,7 +289,7 @@ static int splay_zip_fill(splay_region* r, int64_t k) {
     uint8_t keep[sizeof(ray_t)];
     size_t lo = r->data < sizeof keep ? 0 : r->data - sizeof keep, kn = r->data - lo;
     if (!k) memcpy(keep, dst + lo, kn);
-    int rc = q_io_zip_block_fd(r->fd, &r->zm, k, r->scratch, dst, (size_t)plain);
+    int rc = r->zm.eager ? -1 : q_io_zip_block_fd(r->fd, &r->zm, k, r->scratch, dst, (size_t)plain);
     if (rc) memset(dst, 0, (size_t)plain);
     if (!k) memcpy(dst + lo, keep, kn);
     r->blk[k] = rc ? ZB_TORN : ZB_DONE;
@@ -725,14 +725,14 @@ static ray_t* splay_map(const char* path, const q_wf_colhdr* h) {
 /* The KX compressed-read model (kb/file-compression.md:150,171): the full plain size reserved, block 0 inflated up
  * front (the ray_t header lives in it), every other block on first touch through the fault handler — a kernel with
  * no index plumbing pays only for the pages it reads.  Same value kind as a mapped file: one rc/munmap lifecycle,
- * one ledger.  A container whose first block ends before the elements start is decoded whole instead. */
+ * one ledger.  Decode whole if the header spans blocks or any block requires a heap decoder. */
 static ray_t* splay_zip(ray_t* path, const q_wf_colhdr* h) {
     if (!splay_region_room()) return q_err(QE_OOM);
     splay_region r = { .fd = -1, .data = h->payload, .tail = (size_t)h->tail, .layout = h->layout };
     ray_t* bad = q_io_zip_open(path, &r.zm);
     if (bad) return bad;
     int64_t unc = r.zm.uncompressed, nb = r.zm.num_blocks;
-    if (nb > 1 && r.zm.block_size < (int64_t)r.data) {
+    if (r.zm.eager || (nb > 1 && r.zm.block_size < (int64_t)r.data)) {
         splay_region_drop(&r);
         return q_wirefile_read_column(path);
     }

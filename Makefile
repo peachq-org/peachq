@@ -186,7 +186,7 @@ LDFLAGS ?=
 
 # A -static link cannot dlopen, so every library load fails there: q_dl.c names the download that can.
 ifneq ($(filter -static,$(LDFLAGS)),)
-$(BUILD_DIR)/src/qlang/io/q_dl.o: DEFS += -DRAY_STATIC_LINK=1
+$(BUILD_DIR)/src/qlang/io/q_dl.o $(BUILD_DIR)/src/qlang/io/q_zstd.o: DEFS += -DRAY_STATIC_LINK=1
 endif
 
 LIB_SRC = $(RAY_LIB_SRC) $(RAY_VENDOR_SRC)

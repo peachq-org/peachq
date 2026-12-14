@@ -237,6 +237,7 @@ typedef struct {
     int32_t* algs;
     size_t   maxblock;     /* the largest compressed block, 16-aligned: where the inflate arena sits in a scratch */
     int      gzip;         /* some block is gzip, so a scratch carries that arena */
+    int      eager;        /* some block needs a decoder unsafe in the splay fault handler */
 } q_io_zipmap_t;
 
 /* Parse a container's tail header + block boundaries into *zm (free the
@@ -262,7 +263,7 @@ int q_io_open_local(ray_t* pathstr, int64_t* size, ray_t** err);
 
 /* The same block through an open fd (pread) into the caller's scratch.  The scratch MUST be q_io_zipmap_maxblock
  * bytes: room for the largest compressed block and, where a block is gzip, for zlib's inflate state after it — so
- * the read is allocation-free and async-signal-safe whatever the codec (the splay fault handler runs it).
+ * the splay fault handler can read without allocating.  Containers marked eager must stay outside the handler.
  * 0, -1 'corrupt, -2 'io. */
 size_t q_io_zipmap_maxblock(const q_io_zipmap_t* zm);
 int    q_io_zip_block_fd(int fd, const q_io_zipmap_t* zm, int64_t k,
@@ -281,14 +282,14 @@ ray_t*  q_io_zipfd_open(q_io_zipfd_t* r, ray_t* pathstr);
 void    q_io_zipfd_close(q_io_zipfd_t* r);
 int64_t q_io_zipfd_pread(q_io_zipfd_t* r, int fd, uint8_t* dst, size_t n, int64_t off);
 
-/* A compression codec we can both read and write (excludes stored blocks). */
+/* A known read/write codec, including optional ones.  Excludes stored blocks. */
 int q_io_zip_supported(int alg);
 
-/* NULL when q_io_zip_write takes (lbs;alg;lvl), else its refusal: 'nyi for the algorithm, 'domain for the rest. */
+/* NULL when q_io_zip_write takes (lbs;alg;lvl), else 'nyi, 'domain or a library load error. */
 ray_t* q_io_zip_refuse(int lbs, int alg, int lvl);
 
-/* Write `img` as a container of 2^lbs blocks: a compressed IPC message (alg 1), zlib (2), raw Snappy (3) or raw
- * lz4hc (4) each; others 'nyi.  A block compression does not pay for is stored (alg 0).  NULL or an owned error. */
+/* Write `img` as a container of 2^lbs blocks: a compressed IPC message (alg 1), zlib (2), raw Snappy (3), raw
+ * lz4hc (4) or Zstandard (5) each; others 'nyi.  Store unprofitable blocks (alg 0).  NULL or an owned error. */
 ray_t* q_io_zip_write(ray_t* pathstr, const uint8_t* img, size_t n,
                       int lbs, int alg, int lvl);
 
