@@ -39,11 +39,9 @@
 /* Current thread's selector id inside a hook, or -1 outside dispatch. */
 int64_t ray_ipc_current_handle(void);
 
-/* The SOCKET fd behind the current connection, whatever protocol phase it is
- * in (`.z.e` asks about the transport, not the IPC handle namespace, so this
- * deliberately skips the send-target filter ray_ipc_fd_of_handle applies).
- * -1 when no connection is on the stack. */
-int64_t ray_ipc_current_fd(void);
+/* Current socket including authentication and HTTP, or -1 outside a connection.
+ * During .z.pc only .z.e still inspects the transport, so .z.w excludes it. */
+int64_t ray_ipc_current_fd(bool include_closed);
 
 /* ===== IPC listener ===== */
 

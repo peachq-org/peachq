@@ -22,7 +22,7 @@
 #include "lang/cal.h"          /* ymd_to_date — build-date -> q date for .z.k */
 #include "lang/env.h"          /* ray_env_get / ray_fn_unary */
 #include "lang/eval.h"         /* RAY_FN_NONE — .z.ts timer thunk attrs */
-#include "core/ipc.h"          /* ray_ipc_current_handle / ray_ipc_fd_of_handle — .z.w */
+#include "core/ipc.h"          /* connection context for .z.u, .z.a, .z.w and .z.e */
 #include "core/platform.h"     /* ray_thread_count — .z.c off Linux */
 #include "core/sock.h"         /* ray_sock_resolve4 — .z.a local IPv4 */
 #include <rayforce.h>
@@ -297,18 +297,9 @@ static ray_t* z_c(void) {
     return ray_i32((int32_t)n);
 }
 
-/* .z.w — the current IPC connection handle, as the kdb int handle.  Inside a
- * server-side hook (.z.pg/.z.ps/.z.po/…) this is the CALLER's handle; OUTSIDE
- * any hook kdb yields 0i.  ray_ipc_current_handle() returns the internal
- * SELECTOR ID (-1 when no connection is on this stack); the q-visible handle
- * namespace is the socket FD (fix/q-hopen-fd — a q handle IS the fd), so
- * convert selector->fd via ray_ipc_fd_of_handle so `.z.w` matches what
- * hopen/hclose/handle-apply see.  -1 or an unresolvable selector -> 0i.
- * (.ipc.handle keeps the raw selector-id/-1 surface; unchanged.) */
+/* The client's q handle is its socket fd, even before it can receive IPC messages. */
 static ray_t* z_w(void) {
-    int64_t sel = ray_ipc_current_handle();   /* selector id, or -1 outside a hook */
-    if (sel < 0) return ray_i32(0);
-    int64_t fd = ray_ipc_fd_of_handle(sel);   /* q handle == socket fd */
+    int64_t fd = ray_ipc_current_fd(false);
     return ray_i32(fd < 0 ? 0 : (int32_t)fd);
 }
 
@@ -316,7 +307,7 @@ static ray_t* z_w(void) {
  * so a `.z.po` hook sees the client that just connected.  Outside any hook
  * there is no connection, hence the empty dict (ref/dotz.md:216). */
 static ray_t* z_e(void) {
-    int64_t fd = ray_ipc_current_fd();
+    int64_t fd = ray_ipc_current_fd(true);
     return q_tls_conn_info(fd < 0 ? RAY_INVALID_SOCK : (ray_sock_t)fd);
 }
 

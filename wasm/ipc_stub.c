@@ -14,7 +14,7 @@
 #include <rayforce.h>
 
 int64_t ray_ipc_current_handle(void) { return -1; }
-int64_t ray_ipc_current_fd(void) { return -1; }
+int64_t ray_ipc_current_fd(bool include_closed) { (void)include_closed; return -1; }
 
 bool ray_ipc_auth_file_loaded(void) { return false; }
 

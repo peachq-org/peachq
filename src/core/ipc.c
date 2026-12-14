@@ -328,12 +328,12 @@ int64_t ray_ipc_current_handle(void) {
     return ipc_ctx_handle();
 }
 
-int64_t ray_ipc_current_fd(void) {
+int64_t ray_ipc_current_fd(bool include_closed) {
     int64_t h = ipc_ctx_handle();
     if (h < 0) return -1;
     ray_poll_t* poll = ipc_active_poll();
     ray_selector_t* sel = poll ? ray_poll_get(poll, h) : NULL;
-    return (sel && sel->type == RAY_SEL_SOCKET) ? sel->fd : -1;
+    return (sel && sel->type == RAY_SEL_SOCKET && (include_closed || sel->rx.read_fn)) ? sel->fd : -1;
 }
 
 /* Fetch the hook if one is installed and is in fact applicable.
@@ -1250,10 +1250,7 @@ static void sync_drop_resp(ray_ipc_conn_data_t* cd)
 static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
 {
     bool conn = sel->data != NULL;
-    /* Fire `.z.pc` BEFORE tearing the per-conn state down so a
-     * hook reading the current handle still sees this connection's id, and
-     * before the listener's own close path (which would otherwise also
-     * route through here) runs the hook with a stale fd.  Guard on:
+    /* Fire `.z.pc` before teardown to pass the former handle as its argument. Guard on:
      *   - sel->data: the listener itself has no conn data.
      *   - phase ≥ HEADER: the connection completed its handshake — an
      *     outbound conn is born there, so `.z.pc` fires whether this side
