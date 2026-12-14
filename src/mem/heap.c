@@ -447,7 +447,8 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     if (pool_order > RAY_HEAP_MAX_ORDER) return false;
     size_t pool_size = BSIZEOF(pool_order);
 
-    void* mem = ray_vm_alloc_aligned(pool_size, pool_size);
+    bool oversized = pool_order > RAY_HEAP_POOL_ORDER;
+    void* mem = ray_vm_alloc_aligned(pool_size, pool_size, oversized ? BSIZEOF(RAY_HEAP_POOL_ORDER) : 0);
     int   swap_fd  = -1;
     char* swap_path = NULL;
 
@@ -545,8 +546,11 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
     uint8_t pool_hugepage = 0;
     if (swap_fd < 0) {  /* anon pool only */
         const char* hp = getenv("RAY_HEAP_HUGEPAGE");
-        if (!(hp && hp[0] == '0'))
-            pool_hugepage = ray_vm_hugepage(mem, pool_size) ? 1 : 0;
+        if (!(hp && hp[0] == '0')) {
+            /* Only data blocks benefit from THP. Keep header probes cheap. */
+            size_t start = oversized ? pool_size / 2 : 0;
+            pool_hugepage = ray_vm_hugepage((char*)mem + start, pool_size - start);
+        }
     }
 
     /* --- Write pool header at offset 0 --- */
@@ -566,7 +570,7 @@ static bool heap_add_pool(ray_heap_t* h, uint8_t order) {
      *     Leftmost min-block = pool header (already set, rc=1).
      *     An oversized pool is one large allocation's own: only its top half is handed out, so nothing small
      *     settles beside the block and keeps the pool from going back to the OS. --- */
-    uint8_t low = pool_order > RAY_HEAP_POOL_ORDER ? (uint8_t)(pool_order - 1) : RAY_ORDER_MIN;
+    uint8_t low = oversized ? (uint8_t)(pool_order - 1) : RAY_ORDER_MIN;
     for (uint8_t o = pool_order; o > low; o--) {
         ray_t* right = (ray_t*)((char*)mem + BSIZEOF(o - 1));
         right->mmod  = 0;

@@ -141,7 +141,10 @@ void  ray_vm_release(void* ptr, size_t size);
  * 2MB-aligned interior is released so a partial MADV_DONTNEED does not
  * shatter the transparent huge page. */
 void ray_vm_release_block(void* blk, size_t bsize, bool hugepage);
-void* ray_vm_alloc_aligned(size_t size, size_t alignment);
+/* Zero probe_stride gives a fully writable region. For oversized pools
+ * only the header and upper half need writes. The ownership walk also
+ * reads the first page at each probe_stride in the lower half. */
+void* ray_vm_alloc_aligned(size_t size, size_t alignment, size_t probe_stride);
 /* Hint the kernel to back [ptr, ptr+size) with huge pages.  Returns true
  * if the hint was issued (Linux THP); false where unsupported (macOS, WASM,
  * Windows). */

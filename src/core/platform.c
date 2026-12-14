@@ -102,9 +102,10 @@ void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
     if (e > s) ray_vm_release((void*)s, e - s);
 }
 
-void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
+void* ray_vm_alloc_aligned(size_t size, size_t alignment, size_t probe_stride) {
     size_t total = size + alignment;
-    void* mem = mmap(NULL, total, PROT_READ | PROT_WRITE,
+    int rw = PROT_READ | PROT_WRITE;
+    void* mem = mmap(NULL, total, probe_stride ? PROT_READ : rw,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return NULL;
 
@@ -121,6 +122,12 @@ void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
     if (end > aligned_end)
         munmap((void*)aligned_end, end - aligned_end);
 
+    /* A one-byte protection change covers the header's entire native page. */
+    if (probe_stride && (mprotect((void*)aligned, 1, rw) ||
+                         mprotect((void*)(aligned + size / 2), size / 2, rw))) {
+        munmap((void*)aligned, size);
+        return NULL;
+    }
     return (void*)aligned;
 }
 
@@ -279,14 +286,27 @@ void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
-void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
+void* ray_vm_alloc_aligned(size_t size, size_t alignment, size_t probe_stride) {
     /* Over-allocate, find aligned offset. Can't trim on Windows; ray_vm_free
      * finds the reservation's base from the aligned pointer. */
-    void* mem = VirtualAlloc(NULL, size + alignment,
-                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD flags = MEM_RESERVE | (probe_stride ? 0 : MEM_COMMIT);
+    void* mem = VirtualAlloc(NULL, size + alignment, flags, PAGE_READWRITE);
     if (!mem) return NULL;
     uintptr_t aligned = ((uintptr_t)mem + alignment - 1) & ~(alignment - 1);
+    if (probe_stride) {
+        if (!VirtualAlloc((void*)(aligned + size / 2), size / 2, MEM_COMMIT, PAGE_READWRITE))
+            goto fail;
+        /* Reserved pages cannot be read. Commit the header page and
+         * one page at each subsequent probe point for ray_pool_of. */
+        for (size_t off = 0; off < size / 2; off += probe_stride) {
+            DWORD prot = off ? PAGE_READONLY : PAGE_READWRITE;
+            if (!VirtualAlloc((void*)(aligned + off), 1, MEM_COMMIT, prot)) goto fail;
+        }
+    }
     return (void*)aligned;
+fail:
+    VirtualFree(mem, 0, MEM_RELEASE);
+    return NULL;
 }
 
 bool ray_vm_hugepage(void* ptr, size_t size) { (void)ptr; (void)size; return false; }
@@ -474,7 +494,8 @@ void ray_vm_release_block(void* blk, size_t bsize, bool hugepage) {
     if (bsize > 4096) ray_vm_release((char*)blk + 4096, bsize - 4096);
 }
 
-void* ray_vm_alloc_aligned(size_t size, size_t alignment) {
+void* ray_vm_alloc_aligned(size_t size, size_t alignment, size_t probe_stride) {
+    (void)probe_stride;
     /* aligned_alloc requires size to be a multiple of alignment per C17. */
     size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
     return aligned_alloc(alignment, aligned_size);
