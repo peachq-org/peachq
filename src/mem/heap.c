@@ -1243,15 +1243,30 @@ void* ray_calloc_raw(size_t n) {
     return p;
 }
 
+static ray_t* raw_vector(void* p) {
+    return (ray_t*)((uint8_t*)p - sizeof(ray_t));
+}
+
+size_t ray_raw_capacity(void* p) {
+    return BSIZEOF(raw_vector(p)->order) - sizeof(ray_t);
+}
+
+ray_t* ray_raw_take(void* p, size_t len) {
+    assert(len <= ray_raw_capacity(p));
+    ray_t* v = raw_vector(p);
+    v->len = (int64_t)len;
+    return v;
+}
+
 void ray_free_raw(void* p) {
     if (!p) return;
-    ray_free((ray_t*)((char*)p - 32));   /* 32 = ray_t header before the data */
+    ray_free(raw_vector(p));
 }
 
 void* ray_realloc_raw(void* p, size_t n) {
     if (!p) return ray_alloc_raw(n);
-    ray_t* v = (ray_t*)((char*)p - 32);
-    size_t cur = BSIZEOF(v->order) - 32;   /* current block's data capacity */
+    ray_t* v = raw_vector(p);
+    size_t cur = ray_raw_capacity(p);
     if (n <= cur) { v->len = (int64_t)n; return p; }
     void* np = ray_alloc_raw(n);
     if (!np) return NULL;

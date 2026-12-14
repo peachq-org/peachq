@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
 // SPDX-License-Identifier: BUSL-1.1
 /* q_wire — kdb IPC wire-format codec.  Format contract + clean-room
- * provenance: see q_wire.h.  No frozen-base file is touched: this is a
- * q-layer TU; `-8!`/`-9!` dispatch lives in q_registry.c's `!` wrapper. */
+ * provenance: see q_wire.h.  The `!` wrapper in q_registry.c dispatches
+ * `-8!` and `-9!`. */
 #include "qlang/q_count.h"
 #include "qlang/net/q_wire.h"
 #include "qlang/q_prim.h"
@@ -44,13 +44,13 @@ static int wbuf_fail(q_wire_wbuf_t* b, ray_t* err) {
 }
 
 static int wbuf_reserve(q_wire_wbuf_t* b, size_t need) {
-    if (b->len + need <= b->cap) return 0;
-    size_t cap = b->cap ? b->cap : 64;
-    while (cap < b->len + need) cap *= 2;
+    if (need <= b->cap - b->len) return 0;
+    if (need > SIZE_MAX - b->len) return wbuf_fail(b, q_err(QE_WSFULL));
+    size_t cap = b->len + need;
     uint8_t* p = (uint8_t*)ray_realloc_raw(b->p, cap);
     if (!p) return wbuf_fail(b, q_err(QE_WSFULL));
     b->p = p;
-    b->cap = cap;
+    b->cap = ray_raw_capacity(p);
     return 0;
 }
 
@@ -117,11 +117,11 @@ static int w_charvec(q_wire_wbuf_t* b, const char* s, int64_t n, uint8_t attrs) 
     return w_raw(b, s, (size_t)n);
 }
 
-/* sym text by intern id, NUL-terminated (empty text for unknown ids). */
-static int w_sym_id(q_wire_wbuf_t* b, int64_t id) {
-    ray_t* s = ray_sym_str(id);                       /* borrowed */
-    if (s && !RAY_IS_ERR(s)) return w_cstr(b, ray_str_ptr(s), ray_str_len(s));
-    return w_u8(b, 0);
+/* ray_arena_str stores the trailing NUL for both short and long symbols,
+ * so one append writes the whole wire spelling. Unknown ids encode as empty. */
+static int w_sym(q_wire_wbuf_t* b, ray_t* s) {
+    if (!s || RAY_IS_ERR(s)) return w_u8(b, 0);
+    return w_raw(b, ray_str_ptr(s), ray_str_len(s) + 1);
 }
 
 /* Primitives kdb sends as the calling lambda in context Q "for IPC compatibility" (ref/hopen.md:51), and reads
@@ -425,7 +425,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
         if (t == -RAY_SYM && (x->attrs & ATTR_QUOTED)) {
             /* ext 203: quoted sym atom */
             rc = w_u8(b, Q_WIRE_EXT_QSYM) ? -1 : 0;
-            if (rc == 0) rc = w_sym_id(b, x->i64) ? -1 : 0;
+            if (rc == 0) rc = w_sym(b, ray_sym_str(x->i64)) ? -1 : 0;
             goto out;
         }
         if (t == RAY_STR) {
@@ -481,7 +481,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
             else        rc = w_charvec(b, p, (int64_t)n, 0);
             goto out;
         }
-        case RAY_SYM: rc = (w_u8(b, (uint8_t)-RAY_SYM) || w_sym_id(b, x->i64)) ? -1 : 0; goto out;
+        case RAY_SYM: rc = (w_u8(b, (uint8_t)-RAY_SYM) || w_sym(b, ray_sym_str(x->i64))) ? -1 : 0; goto out;
         case RAY_TIMESTAMP: rc = (w_u8(b, (uint8_t)-RAY_TIMESTAMP) || w_i64(b, x->i64)) ? -1 : 0; goto out;
         /* f64-backed temporal: payload is days since 2000.01.01 (kdb 15h).
          * Null is the in-band NaN; 0Wz cannot exist (float canon), so no
@@ -533,7 +533,7 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
         const int64_t* ids = (const int64_t*)ray_data(schema);
         rc = 0;
         for (int64_t i = 0; i < q_count(schema) && rc == 0; i++)
-            rc = w_sym_id(b, ids[i]);
+            rc = w_sym(b, ray_sym_str(ids[i]));
         int64_t dir = q_splay_table_path(x);          /* a mapped splay travels as its flip's dict value */
         if (rc == 0 && dir) {
             ray_t* hs = ray_sym(dir);
@@ -591,11 +591,8 @@ int q_wire_write_obj(q_wire_wbuf_t* b, ray_t* x) {
     case RAY_SYM: {
         if (w_u8(b, (uint8_t)RAY_SYM) || w_u8(b, q_attr_byte(x)) || w_count(b, q_count(x))) goto out;
         rc = 0;
-        for (int64_t i = 0; i < q_count(x) && rc == 0; i++) {
-            ray_t* s = ray_sym_vec_cell(x, i);        /* borrowed; NULL = empty */
-            rc = (s && !RAY_IS_ERR(s)) ? w_cstr(b, ray_str_ptr(s), ray_str_len(s))
-                                       : w_u8(b, 0);
-        }
+        for (int64_t i = 0; i < q_count(x) && rc == 0; i++)
+            rc = w_sym(b, ray_sym_vec_cell(x, i));
         goto out;
     }
     case RAY_LIST: {
@@ -662,9 +659,7 @@ ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) {
     b.p[5] = (uint8_t)(total >> 8);
     b.p[6] = (uint8_t)(total >> 16);
     b.p[7] = (uint8_t)(total >> 24);
-    ray_t* out = ray_vec_from_raw(RAY_BYTE_ONLY, b.p, (int64_t)b.len);
-    q_wire_wbuf_free(&b);
-    return out;
+    return ray_raw_take(b.p, b.len);
 }
 
 ray_t* q_wire_serialize_len(ray_t* x) {
