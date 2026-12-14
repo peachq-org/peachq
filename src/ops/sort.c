@@ -239,13 +239,13 @@ typedef struct {
     int64_t*        pw_unsorted; /* per-worker out-of-order count */
 } sortedness_ctx_t;
 
-/* Each worker counts out-of-order pairs in [start, end).
- * Also checks the boundary: keys[start-1] vs keys[start] (for start > 0). */
+/* Each task counts the pairs (i-1, i) for i in its own range, so every pair is counted once whatever ranges the pool
+ * hands out. */
 static void sortedness_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
     sortedness_ctx_t* c = (sortedness_ctx_t*)arg;
     const uint64_t* keys = c->keys;
     int64_t unsorted = 0;
-    for (int64_t i = start + 1; i < end; i++) {
+    for (int64_t i = start > 0 ? start : 1; i < end; i++) {
         if (keys[i] < keys[i - 1]) unsorted++;
     }
     c->pw_unsorted[wid] += unsorted;
@@ -268,15 +268,6 @@ double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n) {
         total_unsorted = 0;
         for (uint32_t t = 0; t < nw; t++)
             total_unsorted += pw[t];
-
-        /* Check cross-task boundaries (each task starts at a TASK_GRAIN
-         * boundary; the sortedness_fn only checks within [start+1, end)
-         * so boundaries between adjacent tasks are missed). */
-        int64_t grain = ray_pardbg_task_grain();
-        for (int64_t b = grain; b < n; b += grain) {
-            if (keys[b] < keys[b - 1])
-                total_unsorted++;
-        }
     } else {
         total_unsorted = 0;
         for (int64_t i = 1; i < n; i++) {
@@ -645,46 +636,30 @@ uint64_t* packed_radix_sort_run(ray_pool_t* pool,
     return src;
 }
 
-/* Fused pack + sortedness detection for packed radix sort.
- * Packs keys[i] |= (i << key_bits) in-place while counting:
- *   - forward inversions (keys[i] < keys[i-1]) → unsorted
- *   - reverse inversions (keys[i] > keys[i-1]) → not_reverse
- * If unsorted==0: already sorted. If not_reverse==0: reverse-sorted. */
+/* Fused pack + sortedness count for packed radix sort.  Packs out[i] = keys[i] | (i << key_bits) out of place, so
+ * reading keys[i-1] never meets another task's write, and counts the descending pairs (i-1, i) for i in the task's
+ * range: 0 is sorted, n-1 is strictly descending (no ties, so reversing it is a stable grade). */
 typedef struct {
-    uint64_t* keys;
+    const uint64_t* keys;
+    uint64_t* out;
     uint8_t   key_bits;
     uint64_t  key_mask;       /* mask for significant key bytes */
-    int64_t*  pw_unsorted;    /* count of forward inversions */
-    int64_t*  pw_not_reverse; /* count of strict ascending pairs */
+    int64_t*  pw_unsorted;
 } packed_detect_ctx_t;
 
 static void packed_detect_fn(void* arg, uint32_t wid,
                               int64_t start, int64_t end) {
     packed_detect_ctx_t* c = (packed_detect_ctx_t*)arg;
-    uint64_t* k = c->keys;
+    const uint64_t* k = c->keys;
     uint8_t kb = c->key_bits;
     uint64_t km = c->key_mask;
-    int64_t unsorted = 0, not_rev = 0;
-    uint64_t prev = (start > 0) ? (k[start - 1] & km) : 0;
+    int64_t unsorted = 0;
     for (int64_t i = start; i < end; i++) {
-        uint64_t cur = k[i] & km;  /* mask to significant bytes */
-        if (i > start) {
-            if (cur < prev) unsorted++;
-            if (cur > prev) not_rev++;
-        }
-        /* Pack: significant key bits | (index << key_bits) */
-        k[i] = cur | ((uint64_t)i << kb);
-        prev = cur;
+        uint64_t cur = k[i] & km;
+        unsorted += cur < (k[i - (i > 0)] & km);
+        c->out[i] = cur | ((uint64_t)i << kb);
     }
     c->pw_unsorted[wid] += unsorted;
-    c->pw_not_reverse[wid] += not_rev;
-}
-
-/* A reverse-sorted run reverses to its grade only without equal neighbours: reversing equals breaks stability. */
-static bool packed_no_ties(const uint64_t* k, int64_t n, uint64_t km) {
-    for (int64_t i = 1; i < n; i++)
-        if ((k[i] & km) == (k[i - 1] & km)) return false;
-    return true;
 }
 
 /* Parallel unpack: extract indices (and optionally sorted keys) from
@@ -2646,17 +2621,15 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                             uint64_t* ptmp = (uint64_t*)scratch_alloc(&ptmp_hdr,
                                                 (size_t)nrows * sizeof(uint64_t));
                             if (ptmp) {
-                                /* Fuse packing with sortedness + reverse detection */
                                 uint32_t pd_nw = sk_pool ? ray_pool_total_workers(sk_pool) : 1;
-                                int64_t pd_pw[pd_nw], pd_nr[pd_nw];
+                                int64_t pd_pw[pd_nw];
                                 memset(pd_pw, 0, (size_t)pd_nw * sizeof(int64_t));
-                                memset(pd_nr, 0, (size_t)pd_nw * sizeof(int64_t));
                                 uint64_t key_mask_pd =
                                     (key_bits < 64) ? ((1ULL << key_bits) - 1) : ~0ULL;
                                 packed_detect_ctx_t pd_ctx = {
-                                    .keys = keys, .key_bits = key_bits,
+                                    .keys = keys, .out = ptmp, .key_bits = key_bits,
                                     .key_mask = key_mask_pd,
-                                    .pw_unsorted = pd_pw, .pw_not_reverse = pd_nr,
+                                    .pw_unsorted = pd_pw,
                                 };
 
                                 if (sk_pool)
@@ -2664,30 +2637,14 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                                 else
                                     packed_detect_fn(&pd_ctx, 0, 0, nrows);
 
-                                /* Aggregate sortedness results */
-                                int64_t total_unsorted = 0, total_not_rev = 0;
-                                for (uint32_t t = 0; t < pd_nw; t++) {
+                                int64_t total_unsorted = 0;
+                                for (uint32_t t = 0; t < pd_nw; t++)
                                     total_unsorted += pd_pw[t];
-                                    total_not_rev += pd_nr[t];
-                                }
-                                /* Check cross-task boundaries */
-                                int64_t grain = ray_pardbg_task_grain();
-                                uint64_t key_mask_s =
-                                    (key_bits < 64) ? ((1ULL << key_bits) - 1) : ~0ULL;
-                                for (int64_t b = grain; b < nrows; b += grain) {
-                                    uint64_t ka = keys[b-1] & key_mask_s;
-                                    uint64_t kb2 = keys[b] & key_mask_s;
-                                    if (kb2 < ka) total_unsorted++;
-                                    if (kb2 > ka) total_not_rev++;
-                                }
-
                                 if (total_unsorted == 0) {
                                     /* Already sorted - identity permutation */
                                     sorted_idx = indices;
                                     radix_done = true;
-                                } else if (total_not_rev == 0 && nrows > 1 &&
-                                           packed_no_ties(keys, nrows, key_mask_s)) {
-                                    /* Strictly reverse-sorted - reverse indices in O(n) */
+                                } else if (total_unsorted == nrows - 1) {
                                     for (int64_t i = 0; i < nrows; i++)
                                         indices[i] = nrows - 1 - i;
                                     sorted_idx = indices;
@@ -2695,7 +2652,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                                 } else {
                                     /* Packed radix sort - half the memory traffic */
                                     uint64_t* sorted = packed_radix_sort_run(
-                                        sk_pool, keys, ptmp, nrows, key_nbytes);
+                                        sk_pool, ptmp, keys, nrows, key_nbytes);
 
                                     if (sorted) {
                                         uint64_t idx_mask =
