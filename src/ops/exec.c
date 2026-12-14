@@ -1226,8 +1226,8 @@ static inline bool op_is_heavy(uint16_t opc) {
     return opc == OP_FILTER || opc == OP_SORT || opc == OP_GROUP ||
            opc == OP_JOIN   || opc == OP_WINDOW_JOIN || opc == OP_SELECT ||
            opc == OP_HEAD   || opc == OP_TAIL || opc == OP_WINDOW ||
-           opc == OP_PIVOT  ||
-           (opc >= OP_EXPAND && opc <= OP_KNN_RERANK);
+           opc == OP_PIVOT  || opc == OP_MEDIAN || opc == OP_TOP_N || opc == OP_BOT_N ||
+           opc == OP_ANN_RERANK || opc == OP_KNN_RERANK;
 }
 
 ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
@@ -1684,45 +1684,6 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
         case OP_GROUP: {
             ray_t* tbl = g->table;
             ray_t* owned_tbl = NULL;
-
-            /* Factorized pipeline: detect OP_EXPAND (factorized) → OP_GROUP.
-             * When the group key is _src and there's a factorized expand node
-             * in the graph, execute the expand first and pipe its output as
-             * the group input table.  This connects the expand→group pipeline
-             * that would otherwise disconnect since GROUP reads g->table. */
-            {
-                ray_op_ext_t* gext = find_ext(g, op->id);
-                if (gext && gext->n_keys == 1) {
-                    ray_op_ext_t* kext = find_ext(g, gext->keys[0]);
-                    int64_t src_sym = ray_sym_intern("_src", 4);
-                    if (kext && kext->base.opcode == OP_SCAN && kext->sym == src_sym) {
-                        /* Find the factorized OP_EXPAND connected to this GROUP.
-                         * The expand must be the one whose output the GROUP
-                         * is scanning (connected via OP_SCAN inputs). */
-                        for (uint32_t ei = 0; ei < g->ext_count; ei++) {
-                            ray_op_ext_t* ex = g->ext_nodes[ei];
-                            if (ex && ex->base.id < g->node_count
-                                && g->nodes[ex->base.id].opcode == OP_EXPAND
-                                && ex->graph.factorized) {
-                                ray_op_t* expand_op = &g->nodes[ex->base.id];
-                                ray_t* expand_result = exec_node(g, expand_op);
-                                if (!expand_result || RAY_IS_ERR(expand_result))
-                                    return expand_result;
-                                if (expand_result->type == RAY_TABLE) {
-                                    ray_t* saved = g->table;
-                                    g->table = expand_result;
-                                    ray_t* result = exec_group(g, op, expand_result, 0);
-                                    g->table = saved;
-                                    ray_release(expand_result);
-                                    return result;
-                                }
-                                ray_release(expand_result);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
 
             /* Pushed-down predicate (GROUP pushdown, opt.c): the optimizer
              * may interpose an OP_FILTER as inputs[0] (normally the first

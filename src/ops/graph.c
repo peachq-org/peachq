@@ -144,17 +144,6 @@ void ray_graph_free(ray_graph_t* g) {
         if (ext && g->nodes[ext->base.id].opcode == OP_CONST && ext->literal) {
             ray_release(ext->literal);
         }
-        /* Release runtime-built SIP bitmaps on graph traversal nodes */
-        if (ext) {
-            uint16_t oc = g->nodes[ext->base.id].opcode;
-            if ((oc == OP_EXPAND || oc == OP_VAR_EXPAND || oc == OP_SHORTEST_PATH)
-                && ext->graph.sip_sel) {
-                ray_release((ray_t*)ext->graph.sip_sel);
-            }
-            if (oc == OP_ASTAR && ext->graph.node_props) {
-                ray_release((ray_t*)ext->graph.node_props);
-            }
-        }
     }
     /* Free seg_mask bitmaps (shared across ext nodes — deduplicate) */
     for (uint32_t i = 0; i < g->ext_count; i++) {

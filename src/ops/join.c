@@ -694,9 +694,6 @@ typedef struct {
     uint32_t ht_mask;       /* ht_cap - 1 */
     ray_t**   r_key_vecs;
     uint8_t  n_keys;
-    /* ASP-Join: semijoin filter from factorized left side (NULL if N/A) */
-    uint64_t* asp_bits;
-    int64_t   asp_key_max;
 } join_build_ctx_t;
 
 static void join_build_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
@@ -706,18 +703,7 @@ static void join_build_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
     uint32_t* restrict next  = c->ht_next;
     uint32_t mask  = c->ht_mask;
 
-    /* ASP-Join: precompute pointer for right-side build filtering */
-    uint64_t* asp_bits = c->asp_bits;
-    int64_t asp_max = c->asp_key_max;
-    int64_t* rk0 = (asp_bits && c->n_keys == 1) ? (int64_t*)ray_data(c->r_key_vecs[0]) : NULL;
-
     for (int64_t r = start; r < end; r++) {
-        /* ASP-Join skip: if right key not in left-side bitmap, skip insert */
-        if (rk0 && rk0[r] >= 0 && rk0[r] <= asp_max &&
-            !RAY_SEL_BIT_TEST(asp_bits, rk0[r])) {
-            next[(uint32_t)r] = JHT_EMPTY;  /* mark as unused */
-            continue;
-        }
         if (r + 8 < end) {
             uint64_t pf_h = hash_row_keys(c->r_key_vecs, c->n_keys, r + 8);
             __builtin_prefetch(&heads[(uint32_t)(pf_h & mask)], 1, 1);
@@ -911,7 +897,6 @@ ray_t* exec_join(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ray_t* right_t
     ray_t* r_idx_hdr = NULL;
     ray_t* matched_right_hdr = NULL;
     ray_t* sjoin_sel = NULL;
-    ray_t* asp_sel = NULL;
     ray_t* ht_next_hdr = NULL;
     ray_t* ht_heads_hdr = NULL;
     int64_t* l_idx = NULL;
@@ -1171,37 +1156,6 @@ chained_ht_fallback:;
     }
     memset(ht_heads, 0xFF, ht_cap * sizeof(uint32_t));  /* JHT_EMPTY = 0xFFFFFFFF */
 
-    /* Phase 0.5: ASP-Join — extract semijoin filter from factorized left side.
-     * When the left input comes from a factorized expand (_count column present),
-     * build a RAY_SEL bitmap of left-side key values to skip right-side rows
-     * during hash-build whose keys can't match any left-side row. */
-    uint64_t* asp_bits = NULL;
-    int64_t asp_key_max = 0;
-    if (n_keys == 1 && join_type == 0 && l_key_vecs[0] &&
-        l_key_vecs[0]->type == RAY_I64 && right_rows > left_rows * 2) {
-        int64_t cnt_sym = ray_sym_intern("_count", 6);
-        ray_t* cnt_col = ray_table_get_col(left_table, cnt_sym);
-        if (cnt_col) {  /* left is factorized */
-            int64_t* lk = (int64_t*)ray_data(l_key_vecs[0]);
-            int64_t lk_max = 0;
-            for (int64_t i = 0; i < left_rows; i++)
-                if (lk[i] > lk_max) lk_max = lk[i];
-
-            if (lk_max < (int64_t)1 << 24) {
-                asp_sel = ray_sel_new(lk_max + 1);
-                if (asp_sel && !RAY_IS_ERR(asp_sel)) {
-                    asp_bits = ray_sel_bits(asp_sel);
-                    asp_key_max = lk_max;
-                    for (int64_t i = 0; i < left_rows; i++) {
-                        int64_t k = lk[i];
-                        if (k >= 0 && k <= lk_max)
-                            RAY_SEL_BIT_SET(asp_bits, k);
-                    }
-                }
-            }
-        }
-    }
-
     {
         join_build_ctx_t bctx = {
             .ht_heads   = ht_heads,
@@ -1209,8 +1163,6 @@ chained_ht_fallback:;
             .ht_mask    = ht_cap - 1,
             .r_key_vecs = r_key_vecs,
             .n_keys     = n_keys,
-            .asp_bits   = asp_bits,
-            .asp_key_max = asp_key_max,
         };
         if (pool && right_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, join_build_fn, &bctx, right_rows);
@@ -1518,7 +1470,6 @@ join_cleanup:
     if (counts_hdr) scratch_free(counts_hdr);
     scratch_free(matched_right_hdr);
     if (sjoin_sel) ray_release(sjoin_sel);
-    if (asp_sel) ray_release(asp_sel);
 
     return result;
 }
@@ -1612,8 +1563,6 @@ ray_t* exec_antijoin(ray_graph_t* g, ray_op_t* op,
             .ht_mask    = ht_cap - 1,
             .r_key_vecs = r_key_vecs,
             .n_keys     = n_keys,
-            .asp_bits   = NULL,
-            .asp_key_max = 0,
         };
         if (pool && right_rows > ray_pardbg_min(RAY_PARALLEL_THRESHOLD))
             ray_pool_dispatch(pool, join_build_fn, &bctx, right_rows);

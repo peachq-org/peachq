@@ -293,30 +293,6 @@ static inline bool agg_type_admitted(uint16_t op, int8_t t) {
     }
 }
 
-/* Opcodes — Graph */
-#define OP_EXPAND        80   /* 1-hop CSR neighbor expansion       */
-#define OP_VAR_EXPAND    81   /* variable-length BFS/DFS            */
-#define OP_SHORTEST_PATH 82   /* BFS shortest path                  */
-#define OP_WCO_JOIN      83   /* worst-case optimal join (LFTJ)     */
-#define OP_PAGERANK        84   /* iterative PageRank                 */
-#define OP_CONNECTED_COMP  85   /* connected components (label prop)  */
-#define OP_DIJKSTRA        86   /* weighted shortest path (Dijkstra)  */
-#define OP_LOUVAIN         87   /* community detection (Louvain)      */
-
-/* Opcodes — Graph algorithms (batch 1) */
-#define OP_DEGREE_CENT     92   /* degree centrality                  */
-#define OP_TOPSORT         93   /* topological sort (Kahn's)          */
-#define OP_DFS             94   /* depth-first search traversal       */
-
-/* Opcodes — Graph algorithms (batch 2) */
-#define OP_ASTAR           95   /* A* shortest path (coordinate heuristic) */
-#define OP_K_SHORTEST      96   /* Yen's k-shortest paths                 */
-#define OP_CLUSTER_COEFF   97   /* clustering coefficients                */
-#define OP_RANDOM_WALK     98   /* random walk traversal                  */
-#define OP_BETWEENNESS     99   /* betweenness centrality (Brandes)       */
-#define OP_CLOSENESS      100   /* closeness centrality                   */
-#define OP_MST            101   /* minimum spanning forest (Kruskal)      */
-
 /* Opcodes — Vector search */
 #define OP_ANN_RERANK     102   /* index-backed ANN over filtered source  */
 #define OP_KNN_RERANK     103   /* brute-force KNN over filtered source   */
@@ -435,25 +411,6 @@ typedef struct ray_op_ext {
             int64_t    frame_start_n;
             int64_t    frame_end_n;
         } window;
-        struct {  /* OP_EXPAND / OP_VAR_EXPAND / OP_SHORTEST_PATH / graph algos */
-            void*     rel;            /* ray_rel_t* (opaque to public header) */
-            void*     sip_sel;        /* ray_t* RAY_SEL bitmap for SIP source-side skip */
-            uint8_t   direction;      /* 0=fwd, 1=rev, 2=both */
-            uint8_t   min_depth;
-            uint8_t   max_depth;
-            uint8_t   path_tracking;
-            uint8_t   factorized;     /* 1 = emit factorized output (fvec) */
-            uint16_t  max_iter;       /* PageRank/Louvain iterations  */
-            double    damping;        /* PageRank damping factor      */
-            int64_t   weight_col_sym; /* Dijkstra/Astar/Yen weight column   */
-            int64_t   coord_col_syms[2]; /* A*: lat/lon property column names */
-            void*     node_props;       /* ray_t* node property table (A*: coords) */
-        } graph;
-        struct {  /* OP_WCO_JOIN */
-            void**    rels;           /* ray_rel_t** array */
-            uint8_t   n_rels;
-            uint8_t   n_vars;
-        } wco;
         struct {  /* OP_ANN_RERANK / OP_KNN_RERANK */
             void*     hnsw_idx;       /* ray_hnsw_t* for ANN; NULL for KNN */
             int64_t   col_sym;        /* sym id of column for KNN; 0 for ANN */

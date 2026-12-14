@@ -5239,10 +5239,8 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                   int64_t group_limit) {
     if (!tbl || RAY_IS_ERR(tbl)) return tbl;
 
-    /* Selection-shape guard — runs BEFORE any fast path (parted
-     * dispatch, factorized shortcut) so every exec_group code path
-     * sees the same validated selection state.  A mismatch here
-     * indicates a graph-construction bug: the caller installed a
+    /* Validate the selection before every fast path, including parted dispatch.
+     * A mismatch indicates a graph-construction bug: the caller installed a
      * selection that was built for a different table shape, and
      * silently ignoring it would return unfiltered results. */
     if (g->selection) {
@@ -5278,130 +5276,6 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     int64_t nrows = ray_table_nrows(tbl);
     uint8_t n_keys = ext->n_keys;
     uint8_t n_aggs = ext->n_aggs;
-
-    /* Factorized shortcut: if input is a factorized expand result with
-     * (_src, _count) columns, and GROUP BY _src with COUNT/SUM(_count),
-     * return the pre-aggregated table directly without re-scanning.
-     *
-     * Interaction with g->selection: the factorized _count column
-     * encodes weighted counts, so COUNT(*) must SUM _count to get
-     * the true row count and SUM(_count) is the same thing.
-     * Neither the shortcut (returns verbatim, no filter) nor the
-     * main path (counts rows of the _src table, ignoring _count)
-     * knows how to apply a row filter while preserving those
-     * semantics.
-     *
-     * Other agg shapes — SUM/AVG/MIN/MAX of a non-_count column,
-     * etc. — don't rely on the factorized weighting; the main
-     * path handles them correctly with the selection installed.
-     * So the rejection must mirror the shortcut's exact
-     * compatibility check (all aggs are COUNT or SUM(_count)),
-     * not just the presence of a _count column. */
-    if (g->selection && n_keys == 1 && n_aggs > 0 && nrows > 0) {
-        int64_t cnt_sym_probe = ray_sym_intern("_count", 6);
-        ray_t*  cnt_col_probe = ray_table_get_col(tbl, cnt_sym_probe);
-        ray_op_ext_t* key_ext_probe = find_ext(g, ext->keys[0]);
-        int64_t src_sym_probe = ray_sym_intern("_src", 4);
-        if (cnt_col_probe && cnt_col_probe->type == RAY_I64 &&
-            key_ext_probe && key_ext_probe->base.opcode == OP_SCAN &&
-            key_ext_probe->sym == src_sym_probe) {
-            /* Reject on ANY agg whose semantics depend on the
-             * factorized _count weighting: COUNT(*) counts
-             * underlying source rows (not _src table rows) and
-             * SUM(_count) is equivalent.  Even if only one agg in
-             * a mixed query needs weighting, the main path can't
-             * handle it correctly, so fail the whole query rather
-             * than return a mix of right and wrong columns.
-             *
-             * Special case: an empty selection (total_pass == 0)
-             * means every row was filtered out, so the result is
-             * an empty group set regardless of which aggs are
-             * involved.  The main path handles this correctly
-             * even for count-weighted aggs because n_scan == 0
-             * produces no group rows at all.  Let it fall
-             * through. */
-            ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
-            if (sm->total_pass > 0) {
-                bool needs_weighting = false;
-                for (uint8_t a = 0; a < n_aggs; a++) {
-                    uint16_t aop = ext->agg_ops[a];
-                    ray_op_ext_t* agg_ext = find_ext(g, ext->agg_ins[a]);
-                    if (aop == OP_COUNT) { needs_weighting = true; break; }
-                    if (aop == OP_SUM && agg_ext &&
-                        agg_ext->base.opcode == OP_SCAN &&
-                        agg_ext->sym == cnt_sym_probe) {
-                        needs_weighting = true; break;
-                    }
-                }
-                if (needs_weighting)
-                    return ray_error("nyi",
-                        "GROUP BY with selection on factorized expand result "
-                        "(COUNT/SUM(_count) semantics)");
-            }
-        }
-    }
-    if (!g->selection && n_keys == 1 && n_aggs > 0 && nrows > 0) {
-        int64_t cnt_sym = ray_sym_intern("_count", 6);
-        ray_t* cnt_col = ray_table_get_col(tbl, cnt_sym);
-        if (cnt_col && cnt_col->type == RAY_I64) {
-            ray_op_ext_t* key_ext = find_ext(g, ext->keys[0]);
-            int64_t src_sym = ray_sym_intern("_src", 4);
-            if (key_ext && key_ext->base.opcode == OP_SCAN &&
-                key_ext->sym == src_sym) {
-                /* Verify all aggs are compatible with factorized data:
-                 * COUNT(*) → use _count directly
-                 * SUM(_count) → use _count directly */
-                bool all_compat = true;
-                for (uint8_t a = 0; a < n_aggs; a++) {
-                    uint16_t aop = ext->agg_ops[a];
-                    ray_op_ext_t* agg_ext = find_ext(g, ext->agg_ins[a]);
-                    if (aop == OP_COUNT) continue;
-                    if (aop == OP_SUM && agg_ext &&
-                        agg_ext->base.opcode == OP_SCAN &&
-                        agg_ext->sym == cnt_sym) continue;
-                    all_compat = false;
-                    break;
-                }
-                if (all_compat) {
-                    /* The factorized table already has one row per group.
-                     * Build result with _src key + agg columns from _count. */
-                    ray_t* src_col = ray_table_get_col(tbl, src_sym);
-                    if (src_col) {
-                        int64_t out_nkeys = 1;
-                        int64_t out_ncols = out_nkeys + n_aggs;
-                        ray_t* result = ray_table_new((int64_t)out_ncols);
-                        if (!result || RAY_IS_ERR(result))
-                            return ray_error("oom", NULL);
-                        ray_retain(src_col);
-                        ray_t* tmp_r = ray_table_add_col(result, src_sym, src_col);
-                        ray_release(src_col);
-                        if (!tmp_r || RAY_IS_ERR(tmp_r)) {
-                            ray_release(result);
-                            return ray_error("oom", NULL);
-                        }
-                        result = tmp_r;
-                        for (uint8_t a = 0; a < n_aggs; a++) {
-                            ray_retain(cnt_col);
-                            int64_t agg_name = ray_sym_intern("_agg", 4);
-                            if (n_aggs > 1) {
-                                char buf[16];
-                                int n = snprintf(buf, sizeof(buf), "_agg%d", a);
-                                agg_name = ray_sym_intern(buf, (size_t)n);
-                            }
-                            tmp_r = ray_table_add_col(result, agg_name, cnt_col);
-                            ray_release(cnt_col);
-                            if (!tmp_r || RAY_IS_ERR(tmp_r)) {
-                                ray_release(result);
-                                return ray_error("oom", NULL);
-                            }
-                            result = tmp_r;
-                        }
-                        return result;
-                    }
-                }
-            }
-        }
-    }
 
     if (n_keys > 8 || n_aggs > 8) return ray_error("nyi", NULL);
 

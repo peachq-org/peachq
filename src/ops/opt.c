@@ -66,7 +66,7 @@ bool ray_opt_no_group_pushdown = false;
  * -------------------------------------------------------------------------- */
 
 /* --------------------------------------------------------------------------
- * Pass 1: Type inference (bottom-up)
+ * Pass: Type inference (bottom-up)
  *
  * Most type inference is done during graph construction (graph.c).
  * This pass validates and propagates any missing types.
@@ -206,7 +206,7 @@ static void pass_type_inference(ray_graph_t* g, ray_op_t* root) {
 }
 
 /* --------------------------------------------------------------------------
- * Pass 2: Constant folding
+ * Pass: Constant folding
  *
  * If all inputs to an element-wise op are OP_CONST, evaluate immediately
  * and replace the node with a new OP_CONST.
@@ -736,7 +736,7 @@ static void pass_constant_fold(ray_graph_t* g, ray_op_t* root) {
 }
 
 /* --------------------------------------------------------------------------
- * Pass 3: Dead code elimination
+ * Pass: Dead code elimination
  *
  * Mark nodes unreachable from root as DEAD.
  * -------------------------------------------------------------------------- */
@@ -895,133 +895,6 @@ static void pass_dce(ray_graph_t* g, ray_op_t* root) {
 }
 
 /* --------------------------------------------------------------------------
- * Pass: SIP (Sideways Information Passing)
- *
- * Bottom-up DAG walk. For each OP_EXPAND:
- *   1. Find downstream filter on target side
- *   2. Reverse-CSR: mark source nodes that have any passing target -> RAY_SEL
- *   3. Attach source_sel to upstream scan
- *
- * Currently a no-op placeholder — activated when graph ops are present.
- * -------------------------------------------------------------------------- */
-
-/* Find downstream consumer of a node (first node that uses it as input) */
-static ray_op_t* find_consumer(ray_graph_t* g, uint32_t node_id) {
-    for (uint32_t i = 0; i < g->node_count; i++) {
-        ray_op_t* n = &g->nodes[i];
-        if (n->flags & OP_FLAG_DEAD) continue;
-        for (int j = 0; j < n->arity && j < 2; j++) {
-            if (n->in_id[j] == node_id)
-                return n;
-        }
-    }
-    return NULL;
-}
-
-/* Find upstream OP_SCAN that feeds into a node via input chain (iterative) */
-static ray_op_t* find_upstream_scan(ray_graph_t* g, ray_op_t* node) {
-    uint32_t limit = g ? g->node_count : 1024;
-    for (uint32_t steps = 0; node && steps < limit; steps++) {
-        if (node->opcode == OP_SCAN) return node;
-        ray_op_t* in0 = op_child(g, node, 0);
-        if (node->arity > 0 && in0)
-            node = in0;
-        else return NULL;
-    }
-    return NULL;
-}
-
-static void sip_pass(ray_graph_t* g, ray_op_t* root) {
-    if (!g || !root) return;
-
-    uint32_t nc = g->node_count;
-
-    /* Collect graph traversal nodes (bottom-up for chained SIP) */
-    uint32_t expand_ids[64];
-    uint32_t n_expands = 0;
-    for (uint32_t i = 0; i < nc && n_expands < 64; i++) {
-        ray_op_t* n = &g->nodes[i];
-        if (n->flags & OP_FLAG_DEAD) continue;
-        if (n->opcode != OP_EXPAND && n->opcode != OP_VAR_EXPAND
-            && n->opcode != OP_SHORTEST_PATH) continue;
-        expand_ids[n_expands++] = i;
-    }
-
-    /* Process bottom-up (deepest expand first — process in reverse ID order
-     * since deeper nodes in the pipeline tend to have higher IDs) */
-    for (int ei = (int)n_expands - 1; ei >= 0; ei--) {
-        ray_op_t* expand = &g->nodes[expand_ids[ei]];
-        ray_op_ext_t* ext = find_ext(g, expand->id);
-        if (!ext || !ext->graph.rel) continue;
-
-        /* 1. Find downstream consumer — look for OP_FILTER on target side */
-        ray_op_t* consumer = find_consumer(g, expand->id);
-        if (!consumer) continue;
-
-        /* If the consumer is OP_FILTER, we can extract a semijoin.
-         * The filter's condition restricts which target nodes pass.
-         * We reverse-propagate through the CSR to mark which source
-         * nodes could produce any passing target. */
-        if (consumer->opcode != OP_FILTER) continue;
-
-        /* 2. Find the input scan to this expand (source side) */
-        ray_op_t* src_scan = NULL;
-        ray_op_t* expand_in0 = op_child(g, expand, 0);
-        if (expand->arity > 0 && expand_in0)
-            src_scan = find_upstream_scan(g, expand_in0);
-
-        if (!src_scan) continue;
-
-        /* 3. Propagate backward: attach selection hint to the expand node.
-         * The executor will use this to build a RAY_SEL bitmap at runtime
-         * by evaluating the filter condition, reverse-CSR propagating,
-         * and applying the resulting source-side selection.
-         *
-         * We store the filter node ID in the expand's ext pad bytes
-         * so the executor can find the downstream filter for runtime SIP. */
-        /* pad[2] = 1 signals the executor to build SIP bitmap at runtime.
-         * Note: pad is only 3 bytes (pad[0..2]) — do NOT write uint16_t
-         * at pad+2 as that overflows into the 'id' field at offset 8. */
-        ext->base.pad[2] = 1;
-    }
-}
-
-/* --------------------------------------------------------------------------
- * Pass: Factorized detection
- *
- * Detect OP_EXPAND → OP_GROUP patterns where factorized execution
- * avoids materializing the full cross-product.
- * -------------------------------------------------------------------------- */
-static void factorize_pass(ray_graph_t* g, ray_op_t* root) {
-    if (!g || !root) return;
-
-    uint32_t nc = g->node_count;
-    for (uint32_t i = 0; i < nc; i++) {
-        ray_op_t* n = &g->nodes[i];
-        if (n->flags & OP_FLAG_DEAD) continue;
-        if (n->opcode != OP_EXPAND) continue;
-
-        ray_op_ext_t* ext = find_ext(g, n->id);
-        if (!ext || ext->graph.factorized) continue;  /* already set by SIP pass */
-
-        /* Look for immediate OP_GROUP consumer with _src as group key */
-        ray_op_t* consumer = find_consumer(g, n->id);
-        if (!consumer || consumer->opcode != OP_GROUP) continue;
-
-        ray_op_ext_t* grp_ext = find_ext(g, consumer->id);
-        if (!grp_ext || grp_ext->n_keys != 1 || !op_node(g, grp_ext->keys[0])) continue;
-
-        ray_op_ext_t* key_ext = find_ext(g, grp_ext->keys[0]);
-        if (!key_ext || key_ext->base.opcode != OP_SCAN) continue;
-
-        int64_t src_sym = ray_sym_intern("_src", 4);
-        if (key_ext->sym == src_sym) {
-            ext->graph.factorized = 1;
-        }
-    }
-}
-
-/* --------------------------------------------------------------------------
  * Pass: Filter reordering
  *
  * Reorder chained OP_FILTER nodes so cheapest predicates execute first.
@@ -1068,9 +941,8 @@ static int count_node_consumers(ray_graph_t* g, uint32_t node_id) {
 /* --------------------------------------------------------------------------
  * Pass: Predicate pushdown
  *
- * Move OP_FILTER nodes below PROJECT/SELECT, GROUP (key-only), JOIN
- * (one-sided), and EXPAND (source-only) to reduce rows flowing through
- * expensive operators.
+ * Move filters below SELECT, ALIAS and GROUP (key-only) to reduce
+ * rows flowing through expensive operators.
  * -------------------------------------------------------------------------- */
 
 /* Collect all OP_SCAN node IDs referenced by a predicate subtree.
@@ -1141,64 +1013,6 @@ static int collect_pred_scans(ray_graph_t* g, ray_op_t* pred,
         }
     }
     return n;
-}
-
-/* Check if target_id is reachable from start by walking inputs.
- * Returns true if target_id is in the subgraph rooted at start. */
-static bool is_reachable_from(ray_graph_t* g, ray_op_t* start, uint32_t target_id) {
-    if (!start) return false;
-    if (start->id == target_id) return true;
-
-    uint32_t nc = g->node_count;
-    if (nc > 4096) return false;
-
-    bool visited[4096];
-    memset(visited, 0, nc * sizeof(bool));
-
-    uint32_t stack[64];
-    int sp = 0;
-    stack[sp++] = start->id;
-
-    while (sp > 0) {
-        uint32_t nid = stack[--sp];
-        if (nid >= nc || visited[nid]) continue;
-        visited[nid] = true;
-        if (nid == target_id) return true;
-        ray_op_t* node = &g->nodes[nid];
-        if (node->flags & OP_FLAG_DEAD) continue;
-        for (int i = 0; i < node->arity && i < 2; i++) {
-            if (op_child(g, node, i) && sp < 64)
-                stack[sp++] = node->in_id[i];
-        }
-        /* Walk ext-stored operands for multi-input ops */
-        ray_op_ext_t* ext = find_ext(g, nid);
-        if (ext) {
-            switch (node->opcode) {
-                case OP_IF:
-                case OP_SUBSTR:
-                case OP_REPLACE: {
-                    uint32_t third_id = ext->third_in;
-                    if (third_id < nc && !visited[third_id] && sp < 64)
-                        stack[sp++] = third_id;
-                    break;
-                }
-                case OP_CONCAT:
-                    if (ext->sym >= 2) {
-                        int n_args = (int)ext->sym;
-                        uint32_t* trail = (uint32_t*)((char*)(ext + 1));
-                        for (int j = 2; j < n_args; j++) {
-                            uint32_t arg_id = trail[j - 2];
-                            if (arg_id < nc && !visited[arg_id] && sp < 64)
-                                stack[sp++] = arg_id;
-                        }
-                    }
-                    break;
-                default:
-                    break;
-            }
-        }
-    }
-    return false;
 }
 
 /* Redirect all consumers of old_id to point to new_target instead.
@@ -1278,19 +1092,6 @@ static ray_op_t* pass_predicate_pushdown(ray_graph_t* g, ray_op_t* root) {
                 ray_op_t* child_in0 = op_child(g, child, 0);
                 if (child_in0 && child_in0->opcode == OP_FILTER)
                     continue;
-                /* factorized-expand pipeline (key `_src`) reads the expand
-                 * output, not g->table — never push into it */
-                {
-                    int64_t src_sym = ray_sym_intern("_src", 4);
-                    bool is_fact = false;
-                    for (uint8_t kk = 0; kk < gext->n_keys; kk++) {
-                        ray_op_ext_t* ke = op_node(g, gext->keys[kk])
-                            ? find_ext(g, gext->keys[kk]) : NULL;
-                        if (ke && ke->base.opcode == OP_SCAN &&
-                            ke->sym == src_sym) { is_fact = true; break; }
-                    }
-                    if (is_fact) continue;
-                }
                 uint32_t scan_ids[64];
                 int n_scans = collect_pred_scans(g, pred, scan_ids, 64);
                 if (n_scans <= 0) continue;
@@ -1342,35 +1143,6 @@ static ray_op_t* pass_predicate_pushdown(ray_graph_t* g, ray_op_t* root) {
                 gext->base.in_id[0] = n->id;    /* ext copy in sync */
                 redirect_consumers(g, n_id, child, child_id, n_id);
                 if (n_id == root_id) root = child;
-                changed = true;
-                continue;
-            }
-
-            /* Push past EXPAND (source-side predicates, single-consumer only) */
-            if (child->opcode == OP_EXPAND) {
-                if (count_node_consumers(g, child->id) > 1) continue;
-                uint32_t scan_ids[64];
-                int n_scans = collect_pred_scans(g, pred, scan_ids, 64);
-                if (n_scans <= 0) continue;  /* 0 = no scans, -1 = truncated */
-
-                /* All predicate scans must be reachable from the expand's
-                 * source input (inputs[0]).  Walk the source subtree. */
-                ray_op_t* expand_src_tree = op_child(g, child, 0);
-                bool all_source = true;
-                for (int s = 0; s < n_scans; s++) {
-                    if (!is_reachable_from(g, expand_src_tree, scan_ids[s])) {
-                        all_source = false;
-                        break;
-                    }
-                }
-                if (!all_source) continue;
-
-                /* Swap: FILTER(pred, EXPAND(src, rel)) -> EXPAND(FILTER(pred, src), rel) */
-                ray_op_t* expand_src = op_child(g, child, 0);
-                n->in_id[0] = expand_src ? expand_src->id : RAY_OP_NONE;
-                child->in_id[0] = n->id;
-                redirect_consumers(g, n->id, child, child->id, n->id);
-                if (n->id == root->id) root = child;
                 changed = true;
                 continue;
             }
@@ -1669,7 +1441,7 @@ static ray_op_t* pass_filter_reorder(ray_graph_t* g, ray_op_t* root) {
 }
 
 /* --------------------------------------------------------------------------
- * Pass 7: Projection pushdown
+ * Pass: Projection pushdown
  *
  * BFS from root collecting all reachable node IDs (following inputs and
  * ext-node children).  Any node not reachable is marked DEAD so the DCE
@@ -1814,7 +1586,7 @@ static bool pass_projection_pushdown(ray_graph_t* g, ray_op_t* root) {
 }
 
 /* --------------------------------------------------------------------------
- * Pass 8: Partition pruning
+ * Pass: Partition pruning
  *
  * Recognize FILTER(EQ(SCAN(mapcommon_col), CONST(val))) patterns and set
  * est_rows=1 to hint that most partitions can be skipped at execution time.
@@ -2105,34 +1877,26 @@ ray_op_t* ray_optimize(ray_graph_t* g, ray_op_t* root) {
     ray_profile_span_end("idiom");
     ray_profile_tick("idiom rewrite");
 
-    /* Pass 4: SIP (graph-aware sideways information passing) */
-    sip_pass(g, root);
-    ray_profile_tick("SIP");
-
-    /* Pass 5: Factorized detection (OP_EXPAND → OP_GROUP optimization) */
-    factorize_pass(g, root);
-    ray_profile_tick("factorize");
-
-    /* Pass 6: Predicate pushdown (may change root) */
+    /* Pass 4: Predicate pushdown (may change root) */
     root = pass_predicate_pushdown(g, root);
     ray_profile_tick("predicate pushdown");
 
-    /* Pass 7: Filter reordering (split ANDs + reorder by cost, may change root) */
+    /* Pass 5: Filter reordering (split ANDs + reorder by cost, may change root) */
     root = pass_filter_reorder(g, root);
     ray_profile_tick("filter reorder");
 
-    /* Pass 8: Projection pushdown (mark unreachable nodes dead) */
+    /* Pass 6: Projection pushdown (mark unreachable nodes dead) */
     bool proj_ok = pass_projection_pushdown(g, root);
     ray_profile_tick("projection pushdown");
 
-    /* Pass 9: Partition pruning (set est_rows hints for mapcommon filters).
+    /* Pass 7: Partition pruning (set est_rows hints for mapcommon filters).
      * Only safe to run if projection pushdown completed: pruning walks all
      * nodes and would attach seg_masks to disconnected branches otherwise. */
     if (proj_ok)
         pass_partition_pruning(g, root);
     ray_profile_tick("partition pruning");
 
-    /* Pass 10: DCE */
+    /* Pass 8: DCE */
     pass_dce(g, root);
     ray_profile_tick("DCE");
 

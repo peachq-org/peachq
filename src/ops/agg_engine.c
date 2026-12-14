@@ -32,17 +32,6 @@ bool agg_v2_can_handle(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
      * compact-table prologue: it gathers the selected rows of the keys/agg-inputs
      * and runs the normal strategy dispatch on that compact table.  No bail. */
 
-    /* Factorized-EXPAND result (synthetic _src key + _count weight column) needs
-     * exec_group's dedicated factorized handling (COUNT/SUM(_count) weight by
-     * _count). v2 would compute a plain count — defer the whole shape. */
-    if (ext->n_keys == 1 && op_node(g, ext->keys[0]) && op_node(g, ext->keys[0])->opcode == OP_SCAN) {
-        ray_op_ext_t* ke = find_ext(g, ext->keys[0]);
-        if (ke && ke->sym == ray_sym_intern("_src", 4)) {
-            ray_t* cnt = ray_table_get_col(tbl, ray_sym_intern("_count", 6));
-            if (cnt && cnt->type == RAY_I64) return false;
-        }
-    }
-
     /* every key must be a plain column scan of a supported type */
     for (uint8_t k = 0; k < ext->n_keys; k++) {
         ray_op_t* key = op_node(g, ext->keys[k]);

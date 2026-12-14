@@ -147,7 +147,7 @@ static inline void scratch_free(ray_t* hdr) {
  * Safe sym intern
  * ══════════════════════════════════════════ */
 
-/* Safe sym intern for constant column names in graph algorithm result tables.
+/* Safe sym intern for constant column names in vector search results.
  * Falls back to 0 on failure (column name interning should never fail for
  * short constant strings unless ray_sym_init failed). */
 static inline int64_t sym_intern_safe(const char* s, size_t len) {
