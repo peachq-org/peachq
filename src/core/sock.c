@@ -43,6 +43,9 @@
   #endif
 #else
   #include <fcntl.h>
+  #include <stdlib.h>
+  #include <stddef.h>
+  #include <sys/un.h>
   #include <netdb.h>
   #include <strings.h>
   #include <sys/socket.h>
@@ -151,6 +154,18 @@ uint16_t ray_sock_service_port(const char* name)
     return se ? ntohs((uint16_t)se->s_port) : 0;
 }
 
+/* Only a successful bind owns a filesystem socket to unlink. */
+static ray_sock_t sock_listen(ray_sock_t fd, const struct sockaddr* addr, socklen_t len)
+{
+    bool bound = bind(fd, addr, len) == 0;
+    if (bound && listen(fd, 128) == 0) return fd;
+    int e = sock_errno();
+    if (bound) ray_sock_close_listener(fd);
+    else ray_sock_close(fd);
+    errno = e;
+    return RAY_INVALID_SOCK;
+}
+
 ray_sock_t ray_sock_listen(uint16_t port)
 {
     return ray_sock_listen_at(htonl(INADDR_ANY), port, false);
@@ -185,17 +200,7 @@ ray_sock_t ray_sock_listen_at(uint32_t ip, uint16_t port, bool reuseport)
     addr.sin_addr.s_addr = ip;
     addr.sin_port        = htons(port);
 
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        (void)sock_errno();     /* capture before close overwrites it */
-        ray_sock_close(fd);
-        return RAY_INVALID_SOCK;
-    }
-    if (listen(fd, 128) < 0) {
-        (void)sock_errno();
-        ray_sock_close(fd);
-        return RAY_INVALID_SOCK;
-    }
-    return fd;
+    return sock_listen(fd, (struct sockaddr*)&addr, sizeof addr);
 }
 
 ray_sock_t ray_sock_accept(ray_sock_t srv)
@@ -355,6 +360,98 @@ static int sock_connect_one(ray_sock_t fd, const struct sockaddr* addr,
     if (timeout_ms > 0) ray_sock_set_timeout(fd, timeout_ms);
     return 0;
 }
+
+void ray_sock_close_listener(ray_sock_t fd)
+{
+#ifdef __APPLE__
+    struct sockaddr_un addr = {0};
+    socklen_t len = sizeof addr;
+    if (getsockname(fd, (struct sockaddr*)&addr, &len) == 0 && addr.sun_family == AF_UNIX)
+        unlink(addr.sun_path);
+#endif
+    ray_sock_close(fd);
+}
+
+#ifdef RAY_SOCK_HAS_UDS
+int ray_sock_uds_path(uint16_t port, char* path, size_t cap)
+{
+    const char* dir = getenv("QUDSPATH");
+    if (!dir) dir = "/tmp";
+    if (!*dir) return 0;
+#ifdef __APPLE__
+    /* Keep a relative QUDSPATH anchored across a later \cd, including at unlink. */
+    char cwd[PATH_MAX];
+    if (*dir != '/' && !getcwd(cwd, sizeof cwd)) return -1;
+    const char* base = *dir == '/' ? "" : cwd;
+#else
+    const char* base = "";
+#endif
+    int n = snprintf(path, cap, "%s%s%s/kx.%u", base, *base ? "/" : "", dir, (unsigned)port);
+    if (n < 0 || (size_t)n >= cap) { errno = ENAMETOOLONG; return -1; }
+    return n;
+}
+
+/* Linux abstract names count the leading NUL and exactly the path bytes, without trailing padding. */
+static socklen_t sock_uds_addr(struct sockaddr_un* addr, const char* path)
+{
+    size_t n = strlen(path);
+    if (n >= sizeof addr->sun_path) { errno = ENAMETOOLONG; return 0; }
+    addr->sun_family = AF_UNIX;
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+#ifdef __linux__
+    memcpy(addr->sun_path + 1, path, n);
+#else
+    memcpy(addr->sun_path, path, n + 1);
+    addr->sun_len = (uint8_t)len;
+#endif
+    return len;
+}
+
+bool ray_sock_uds_matches(ray_sock_t listener, uint16_t port)
+{
+    struct sockaddr_un bound = {0}, target = {0};
+    socklen_t len = sizeof bound;
+    char path[sizeof target.sun_path];
+    if (ray_sock_uds_path(port, path, sizeof path) <= 0) return false;
+    socklen_t n = sock_uds_addr(&target, path);
+    return n && getsockname(listener, (struct sockaddr*)&bound, &len) == 0 &&
+           !memcmp(bound.sun_path, target.sun_path, sizeof bound.sun_path);
+}
+
+static ray_sock_t sock_uds_open(struct sockaddr_un* addr, const char* path, socklen_t* len)
+{
+    *len = sock_uds_addr(addr, path);
+    if (!*len) return RAY_INVALID_SOCK;
+    ray_sock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) sock_noinherit(fd);
+    return fd;
+}
+
+ray_sock_t ray_sock_listen_uds(const char* path)
+{
+    struct sockaddr_un addr = {0};
+    socklen_t len;
+    ray_sock_t fd = sock_uds_open(&addr, path, &len);
+    return fd < 0 ? fd : sock_listen(fd, (struct sockaddr*)&addr, len);
+}
+
+ray_sock_t ray_sock_connect_uds(uint16_t port, int timeout_ms)
+{
+    struct sockaddr_un addr = {0};
+    char path[sizeof addr.sun_path];
+    int n = ray_sock_uds_path(port, path, sizeof path);
+    if (!n) errno = ENOENT;
+    if (n <= 0) return RAY_INVALID_SOCK;
+    socklen_t len;
+    ray_sock_t fd = sock_uds_open(&addr, path, &len);
+    if (fd < 0) return RAY_INVALID_SOCK;
+    if (sock_connect_one(fd, (struct sockaddr*)&addr, len, timeout_ms) == 0) return fd;
+    int e = errno;
+    ray_sock_close(fd);
+    errno = e;
+    return RAY_INVALID_SOCK;
+}
+#endif
 
 #ifdef RAY_OS_WINDOWS
 #define SOCK_PASSES 2   /* the IPv4 candidates, then the rest */

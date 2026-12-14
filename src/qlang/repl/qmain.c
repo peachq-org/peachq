@@ -485,12 +485,21 @@ int main(int argc, char** argv) {
          * than falling through to a listener-less server loop or a plain REPL. */
         q_sys_listen_spec_t spec;
         q_err_e             err;
+        ray_t* failure = NULL;
         failed = true;
         if (!q_sys_listen_spec_parse(port_spec, strlen(port_spec), &spec, &err) || spec.lo == 0)
             fprintf(stderr, "q: invalid port '%s' (expected %s)\n", port_spec, LISTEN_SPEC_FORMS);
-        else if (!poll || !q_sys_listen(&spec))
-            fprintf(stderr, "q: failed to listen on '%s': %s\n", port_spec, strerror(errno));
-        else
+        else if (!poll || !q_sys_listen(&spec, &failure)) {
+            if (failure) {
+                int64_t n;
+                const char* text = q_err_text(failure, &n);
+                fprintf(stderr, "q: %.*s\n", (int)n, text);
+                q_err_drop();
+                ray_error_free(failure);
+            } else {
+                fprintf(stderr, "q: failed to listen on '%s': %s\n", port_spec, strerror(errno));
+            }
+        } else
             failed = false;
     }
     if (failed) {

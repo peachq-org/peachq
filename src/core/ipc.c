@@ -1317,7 +1317,9 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
         ray_sys_free(sel->data);
         sel->data = NULL;
     }
-    ray_sock_close((ray_sock_t)sel->fd);
+    /* Accepted Unix sockets can report the same local path. Only the listener owns it. */
+    if (conn) ray_sock_close((ray_sock_t)sel->fd);
+    else ray_sock_close_listener((ray_sock_t)sel->fd);
     if (conn && g_closed_fn) g_closed_fn(sel->fd);
 }
 
@@ -1337,7 +1339,11 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, uint32_t ip, uint16_t port, bool reu
 {
     if (!poll) return -1;
 
-    ray_sock_t fd = ray_sock_listen_at(ip, port, reuseport);
+    return ray_ipc_listen_fd(poll, ray_sock_listen_at(ip, port, reuseport));
+}
+
+int64_t ray_ipc_listen_fd(ray_poll_t* poll, ray_sock_t fd)
+{
     if (fd == RAY_INVALID_SOCK) return -1;
     ray_sock_set_nonblocking(fd);
 
@@ -1349,8 +1355,9 @@ int64_t ray_ipc_listen_at(ray_poll_t* poll, uint32_t ip, uint16_t port, bool reu
 
     int64_t id = ray_poll_register(poll, &reg);
     if (id < 0) {
-        ray_sock_close(fd);
-        return -1;
+        int e = errno;
+        ray_sock_close_listener(fd);
+        errno = e;
     }
     return id;
 }
@@ -1528,14 +1535,24 @@ int64_t ray_ipc_conn_stamp(int64_t fd, bool drain)
 }
 
 static int64_t ipc_connect(const char* host, uint16_t port, const char* user, const char* password,
-                           int timeout_ms, ray_ipc_upgrade_fn up, void* ctx)
+                           int timeout_ms, bool uds, ray_ipc_upgrade_fn up, void* ctx)
 {
     /* The connection lives in the active poll's selector table — its
      * selector id IS the handle.  No poll, no handle namespace: refuse
      * up front rather than hand out an integer nothing can resolve. */
     if (!ipc_active_poll()) return -1;
 
-    ray_sock_t fd = ray_sock_connect(host, port, timeout_ms);
+    ray_sock_t fd;
+    if (uds) {
+#ifdef RAY_SOCK_HAS_UDS
+        fd = ray_sock_connect_uds(port, timeout_ms);
+#else
+        errno = EAFNOSUPPORT;
+        return -1;
+#endif
+    } else {
+        fd = ray_sock_connect(host, port, timeout_ms);
+    }
     if (fd == RAY_INVALID_SOCK) return errno == ETIMEDOUT ? -5 : errno == ENXIO ? -6 : -1;
     if (up && up(fd, host, ctx) != 0) { ray_sock_close(fd); return -8; }
     return ray_ipc_adopt_client(fd, user, password);
@@ -1543,15 +1560,15 @@ static int64_t ipc_connect(const char* host, uint16_t port, const char* user, co
 
 int64_t ray_ipc_connect(const char* host, uint16_t port, const char* user, const char* password, int timeout_ms)
 {
-    return ipc_connect(host, port, user, password, timeout_ms, NULL, NULL);
+    return ipc_connect(host, port, user, password, timeout_ms, false, NULL, NULL);
 }
 
 int64_t ray_ipc_connect_desc(const char* s, size_t n, int timeout_ms)
 {
-    return ray_ipc_connect_desc_over(s, n, timeout_ms, NULL, NULL);
+    return ray_ipc_connect_desc_over(s, n, timeout_ms, false, NULL, NULL);
 }
 
-int64_t ray_ipc_connect_desc_over(const char* s, size_t n, int timeout_ms, ray_ipc_upgrade_fn up, void* ctx)
+int64_t ray_ipc_connect_desc_over(const char* s, size_t n, int timeout_ms, bool uds, ray_ipc_upgrade_fn up, void* ctx)
 {
     const char* f[4] = {0};
     size_t fl[4] = {0};
@@ -1566,7 +1583,7 @@ int64_t ray_ipc_connect_desc_over(const char* s, size_t n, int timeout_ms, ray_i
     memcpy(host, f[0], fl[0]); host[fl[0]] = '\0';
     if (nf > 2) { memcpy(user, f[2], fl[2]); user[fl[2]] = '\0'; }
     if (nf > 3) { memcpy(pass, f[3], fl[3]); pass[fl[3]] = '\0'; }
-    return ipc_connect(host, (uint16_t)port, nf > 2 ? user : NULL, nf > 3 ? pass : NULL, timeout_ms, up, ctx);
+    return ipc_connect(host, (uint16_t)port, nf > 2 ? user : NULL, nf > 3 ? pass : NULL, timeout_ms, uds, up, ctx);
 }
 
 int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* password)

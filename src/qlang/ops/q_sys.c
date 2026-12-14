@@ -44,8 +44,8 @@
 #include "qlang/parse/q_parse.h"    /* q_parse — `\t expr` / `\ts expr` timing */
 #include "qlang/parse/q_tok.h" /* q_tok_date_order_set/_order — `\z` */
 #include "qlang/net/q_tls.h"  /* q_tls_server_mode — `\E` */
-#include "core/ipc.h"         /* ray_ipc_listen_at — `\p` binds a listener; ray_ipc_auth_file_loaded — `\x` */
-#include "core/sock.h"        /* ray_sock_resolve4 / _service_port — the listen spec host and servicename */
+#include "core/ipc.h"         /* ray_ipc_listen_at / _fd — `\p` binds a listener; ray_ipc_auth_file_loaded — `\x` */
+#include "core/sock.h"        /* listen host, service name and Unix companion */
 #include "core/poll.h"        /* ray_poll_get / deregister — `\p 0W`/`\p 0`; poll->timers */
 #include "core/runtime.h"     /* ray_runtime_get_poll — the runtime event poll */
 #include "core/platform.h"    /* ray_thread_count — `\s 0W`; ray_phys_mem — `\w` mphy */
@@ -91,8 +91,7 @@ extern char** environ;
 #endif
 #endif                       /* mingw has no <sys/wait.h>; _pclose gives the code directly */
 
-/* `\p` reads the bound port back off the listener fd (getsockname),
- * mirroring qmain.c's startup `-p 0W` path — the two share one readiness line. */
+/* Both -p and \p read the selected port back with getsockname. */
 #ifndef RAY_OS_WINDOWS
   #include <sys/socket.h>
   #include <netinet/in.h>
@@ -167,13 +166,18 @@ static int64_t g_timer_id = -1;
 
 bool q_sys_timer_active(void) { return g_timer_ms > 0; }
 
-/* `\p` listening-port state.  g_listen_port is what the `\p` getter reports
- * (0 = not listening, kdb default); g_listen_sel is the poll selector id of the
- * live listener so `\p 0` can deregister it (deregister fires ipc_on_close ->
- * ray_sock_close on the listen fd).  -1 = none. */
+/* One advertised port, with up to two listener selectors. */
 static int32_t  g_listen_port;
 static uint32_t g_listen_ip;     /* network order; 0 = every interface */
-static int64_t g_listen_sel = -1;
+static int64_t g_listen_sel = -1, g_uds_sel = -1;
+
+static void listen_stop(void) {
+    ray_poll_t* poll = ray_runtime_get_poll();
+    ray_poll_deregister(poll, g_uds_sel);
+    ray_poll_deregister(poll, g_listen_sel);
+    g_uds_sel = g_listen_sel = -1;
+    g_listen_port = 0;
+}
 
 void q_sys_cfg_init(void) {
     g_own_process = 0;
@@ -191,7 +195,7 @@ void q_sys_cfg_init(void) {
     g_timer_ms  = 0;             /* `\t` off per runtime */
     g_timer_id  = -1;
     g_listen_port = 0;           /* `\p` — no listening port by default */
-    g_listen_sel  = -1;          /* no live listener selector */
+    g_uds_sel = g_listen_sel = -1;
     q_fmt_set_prec(7);           /* `\P` default (single-homed in q_fmt.c) */
 }
 
@@ -207,16 +211,18 @@ static int g_exit_code;
 static int g_forked;
 void q_sys_exit(int code) {
     if (!g_own_process) return;
-    if (g_forked) { ray_ipc_drain_all(); q_handles_end_owned(); q_console_flush(); _exit(code); }
-    if (g_exiting) { ray_ipc_drain_all(); q_handles_end_owned(); exit(g_exit_code); }
-    g_exiting  = 1;
-    g_exit_code = code;
-    q_ctx_console_close();
-    q_dotz_exit_fire(code);
+    if (!g_forked && !g_exiting) {
+        g_exiting = 1;
+        g_exit_code = code;
+        q_ctx_console_close();
+        q_dotz_exit_fire(code);
+    }
+    listen_stop();
     ray_ipc_drain_all();   /* what goes without blocking; an exit never waits on a peer */
     q_handles_end_owned();
     q_console_flush();   /* issue #23: nothing the statement wrote is left in a stream buffer */
-    exit(code);
+    if (g_forked) _exit(code);
+    exit(g_exit_code);
 }
 
 /* The pool's threads, the timer heap and the listener all belonged to the parent's poll and threads: the child forgets
@@ -229,7 +235,7 @@ void q_sys_forked(void) {
     g_timer_ms = 0;
     g_timer_id = -1;
     g_listen_port = 0;
-    g_listen_sel  = -1;
+    g_uds_sel = g_listen_sel = -1;
 }
 
 int q_sys_started_restricted(void) {
@@ -510,7 +516,7 @@ static int64_t listen_range(ray_poll_t* poll, uint32_t ip, const q_sys_listen_sp
     return sel;
 }
 
-uint16_t q_sys_listen(const q_sys_listen_spec_t* spec) {
+uint16_t q_sys_listen(const q_sys_listen_spec_t* spec, ray_t** err) {
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
     if (!poll) return 0;                                  /* no event poll (an embedder) */
     uint32_t ip;
@@ -526,13 +532,36 @@ uint16_t q_sys_listen(const q_sys_listen_spec_t* spec) {
         ray_poll_deregister(poll, sel);
         return 0;
     }
-    /* kdb listens on ONE port: drop the previous listener now the new bind
-     * succeeded (a failed bind above left the old one intact). */
-    if (g_listen_sel >= 0) ray_poll_deregister(poll, g_listen_sel);
+    int64_t uds = -1;
+#ifdef RAY_SOCK_HAS_UDS
+    char path[256] = "";
+    int n = spec->reuseport ? 0 : ray_sock_uds_path(bound, path, sizeof path);
+    if (n > 0) uds = ray_ipc_listen_fd(poll, ray_sock_listen_uds(path));
+    if (n && uds < 0) {
+        int e = errno;
+        ray_poll_deregister(poll, sel);
+        char msg[300];
+        snprintf(msg, sizeof msg, "cannot listen on uds %s", path);
+        errno = e;
+        *err = q_err_os(msg, strlen(msg));
+        return 0;
+    }
+#endif
+    listen_stop();
+    g_uds_sel = uds;
     g_listen_sel  = sel;
     g_listen_port = bound;                               /* authoritative — `system "p"` reports it */
     g_listen_ip   = ip;
     return bound;
+}
+
+bool q_sys_listen_uds(void) {
+#ifdef RAY_SOCK_HAS_UDS
+    ray_selector_t* sel = ray_poll_get(ray_runtime_get_poll(), g_uds_sel);
+    return sel && ray_sock_uds_matches(sel->fd, q_sys_listen_port());
+#else
+    return false;
+#endif
 }
 
 /* The authoritative live listening port (0 = none) — see q_sys.h.  qmain reads
@@ -558,15 +587,13 @@ static ray_t* h_p(const char* arg, size_t alen) {
     q_err_e             err;
     if (!q_sys_listen_spec_parse(arg, alen, &spec, &err)) return q_err(err);
     if (spec.lo == 0) {                                  /* `\p 0` — stop listening */
-        ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
-        if (poll && g_listen_sel >= 0) ray_poll_deregister(poll, g_listen_sel);
-        g_listen_sel  = -1;
-        g_listen_port = 0;
+        listen_stop();
         return NULL;                                     /* silent */
     }
     /* the port already held is a no-op, not a rebind that collides with itself (owner 2026-10-20) */
     if (!spec.host[0] && spec.lo == spec.hi && spec.lo == g_listen_port) return NULL;
-    if (!q_sys_listen(&spec)) return q_err(QE_IO);
+    ray_t* failure = NULL;
+    if (!q_sys_listen(&spec, &failure)) return failure ? failure : q_err(QE_IO);
     return NULL;                                          /* setter: silent */
 }
 

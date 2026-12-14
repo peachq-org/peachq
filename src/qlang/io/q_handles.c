@@ -22,7 +22,7 @@
 #include "qlang/net/q_wirefile.h"    /* q_wirefile_append_path — typed handle append */
 #include "qlang/net/q_ws.h"          /* q_ws_client_open — `:ws:// sym handles */
 #include "qlang/net/q_http_client.h" /* q_http_client_raw + the scheme spelling — `:http:// sym handles */
-#include "qlang/net/q_tls.h"         /* q_tls_client_start — `:tcps:// handles */
+#include "qlang/net/q_tls.h"         /* q_tls_client_start — tcps and unixs */
 #include "qlang/eval/q_eval.h"       /* q_eval_value_wrap / q_eval_apply_value — handle 0 IS `.z.ps`/value */
 #include "qlang/q_env.h"            /* q_env_resolve — `.z.ps` is an ordinary global */
 #include "lang/eval.h"       /* ray_eval_get_restricted, ray_at_fn */
@@ -734,7 +734,7 @@ ray_t* q_handles_read1(int64_t fd, ray_t* count) {
 /* ---- the q verbs: hopen / hclose ---------------------------------------
  * (feat/q-ipc-client Phase D; hsym Bundle 2b; moved off ops/q_io.c 2026-07-31.)
  * hopen connects through ray_ipc_connect_desc_over, which takes a
- * "host:port[:user:password]" string + optional connect-timeout.  q `hopen`
+ * "host:port[:user:password]" string, transport and optional timeout.  q `hopen`
  * accepts a long PORT (localhost), a "host:port[:user:pass]" STRING or the
  * equivalent hsym SYMBOL (both with the kdb "::PORT"/":host:port" leading-colon
  * conventions — the leading-`:` scanner lexes `` `::5000 ``/`` `:host:port `` as
@@ -743,18 +743,10 @@ ray_t* q_handles_read1(int64_t fd, ray_t* count) {
  * `(`:pq:<kind>:alias; arg)` or the bare spec (arg `::`) and answers the alias SYM,
  * not an int (q_provider_hopen).  A `:path` / `:fifo://path`
  * descriptor is NOT IPC — hopen_transport routes it to q_handles_open above.
- * `tcps://` is the same connection with TLS run beneath the kdb handshake.
- * DEFERRED (clean 'nyi, not a silent TCP attempt): the transport schemes
- * `unix://` / `unixs://`, which need a transport layer peachq lacks. */
+ * `tcps://` and `unixs://` run TLS beneath the kdb handshake. */
 
-/* Normalize a "host:port[:user:password]" descriptor string (raw name text of a
- * string atom or an hsym symbol) into the form .ipc.open expects.  Applies the
- * kdb leading-colon conventions ("::rest" = localhost, ":rest" = strip one ':'),
- * strips `tcps://` into *tls, and rejects the not-yet-supported transport
- * schemes with a clean 'nyi (so BOTH the string and symbol surfaces decline them
- * the same way, rather than feeding e.g. "unix://5000" into a TCP connect).
- * Owned RAY_STR or error. */
-static ray_t* hopen_norm_descriptor(const char* s, size_t n, bool* tls) {
+/* Normalize to host:port[:user:password] for the shared IPC parser. A Unix peer is local for TLS verification. */
+static ray_t* hopen_norm_descriptor(const char* s, size_t n, bool* tls, bool* uds) {
     if (n > 512) return q_err(QE_DOMAIN);
     /* Strip the leading-colon marker: "::rest" localhost, single ":rest" strip 1. */
     const char* rest = s;
@@ -762,17 +754,24 @@ static ray_t* hopen_norm_descriptor(const char* s, size_t n, bool* tls) {
     bool        localhost = false;
     if (rn >= 2 && rest[0] == ':' && rest[1] == ':') { rest += 2; rn -= 2; localhost = true; }
     else if (rn >= 1 && rest[0] == ':')              { rest += 1; rn -= 1; }
+    bool unix_tls = rn >= 8 && !memcmp(rest, "unixs://", 8);
     if (!localhost && rn >= 7 && memcmp(rest, "tcps://", 7) == 0) { rest += 7; rn -= 7; *tls = true; }
-    /* Deferred transports: a "scheme://" prefix after the leading colon(s). */
-    static const char* const schemes[] = { "unixs://", "unix://", "fifo://" };
-    for (size_t i = 0; i < sizeof schemes / sizeof *schemes; i++) {
-        size_t sl = strlen(schemes[i]);
-        if (rn >= sl && memcmp(rest, schemes[i], sl) == 0)
-            return q_err(QE_NYI);   /* scheme sans "://" */
+    else if (rn >= 7 && !memcmp(rest, "fifo://", 7)) return q_err(QE_NYI);
+    else if (!localhost && (unix_tls || (rn >= 7 && !memcmp(rest, "unix://", 7)))) {
+#ifdef RAY_SOCK_HAS_UDS
+        *uds = true;
+        *tls = unix_tls;
+        size_t prefix = *tls ? 8 : 7;
+        rest += prefix;
+        rn -= prefix;
+        localhost = true;
+#else
+        return q_err(QE_NYI);
+#endif
     }
     if (localhost) {
         char buf[600];
-        int m = snprintf(buf, sizeof buf, "127.0.0.1:%.*s", (int)rn, rest);
+        int m = snprintf(buf, sizeof buf, "%s:%.*s", *uds ? "localhost" : "127.0.0.1", (int)rn, rest);
         if (m <= 0 || m >= (int)sizeof buf)
             return q_err(QE_DOMAIN);
         return ray_str(buf, (size_t)m);
@@ -783,7 +782,7 @@ static ray_t* hopen_norm_descriptor(const char* s, size_t n, bool* tls) {
 /* Normalize a connection descriptor (long atom, string atom, or hsym symbol)
  * into the "host:port[:user:password]" form .ipc.open expects.  Owned RAY_STR
  * or error. */
-static ray_t* hopen_connstr(ray_t* c, bool* tls) {
+static ray_t* hopen_connstr(ray_t* c, bool* tls, bool* uds) {
     if (c && c->type == -RAY_I64) {
         int64_t p = c->i64;
         if (p <= 0 || p > 65535)
@@ -794,14 +793,14 @@ static ray_t* hopen_connstr(ray_t* c, bool* tls) {
         return ray_str(buf, (size_t)m);
     }
     if (c && c->type == -RAY_STR)
-        return hopen_norm_descriptor(ray_str_ptr(c), ray_str_len(c), tls);
+        return hopen_norm_descriptor(ray_str_ptr(c), ray_str_len(c), tls, uds);
     if (c && c->type == -RAY_SYM) {
         /* ray_sym_str returns a BORROWED interned string (table/sym.c) — do NOT
          * release it (that over-releases the sym table's own ref; the
          * q_io_file_path precedent).  hopen_norm_descriptor copies a new atom. */
         ray_t* nm = ray_sym_str(c->i64);
         if (!nm) return q_err(QE_TYPE);
-        return hopen_norm_descriptor(ray_str_ptr(nm), ray_str_len(nm), tls);
+        return hopen_norm_descriptor(ray_str_ptr(nm), ray_str_len(nm), tls, uds);
     }
     return q_err(QE_TYPE);
 }
@@ -809,8 +808,7 @@ static ray_t* hopen_connstr(ray_t* c, bool* tls) {
 /* Classify a hopen descriptor into a transport (handle-registry Phase 1).  `s`/`n`
  * are the raw descriptor bytes (leading colon conventions intact).  On FILE/FIFO,
  * path and plen receive the filesystem path inside `s`.  IPC covers `::port`,
- * `:host:port[:user:pass]`, a bare `:port`, `tcps://` and the deferred `scheme://`
- * forms (hopen_norm_descriptor rejects those with 'nyi); a `:fifo://path` is a
+ * `:host:port[:user:pass]`, a bare `:port`, `tcps://`, `unix://` and `unixs://`. A `:fifo://path` is a
  * FIFO, a single-colon `fifo:path` a FIFO opened without waiting for a writer,
  * and any other `:path` is a FILE (an archive member among them, read forward). */
 enum { HT_IPC = 0, HT_FILE = 1, HT_FIFO = 2, HT_FIFO_NB = 3 };
@@ -955,7 +953,7 @@ q_pq_kind q_handles_pq_of(ray_t* x, const char** s, size_t* n) {
 /* "host:port[:…]" names this process's live listener: its port, and a host that is an empty host, a loopback name
  * or `.z.h` — or, when the listener is bound to one interface, any host resolving to that address.  IPv6 `::1`
  * has no spelling here: a leading `::` is already localhost. */
-static bool hopen_is_self(const char* s, size_t n) {
+static bool hopen_is_self(const char* s, size_t n, bool uds) {
     uint16_t lp = q_sys_listen_port();
     const char* c = memchr(s, ':', n);
     if (!lp || !c) return false;
@@ -964,6 +962,7 @@ static bool hopen_is_self(const char* s, size_t n) {
     size_t      pn = pe ? (size_t)(pe - c - 1) : rn;
     int64_t     port;
     if (!pn || ray_parse_i64(c + 1, pn, &port) != pn || port != lp) return false;
+    if (uds) return q_sys_listen_uds();
     uint32_t lip = q_sys_listen_ip(), hip;
     if (lip) {
         char   host[600];
@@ -1058,8 +1057,8 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
             return member ? member : q_handles_open(path, plen, ht == HT_FIFO ? 1 : ht == HT_FIFO_NB ? 2 : 0);
         }
     }
-    bool tls = false;
-    ray_t* cs = hopen_connstr(conn, &tls);             /* owned or error */
+    bool tls = false, uds = false;
+    ray_t* cs = hopen_connstr(conn, &tls, &uds);             /* owned or error */
     if (!cs || RAY_IS_ERR(cs)) {
         if (pair_conn) ray_release(pair_conn);
         if (pair_to)   ray_release(pair_to);
@@ -1075,7 +1074,7 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
     }
     /* Own listener: handle 0, no socket, no credential check — a single-threaded server cannot answer its own
      * handshake, and the user means nothing locally (owner 2026-10-03). */
-    if (hopen_is_self(ray_str_ptr(cs), ray_str_len(cs))) {
+    if (hopen_is_self(ray_str_ptr(cs), ray_str_len(cs), uds)) {
         ray_release(cs);
         if (pair_conn) ray_release(pair_conn);
         if (pair_to)   ray_release(pair_to);
@@ -1089,7 +1088,7 @@ static ray_t* hopen_wrap_impl(ray_t* x, ray_t* given, bool socket_only) {
     memcpy(descbuf, ray_str_ptr(cs), desclen);
     const char* why = NULL;
     int64_t raw = ray_ipc_connect_desc_over(ray_str_ptr(cs), ray_str_len(cs), tmo > INT_MAX ? INT_MAX : (int)tmo,
-                                            tls ? hopen_tls : NULL, &why);
+                                            uds, tls ? hopen_tls : NULL, &why);
     ray_release(cs);
     if (pair_conn) ray_release(pair_conn);
     if (pair_to)   ray_release(pair_to);

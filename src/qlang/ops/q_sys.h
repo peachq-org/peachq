@@ -71,8 +71,8 @@ typedef struct { char host[256]; uint16_t lo, hi; bool reuseport; } q_sys_listen
 bool q_sys_listen_spec_parse(const char* s, size_t n, q_sys_listen_spec_t* out, q_err_e* err);
 
 /* Bind spec as THE `\p` listener (kdb listens on ONE port, so the previous one is dropped): the bound port, or 0 with
- * the previous listener intact.  Shared by `\p` and the startup `-p`.  Silent. */
-uint16_t q_sys_listen(const q_sys_listen_spec_t* spec);
+ * the previous listener intact.  On Unix bind failure, *err receives the owned OS error. */
+uint16_t q_sys_listen(const q_sys_listen_spec_t* spec, ray_t** err);
 
 /* The AUTHORITATIVE live listening port (`\p` getter state): the bound port
  * (>0) while a listener is up, 0 after `\p 0` / when never bound.  qmain's
@@ -81,6 +81,7 @@ uint16_t q_sys_listen(const q_sys_listen_spec_t* spec);
  * the process in a listener-less server loop. */
 uint16_t q_sys_listen_port(void);
 uint32_t q_sys_listen_ip(void);     /* its bound IPv4 address (network order; 0 = every interface) */
+bool q_sys_listen_uds(void);         /* current QUDSPATH names our live companion */
 
 /* Execute a `\`-command line: OWNED value (NULL = silent) or OWNED error.
  * ONE setting for every door (owner ruling 2026-09-04: `\X` IS `system "X"`) —

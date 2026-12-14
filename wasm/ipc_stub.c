@@ -39,8 +39,8 @@ int64_t ray_ipc_connect_desc(const char* s, size_t n, int timeout_ms) {
     return -1;
 }
 
-int64_t ray_ipc_connect_desc_over(const char* s, size_t n, int timeout_ms, ray_ipc_upgrade_fn up, void* ctx) {
-    (void)s; (void)n; (void)timeout_ms; (void)up; (void)ctx;
+int64_t ray_ipc_connect_desc_over(const char* s, size_t n, int timeout_ms, bool uds, ray_ipc_upgrade_fn up, void* ctx) {
+    (void)s; (void)n; (void)timeout_ms; (void)uds; (void)up; (void)ctx;
     return -1;
 }
 

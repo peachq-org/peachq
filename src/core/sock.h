@@ -39,6 +39,17 @@
 ray_sock_t ray_sock_listen(uint16_t port);
 /* ip is IPv4 in network order (ray_sock_resolve4).  reuseport sets SO_REUSEPORT; Windows has none and binds exclusively. */
 ray_sock_t ray_sock_listen_at(uint32_t ip, uint16_t port, bool reuseport);
+#if defined(__linux__) || defined(__APPLE__)
+#define RAY_SOCK_HAS_UDS 1
+/* Length of the Unix socket name, 0 when disabled, -1 with errno on failure. */
+int        ray_sock_uds_path(uint16_t port, char* path, size_t cap);
+/* Bind a stream at that name, or compare it with a bound listener. */
+ray_sock_t ray_sock_listen_uds(const char* path);
+bool       ray_sock_uds_matches(ray_sock_t listener, uint16_t port);
+ray_sock_t ray_sock_connect_uds(uint16_t port, int timeout_ms);
+#endif
+/* Close a bound listener and unlink its socket file on macOS. */
+void       ray_sock_close_listener(ray_sock_t fd);
 /* host's first IPv4 address, network order; NULL or "" is every interface.  0, or -1 + errno. */
 int        ray_sock_resolve4(const char* host, uint32_t* ip);
 /* The tcp port a /etc/services name stands for; 0 when unknown. */
