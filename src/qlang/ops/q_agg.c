@@ -16,6 +16,7 @@
 #include "lang/eval.h"     /* ray_sum_fn, ray_avg_fn, ray_mul_fn, ray_first_fn, ray_last_fn — engine arms */
 #include "lang/internal.h" /* atomic_map_binary, make_f64, is_list, is_numeric, as_f64 */
 #include "ops/agg_reduce.h" /* ray_reduce_vec — prd of a vector */
+#include "ops/internal.h"   /* clear_neg_zero — sums of -0 items */
 #include <math.h>          /* isnan, sqrt — sentinel-null discipline, mdev/cov */
 #include <string.h>        /* memcpy — the width-generic scan store */
 
@@ -102,6 +103,10 @@ RAY_INLINE int64_t rs_load(const void* d, int esz, int64_t i, int* nu) {
     default: *nu = 0; return ((const uint8_t*)d)[i];
     }
 }
+RAY_INLINE double rs_load_f(const void* d, int esz, int64_t i, int* nu) {
+    double v = esz == 4 ? (double)((const float*)d)[i] : ((const double*)d)[i];
+    *nu = isnan(v); return v;
+}
 RAY_INLINE void rs_store(void* o, int esz, int64_t i, int64_t v) {
     switch (esz) {
     case 8: ((int64_t*)o)[i] = v; break;
@@ -137,6 +142,32 @@ static void runscan_int(ray_t* x, ray_t* out, int64_t n, q_rs_kind k, int64_t in
     case 4:  rs_int_loop(d, 4, o, 4, n, k, inf); break;
     case 2:  if (oesz == 4) rs_int_loop(d, 2, o, 4, n, k, inf); else rs_int_loop(d, 2, o, 2, n, k, inf); break;
     default: if (oesz == 4) rs_int_loop(d, 1, o, 4, n, k, inf); else rs_int_loop(d, 1, o, 1, n, k, inf); break;
+    }
+}
+/* sums/prds keep q's item order and accumulate in double whatever the width; each kind and width is its own
+ * instance, so the per-item switch folds away */
+RAY_INLINE void rs_float_loop(const void* d, int esz, char* o, int64_t n, q_rs_kind k) {
+    double acc = k == RS_PRDS ? 1 : k == RS_MAXS ? -INFINITY : k == RS_MINS ? INFINITY : 0;
+    for (int64_t i = 0; i < n; i++) {
+        int nu; double v = rs_load_f(d, esz, i, &nu);
+        switch (k) {
+        /* IEEE 0+-0 is +0, which -fno-signed-zeros would fold to -0; acc starts +0 and so never meets -0 */
+        case RS_SUMS: acc += nu ? 0 : clear_neg_zero(v); break;
+        case RS_PRDS: if (!nu) acc *= v; break;
+        case RS_MAXS: if (RAY_UNLIKELY(!nu && v > acc)) acc = v; break;
+        default:      if (RAY_UNLIKELY(!nu && v < acc)) acc = v; break;
+        }
+        runscan_store_f(o, esz, i, acc);
+    }
+}
+static void runscan_float(ray_t* x, ray_t* out, int64_t n, q_rs_kind k) {
+    const void* d = ray_data(x); char* o = (char*)ray_data(out);
+    int f32 = ray_elem_size(x->type) == 4;
+    switch (k) {
+    case RS_SUMS: if (f32) rs_float_loop(d, 4, o, n, RS_SUMS); else rs_float_loop(d, 8, o, n, RS_SUMS); break;
+    case RS_PRDS: if (f32) rs_float_loop(d, 4, o, n, RS_PRDS); else rs_float_loop(d, 8, o, n, RS_PRDS); break;
+    case RS_MAXS: if (f32) rs_float_loop(d, 4, o, n, RS_MAXS); else rs_float_loop(d, 8, o, n, RS_MAXS); break;
+    default:      if (f32) rs_float_loop(d, 4, o, n, RS_MINS); else rs_float_loop(d, 8, o, n, RS_MINS); break;
     }
 }
 
@@ -198,36 +229,16 @@ static ray_t* runscan(ray_t* x, q_rs_kind k) {
         }
         return out;
     }
-    int isf = q_vec_is_float(x) || RAY_IS_TEMPORALF(x->type);
+    if (q_vec_is_float(x) || RAY_IS_TEMPORALF(x->type)) {
+        ray_t* out = agg_vec_out(x->type, n); if (RAY_IS_ERR(out)) return out;
+        runscan_float(x, out, n, k);
+        return out;
+    }
     if (k == RS_MAXS || k == RS_MINS) {
-        if (isf) {
-            ray_t* out = agg_vec_out(x->type, n); if (RAY_IS_ERR(out)) return out;
-            char* o = (char*)ray_data(out);
-            int esz = ray_elem_size(x->type);
-            double m = (k == RS_MAXS) ? -INFINITY : INFINITY;   /* leading-null identity */
-            for (int64_t i = 0; i < n; i++) {
-                int nu; double v = q_velem_f(x, i, &nu);
-                if (!nu && (k == RS_MAXS ? v > m : v < m)) m = v;
-                runscan_store_f(o, esz, i, m);
-            }
-            return out;
-        }
         ray_t* out = agg_vec_out(x->type, n); if (RAY_IS_ERR(out)) return out;
         int64_t inf = 0;
         ray_type_inf(x->type, k == RS_MINS, &inf);   /* false only for BOOL (null-free) */
         runscan_int(x, out, n, k, inf);
-        return out;
-    }
-    if (isf) {
-        ray_t* out = agg_vec_out(x->type, n); if (RAY_IS_ERR(out)) return out;
-        char* o = (char*)ray_data(out);
-        int esz = ray_elem_size(x->type);
-        double acc = (k==RS_PRDS) ? 1 : 0;
-        for (int64_t i = 0; i < n; i++) {
-            int nu; double v = q_velem_f(x, i, &nu);
-            if (k==RS_SUMS) acc += nu?0:v; else acc *= nu?1:v;
-            runscan_store_f(o, esz, i, acc);
-        }
         return out;
     }
     ray_t* out = agg_vec_out(agg_sum_type(x->type), n); if (RAY_IS_ERR(out)) return out;
@@ -311,13 +322,10 @@ static inline __attribute__((always_inline)) int64_t mw_lo(int64_t N, int64_t i)
 /* the exact lane value (an int lane never passes through a double) and its null */
 static inline __attribute__((always_inline)) int64_t mw_lane(const void* d, int esz, int isf, int64_t i, int* nu) {
     if (!isf) return rs_load(d, esz, i, nu);
-    double v = esz == 4 ? (double)((const float*)d)[i] : ((const double*)d)[i];
-    *nu = isnan(v); return 0;
+    rs_load_f(d, esz, i, nu); return 0;
 }
 static inline __attribute__((always_inline)) double mw_load(const void* d, int esz, int isf, int64_t i, int* nu) {
-    if (!isf) return (double)rs_load(d, esz, i, nu);
-    double v = esz == 4 ? (double)((const float*)d)[i] : ((const double*)d)[i];
-    *nu = isnan(v); return v;
+    return isf ? rs_load_f(d, esz, i, nu) : (double)rs_load(d, esz, i, nu);
 }
 static inline __attribute__((always_inline)) int mw_beats(const void* d, int esz, int isf, int max, int64_t a, int64_t b) {
     int nu;
