@@ -573,7 +573,8 @@ static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result,
  * the frame length already delimits the message, so the error is returned
  * and the stream stays in sync.  Any other decode failure, or trailing
  * bytes, returns NULL: a malformed structure, the caller closes the
- * connection (dotz.md `.z.bm`). */
+ * connection (dotz.md `.z.bm`).  p is a detached payload only .z.bm reads
+ * again, so without the hook a large one is released as it decodes. */
 static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
                                  int* is_wire_err, int* value_err)
 {
@@ -588,7 +589,9 @@ static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
     }
     size_t consumed = 0;
     int verr = 0;
-    ray_t* v = q_wire_read_obj_ex(p, plen, &consumed, swap, false, &verr);
+    /* .z.bm is handed every byte of a malformed payload, so while it is set the payload is kept whole */
+    q_wire_mode_t mode = plen >= Q_WIRE_RELEASE_CHUNK && !hook_lookup(IPC_HOOK_BADMSG) ? Q_WIRE_DISPOSABLE : Q_WIRE_LIVE;
+    ray_t* v = q_wire_read_obj_ex(p, plen, &consumed, swap, mode, &verr);
     if (!v) return NULL;
     if (RAY_IS_ERR(v) && !(verr && consumed == plen)) { ray_error_free(v); return NULL; }
     if (consumed != plen) { ray_release(v); return NULL; }

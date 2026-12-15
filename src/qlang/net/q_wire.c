@@ -19,6 +19,7 @@
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
 #include "qlang/q_env.h"        /* the native table — wire fn names resolve in q, never rayfall */
 #include "qlang/io/q_io.h"       /* q_io_pread_all, q_io_zipfd_pread */
+#include "core/platform.h"       /* ray_vm_release */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -647,7 +648,7 @@ typedef struct {
     int    swap;        /* frame byte order != host byte order */
     int    top_err_ok;  /* the TOP-LEVEL object decoded as a wire -128h error */
     int    depth0;      /* g_wire_depth at cursor creation (top-level marker) */
-    bool   disk;        /* an image off disk: its attribute bytes are trusted, as kdb trusts them */
+    uint8_t mode;       /* q_wire_mode_t: a disk image's attribute bytes are trusted, as kdb trusts them */
     ray_t* verr;        /* the first error that is a value's own, not the structure's (D0731b) */
     int    malformed;   /* a grammar check failed or a request exceeds the image */
     int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
@@ -655,11 +656,16 @@ typedef struct {
     size_t  frem;
     q_io_zipfd_t* zip;  /* borrowed for compressed files */
     ray_t* zip_error;   /* owned block failure takes priority over decoder truncation */
-    uint8_t* buf;
+    union {
+        uint8_t* buf;   /* a file source's window */
+        uintptr_t rel;  /* disposable input below here is released */
+    };
     size_t  cap;
 } rcur_t;
 
 #define Q_WIRE_FILE_WINDOW ((size_t)1 << 20)
+/* a multiple of every base page size, and x86-64's huge page, so a release splits none there */
+#define Q_WIRE_RELEASE_GRAIN ((uintptr_t)2 << 20)
 
 static size_t r_left(const rcur_t* c) { return c->rem + c->frem; }
 
@@ -696,8 +702,34 @@ RAY_INLINE int r_need(rcur_t* c, size_t n) {
     return r_fill(c, n);
 }
 
+/* Hands the grains wholly behind the cursor back to the OS. Called only where no reader holds a pointer behind the
+ * cursor, and once a decode succeeds nothing behind it is read again. */
+static __attribute__((noinline, cold)) void r_release(rcur_t* c) {
+    uintptr_t e = (uintptr_t)c->p & ~(Q_WIRE_RELEASE_GRAIN - 1);
+    ray_vm_release((void*)c->rel, e - c->rel);
+    c->rel = e;
+}
+
+RAY_INLINE void r_drop(rcur_t* c) {
+    if ((uintptr_t)c->p >= c->rel + Q_WIRE_RELEASE_CHUNK) r_release(c);
+}
+
+/* Disposable input copied a chunk at a time, so one large vector never holds all its source and destination together;
+ * out of line, so a small message's r_take pays one test */
+static __attribute__((noinline)) int r_take_disposable(rcur_t* c, uint8_t* dst, size_t n) {
+    for (size_t k; n; dst += k, n -= k) {
+        k = n < Q_WIRE_RELEASE_CHUNK ? n : Q_WIRE_RELEASE_CHUNK;
+        memcpy(dst, c->p, k);
+        c->p += k;
+        c->rem -= k;
+        r_drop(c);
+    }
+    return 0;
+}
+
 /* n bytes into dst: what the window holds, then the rest straight from the file; the caller checked r_left */
 RAY_INLINE int r_take(rcur_t* c, uint8_t* dst, size_t n) {
+    if (RAY_UNLIKELY(c->mode == Q_WIRE_DISPOSABLE)) return r_take_disposable(c, dst, n);
     size_t k = n < c->rem ? n : c->rem;
     memcpy(dst, c->p, k);
     c->p += k;
@@ -707,7 +739,7 @@ RAY_INLINE int r_take(rcur_t* c, uint8_t* dst, size_t n) {
 }
 
 static ray_t* rd_attr(rcur_t* c, ray_t* v, uint8_t byte) {
-    return c->disk ? q_attr_stamp_disk(v, byte) : q_attr_stamp_byte(v, byte);
+    return c->mode == Q_WIRE_DISK ? q_attr_stamp_disk(v, byte) : q_attr_stamp_byte(v, byte);
 }
 
 static uint8_t r_u8(rcur_t* c) { uint8_t v = c->p[0]; c->p++; c->rem--; return v; }
@@ -729,7 +761,7 @@ static int32_t r_i32(rcur_t* c) {
  * List lengths, function arities and IPC counts retain their signed grammar. */
 static int64_t r_vec_count(rcur_t* c) {
     int32_t n = r_i32(c);
-    return c->disk ? (int64_t)(uint32_t)n : n;
+    return c->mode == Q_WIRE_DISK ? (int64_t)(uint32_t)n : n;
 }
 static int64_t r_i64(rcur_t* c) {
     const uint8_t* d = c->p; c->p += 8; c->rem -= 8;
@@ -1033,10 +1065,12 @@ static ray_t* rd_obj_inner(rcur_t* c) {
             if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
             v->len = count;
             int64_t* ids = (int64_t*)ray_data(v);
+            bool drop = c->mode == Q_WIRE_DISPOSABLE;
             for (int64_t i = 0; i < count; i++) {
                 const char* s; size_t n;
                 if (r_cstr(c, &s, &n, 0)) { v->len = i; ray_release(v); return trunc_err("sym vector cell"); }
                 ids[i] = ray_sym_intern(s, n);
+                if (RAY_UNLIKELY(drop)) r_drop(c);
             }
             return rd_attr(c, v, wattrs);
         }
@@ -1048,7 +1082,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         }
         }
     }
-    if (c->disk && t >= Q_WIRE_DISK_ENUM && t <= Q_WIRE_DISK_ENUM_LAST) {
+    if (c->mode == Q_WIRE_DISK && t >= Q_WIRE_DISK_ENUM && t <= Q_WIRE_DISK_ENUM_LAST) {
         const char* name; size_t nn;
         if (r_cstr(c, &name, &nn, 5)) return trunc_err("enum vector header");
         uint8_t wattrs = r_u8(c);
@@ -1135,7 +1169,7 @@ static ray_t* rd_obj_inner(rcur_t* c) {
         bool valid = cols->type == RAY_LIST && q_count(cols) == q_count(keys);
         /* Check the new interpretation against sibling lengths without changing
          * how existing small ragged images load. */
-        if (valid && c->disk && q_count(cols) > 1) {
+        if (valid && c->mode == Q_WIRE_DISK && q_count(cols) > 1) {
             int64_t rows = q_count(ray_list_get(cols, 0));
             for (int64_t i = 1; i < q_count(cols); i++) {
                 int64_t n = q_count(ray_list_get(cols, i));
@@ -1280,11 +1314,11 @@ static ray_t* rd_obj(rcur_t* c) {
 }
 
 /* public contract: `swap` = frame is big-endian (see q_wire.h) */
-static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, bool disk, int* value_err) {
+static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, q_wire_mode_t mode, int* value_err) {
     c->frame_be = (swap != 0);
     c->swap = (swap != 0) != (Q_WIRE_HOST_BE != 0);
     c->depth0 = g_wire_depth;
-    c->disk = disk;
+    c->mode = (uint8_t)mode;
     ray_t* r = rd_obj(c);
     if (consumed) *consumed = len - r_left(c);
     if (value_err) *value_err = c->verr && !(r && RAY_IS_ERR(r));
@@ -1292,11 +1326,12 @@ static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, bool dis
 }
 
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
-                          int swap, bool disk, int* value_err) {
+                          int swap, q_wire_mode_t mode, int* value_err) {
     rcur_t c = {0};
     c.p = buf;
     c.rem = len;
-    return rd_top(&c, len, consumed, swap, disk, value_err);
+    if (mode == Q_WIRE_DISPOSABLE) c.rel = ((uintptr_t)buf + Q_WIRE_RELEASE_GRAIN - 1) & ~(Q_WIRE_RELEASE_GRAIN - 1);
+    return rd_top(&c, len, consumed, swap, mode, value_err);
 }
 
 ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, size_t* consumed, int* malformed) {
@@ -1310,7 +1345,7 @@ ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, s
     c.zip = zip;
     c.foff = off;
     c.frem = len;
-    ray_t* r = rd_top(&c, len, consumed, 0, true, NULL);
+    ray_t* r = rd_top(&c, len, consumed, 0, Q_WIRE_DISK, NULL);
     /* A corrupt block outranks a grammar or value error, even past the end of the decoded object. */
     while (zip && !c.zip_error && c.frem) {
         size_t n = c.frem < c.cap ? c.frem : c.cap;
@@ -1327,7 +1362,7 @@ ray_t* q_wire_read_fd(int fd, struct q_io_zipfd* zip, int64_t off, size_t len, s
 }
 
 ray_t* q_wire_read_obj(const uint8_t* buf, size_t len, size_t* consumed, int swap) {
-    return q_wire_read_obj_ex(buf, len, consumed, swap, false, NULL);
+    return q_wire_read_obj_ex(buf, len, consumed, swap, Q_WIRE_LIVE, NULL);
 }
 
 /* ===== Phase F: compression codec ========================================

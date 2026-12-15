@@ -176,11 +176,16 @@ ray_t* q_wire_read_obj(const uint8_t* buf, size_t len, size_t* consumed, int swa
 ray_t* q_wire_fixed_vec(int8_t t, const uint8_t* p, int64_t count, int swap);
 
 /* Disk reads decode enum domains and trust stored attributes. Live reads drop
- * a unique or parted claim contradicted by the data.
+ * a unique or parted claim contradicted by the data.  A disposable read is live, and its caller gives up buf's
+ * contents whatever the outcome, so its pages are released as vector bodies and sym cells pass, once a chunk is
+ * behind the cursor; a frame under one chunk keeps them all.
  * *value_err (may be NULL) says an error result is the decoded value's own ('badfunc, an unknown
  * primitive's 'nyi, a projection that fails to apply), not a malformed structure. */
+typedef enum { Q_WIRE_LIVE, Q_WIRE_DISK, Q_WIRE_DISPOSABLE } q_wire_mode_t;
+/* about 32 releases for a 2 GB message, and a large vector's source and destination overlap by one chunk */
+#define Q_WIRE_RELEASE_CHUNK ((size_t)64 << 20)
 ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
-                          int swap, bool disk, int* value_err);
+                          int swap, q_wire_mode_t mode, int* value_err);
 /* The same decode of a little-endian object whose `len` bytes sit at `off` in an open file: a fixed-width payload
  * lands in its final vector. With a borrowed zip reader the range ends at plaintext EOF and every block is checked,
  * even when a malformed object stops the decode early.

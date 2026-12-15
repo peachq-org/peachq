@@ -172,7 +172,7 @@ static ray_t* wf_read_a(const uint8_t* buf, size_t len) {
     if (buf[2] == RAY_SYM)
         return q_attr_stamp_disk(wf_syms_to_eof(buf + WF_A_OFF, len - WF_A_OFF), buf[3]);
     size_t consumed = 0;
-    ray_t* v = q_wire_read_obj_ex(buf + 2, len - 2, &consumed, 0, true, NULL);
+    ray_t* v = q_wire_read_obj_ex(buf + 2, len - 2, &consumed, 0, Q_WIRE_DISK, NULL);
     if (v && !RAY_IS_ERR(v) && consumed != len - 2) {
         ray_release(v);
         return buf[2] == RAY_LIST ? q_log_records(buf, len) : q_err(QE_CORRUPT);
