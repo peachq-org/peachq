@@ -9,7 +9,8 @@
  * A symbol rides INT for = and <> alone, as its interned id.  A guid pair rides a fourth, GUID, for = <> & | ^,
  * as its sixteen bytes, the scalar kernel's memcmp: a null is all zero bytes, so a null equals a null
  * (basics/comparison.md:187).  Each operand is brought to its lane's width a run at a time — an already-wide
- * vector in place, a narrow one widened into stack scratch, an atom read once —
+ * vector in place, a narrow one widened into stack scratch, an atom read once (a short or int pair is read in
+ * place on INT instead: narrow_body) —
  * and one loop per operand shape decides that run.  Which lane a pair
  * lands on is not a preference: it reproduces the kernels' own split, so the
  * answer is the kernels' answer.
@@ -188,7 +189,7 @@ typedef struct {
     const void* p;
     int8_t t;
     uint8_t attrs;                         /* a symbol vector's id width */
-    union { double d; int64_t j; uint8_t b; uint8_t g[16]; } a;
+    union { double d; int64_t j; int32_t i; int16_t h; uint8_t b; uint8_t g[16]; } a;
 } arg_t;
 
 static arg_t arg_make(ray_t* v, int8_t tag, int vec, lane_t ln) {
@@ -250,6 +251,7 @@ struct vctx_s {
     vuop_t uop;
     double (*fn)(double);                  /* VU_FLT's libm function */
     int round_y;                           /* q div's and mod's float divisor is the long it casts to */
+    int int_width;                         /* narrow_body's operand width */
 };
 
 /* THE lane kernel: rows [start, end) of the answer, for ANY range, cut into the runs a body's scratch holds.  Ranges
@@ -365,6 +367,16 @@ static void decide_j(uint8_t* m, vop_t op, const int64_t* px, const int64_t* py,
 
 static void decide_b(uint8_t* m, vop_t op, int bnul, const uint8_t* px, const uint8_t* py, int xv, int yv, int64_t n) {
     DEC_EXACT(uint8_t, NUL_B);
+}
+
+#define NUL_H(v) ((v) == NULL_I16)
+#define NUL_I(v) ((v) == NULL_I32)
+static void decide_h(uint8_t* m, vop_t op, const int16_t* px, const int16_t* py, int xv, int yv, int64_t n) {
+    DEC_EXACT(int16_t, NUL_H);
+}
+
+static void decide_i(uint8_t* m, vop_t op, const int32_t* px, const int32_t* py, int xv, int yv, int64_t n) {
+    DEC_EXACT(int32_t, NUL_I);
 }
 
 /* ===== the compare and pick bodies =======================================
@@ -546,11 +558,13 @@ static int8_t temporal_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8
  * narrows onto that sentinel is a null too, which is how `0Wi+1i` is 0Ni — so
  * the test is on the narrowed value (`2000.01.02+0W` wraps to the long null
  * and narrows to 2000.01.01). */
-#define ARI_W(T, NUL, EXPR, ZERO)                                                  \
+#define ARI_W(T, NUL, EXPR, ZERO) ARI_RUN(int64_t, NULL_I64, T, NUL, EXPR, ZERO)
+/* TI and NULI the operands' width and null: the wide lane's int64, or narrow_body's own */
+#define ARI_RUN(TI, NULI, T, NUL, EXPR, ZERO)                                      \
     do {                                                                           \
         T* d = (T*)c->out + i0;                                                    \
-        SHAPED(int64_t, px, py, xv, yv, m, {                                       \
-            T r = (x == NULL_I64 || y == NULL_I64 || (ZERO)) ? (NUL) : (T)(EXPR);  \
+        SHAPED(TI, px, py, xv, yv, m, {                                            \
+            T r = (x == (NULI) || y == (NULI) || (ZERO)) ? (NUL) : (T)(EXPR);      \
             d[i] = r;                                                              \
             any |= r == (NUL);                                                     \
         });                                                                        \
@@ -577,6 +591,51 @@ static int arith_body(const vctx_t* c, int64_t i0, int64_t m) {
         default: ARI_OP(floor_mod64(x, y), y == 0); break;
     }
     return any;
+}
+
+/* A short or int pair of one tag, beside it an atom that tag holds, is read in place at its own width: + - *
+ * answer an int, which 32-bit wrapping arithmetic gives exactly as the wide lane's low 32 bits, and the tag's least
+ * value is its null, ordered under every value as NULL_I64 is on the wide lane. */
+#define NARROW_RUN(T, NUL, DECIDE)                                                               \
+    do {                                                                                         \
+        const T *px = c->x.p ? (const T*)c->x.p + i0 : (const T*)&c->x.a;                        \
+        const T *py = c->y.p ? (const T*)c->y.p + i0 : (const T*)&c->y.a;                        \
+        switch (c->op) {                                                                         \
+            case VO_ADD: ARI_RUN(T, NUL, int32_t, NULL_I32, (uint32_t)x + (uint32_t)y, 0); break;    \
+            case VO_SUB: ARI_RUN(T, NUL, int32_t, NULL_I32, (uint32_t)x - (uint32_t)y, 0); break;    \
+            case VO_MUL: ARI_RUN(T, NUL, int32_t, NULL_I32, (uint32_t)x * (uint32_t)y, 0); break;    \
+            default: DECIDE((uint8_t*)c->out + i0, c->op, px, py, xv, yv, m); break;               \
+        }                                                                                        \
+    } while (0)
+
+static int narrow_body(const vctx_t* c, int64_t i0, int64_t m) {
+    int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
+    if (c->int_width == 2) NARROW_RUN(int16_t, NULL_I16, decide_h);
+    else NARROW_RUN(int32_t, NULL_I32, decide_i);
+    return any;
+}
+#undef NARROW_RUN
+
+/* Whether an atom holds its value at tag t: a plain integer above t's least value, which is t's null. */
+static int narrow_fits(const arg_t* a, int8_t t) {
+    int64_t v = a->a.j, hi = t == RAY_I16 ? INT16_MAX : INT32_MAX;
+    return arith_tag(a->t) && (v == NULL_I64 || (v >= -hi && v <= hi));
+}
+static void narrow_atom(arg_t* a, int8_t t) {
+    int64_t v = a->a.j;
+    if (t == RAY_I16) a->a.h = v == NULL_I64 ? NULL_I16 : (int16_t)v;
+    else a->a.i = v == NULL_I64 ? NULL_I32 : (int32_t)v;
+}
+/* narrow_body's operand width, 0 = the wide lane's: every vector one short or int tag and any atom fitting it, which
+ * is then rewritten at that width (a vector's atom slot is unread, so both are) */
+static int narrow_args(vctx_t* c) {
+    int8_t t = c->x.p ? c->x.t : c->y.t;
+    if ((t != RAY_I16 && t != RAY_I32) || (c->x.p ? c->x.t != t : !narrow_fits(&c->x, t)) ||
+        (c->y.p ? c->y.t != t : !narrow_fits(&c->y, t)))
+        return 0;
+    narrow_atom(&c->x, t);
+    narrow_atom(&c->y, t);
+    return ray_type_sizes[t];
 }
 
 /* temporal_rt's nanosecond law: the scaled sum wraps in unsigned space and truncates to the answer's unit, one case
@@ -671,9 +730,10 @@ static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_
         else if (counts_tag(op, xt) && counts_tag(op, yt)) c.rt = arith_rt(op, xt, yt);
         if (!c.rt) return NULL;
     }
-    c.body = ln == LN_DBL ? float_body : c.sx ? ns_body : arith_body;
     c.x = arg_make(x, xt, xv, ln);
     c.y = arg_make(y, yt, yv, c.round_y ? LN_DBL : ln);
+    int narrow = ln == LN_INT && !c.sx && op <= VO_MUL && c.rt == RAY_I32 && (c.int_width = narrow_args(&c));
+    c.body = ln == LN_DBL ? float_body : c.sx ? ns_body : narrow ? narrow_body : arith_body;
     return lane_drive(&c, n);
 }
 
@@ -754,12 +814,14 @@ ray_t* q_vecop_binary(ray_t* (*f)(ray_t*, ray_t*), ray_t* x, ray_t* y) {
         ln = byte_tag(rt) ? LN_BYTE : q_type_is_float_tag(rt) ? LN_DBL : LN_INT;
     }
 
-    vctx_t c = {.body = ln == LN_BYTE ? sel_byte_body : ln == LN_INT ? sel_int_body : ln == LN_DBL ? sel_dbl_body : guid_body,
-                .op = op, .rt = rt};
+    vctx_t c = {.op = op, .rt = rt};
     c.tol = (op == VO_MIN || op == VO_MAX) ? 0 : (q_type_is_float_tag(xt) || q_type_is_float_tag(yt));
     c.bnul = xt == RAY_CHARV ? 0x20 : 0x100;
     c.x = arg_make(x, xt, xv, ln);
     c.y = arg_make(y, yt, yv, ln);
+    int narrow = ln == LN_INT && rt == RAY_BOOL && (c.int_width = narrow_args(&c));
+    c.body = ln == LN_BYTE ? sel_byte_body : narrow ? narrow_body : ln == LN_INT ? sel_int_body
+             : ln == LN_DBL ? sel_dbl_body : guid_body;
     return lane_drive(&c, n);
 }
 
