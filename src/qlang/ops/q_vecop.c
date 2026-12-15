@@ -830,6 +830,15 @@ static vuop_t uop_of(ray_t* (*f)(ray_t*)) {
             any |= z;                                                              \
         }                                                                          \
     } while (0)
+#define LIBM_RUN(EXPR)                                                             \
+    do {                                                                           \
+        for (int64_t i = 0; i < m; i++) {                                          \
+            double x = p[i], v = (EXPR);                                           \
+            int z = v != v;                                                        \
+            d[i] = z ? NULL_F64 : v;                                               \
+            any |= z;                                                              \
+        }                                                                          \
+    } while (0)
 #define FLT_LONG(TI, EXPR)                                                         \
     do {                                                                           \
         const TI* p = (const TI*)c->x.p + i0;                                      \
@@ -849,12 +858,9 @@ static int math_body(const vctx_t* c, int64_t i0, int64_t m) {
     if (op == VU_FLT) {
         double *d = (double*)c->out + i0, (*fn)(double) = c->fn;
         const double* p = flt_run(d, &c->x, i0, m);    /* a narrow run widens straight into the rows it answers */
-        for (int64_t i = 0; i < m; i++) {
-            double v = p[i] != p[i] ? p[i] : fn(p[i]);
-            int z = v != v;
-            d[i] = z ? NULL_F64 : v;
-            any |= z;
-        }
+        /* a direct sqrt is the packed instruction under -fno-math-errno, bit for bit libm's (IEEE rounds it exactly) */
+        if (fn == sqrt) LIBM_RUN(sqrt(x));
+        else LIBM_RUN(x != x ? x : fn(x));
     } else if (op == VU_ABS || op == VU_NEG) {
         int neg = op == VU_NEG;
         switch (t) {
@@ -876,6 +882,7 @@ static int math_body(const vctx_t* c, int64_t i0, int64_t m) {
 #undef INT_SIGN
 #undef FLT_MAP
 #undef FLT_LONG
+#undef LIBM_RUN
 
 static ray_t* math_vec(ray_t* (*f)(ray_t*), ray_t* x) {
     vuop_t op = uop_of(f);
