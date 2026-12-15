@@ -38,35 +38,36 @@
 #include <string.h>
 
 /* ══════════════════════════════════════════
- * Open-addressing hash set used by distinct/union/except/sect/in
- * to replace O(n×m) linear scans with O(n+m) hash lookups.
+ * The open-addressing hash set behind distinct, Find, in, union, except and sect: O(n+m) for O(n×m).
  *
- * Slots store the row index of the first occurrence in a single vec,
- * or HS_EMPTY.  Hashing and equality are dispatched through a small
- * vtable keyed by collection type so the same set can probe a typed
- * vec or a boxed RAY_LIST without per-call boxing on the typed path.
- * Nulls aggregate into a separate null-bucket flag, mirroring atom_eq
- * (all OUT-OF-BAND nulls compare equal regardless of typed-null vs
- * RAY_NULL_OBJ; a byte lane has none — see atom_is_oob_null).
+ * A fixed-width lane keeps its keys INLINE in the slots, so a probe compares without loading the data, and is built
+ * and probed a batch at a time: the keys are read by one lane switch per batch, hashed, their slots prefetched,
+ * then walked.  A key is the row's value under the lane's equality: a float's bits with -0 as 0, a non-null NaN no
+ * key at all (it equals nothing).  Every other shape — strings, a boxed list, a probe of another type or sym domain
+ * — is the ROW lane: slots hold row indexes, compared through hs_eq_rows.
+ * Nulls share one bucket outside the table, mirroring atom_eq (all OUT-OF-BAND nulls compare equal; a byte lane
+ * has none — see atom_is_oob_null).
  *
- * Load factor capped at 0.5; growth doubles capacity.
+ * The table is sized once (hashset_build), so it never grows.  The slot is the hash's LOW bits, which leaves the
+ * high bits to partition a threaded build by.
  * ══════════════════════════════════════════ */
 
 #define HS_EMPTY ((int64_t)-1)
+#define HS_BATCH 64
+
+/* lane = slot kind << 4 | how a row is read: 32-bit keys, 64-bit keys (a sym id at any cell width), guids, rows */
+enum { HS_U8, HS_U16, HS_U32, HS_F32, HS_SYM8 = 0x10, HS_SYM16, HS_SYM32, HS_U64, HS_F64, HS_GUID = 0x20, HS_ROW = 0x30 };
+enum { HS_KEY, HS_NULL, HS_NAN };   /* what a batch row is */
 
 typedef struct hashset_t {
-    int64_t* slots;        /* cap entries; -1 = empty, else row index */
+    void*    slots;        /* cap slots of the lane's kind, all-ones = empty */
     ray_t*   block;        /* backing alloc for slots */
-    int64_t  cap;          /* power of 2 */
-    int64_t  mask;         /* cap - 1 */
-    int64_t  count;        /* live entries (excl. null bucket) */
-    int      null_seen;    /* 1 if any null has been recorded */
-    int64_t  null_idx;     /* row index of first null encountered */
-    /* Cached typed-vec data pointers to avoid re-derefs in hot loops. */
-    ray_t*   src;          /* source vec or list */
-    int8_t   src_type;     /* ray_t.type */
-    bool     src_has_nulls;
-    void*    src_data;     /* pointer to typed data (or RAY_LIST elements) */
+    uint64_t mask;         /* cap - 1, cap a power of 2 */
+    int64_t  null_idx;     /* row index of the first null, HS_EMPTY for none */
+    ray_t*   src;          /* the build side */
+    int8_t   src_type;
+    uint8_t  lane;
+    void*    src_data;
 } hashset_t;
 
 #define ITEM_HASH_DEPTH 64
@@ -249,71 +250,17 @@ static inline int hs_row_is_null(ray_t* src, int64_t i, void* data) {
     return (src->attrs & RAY_ATTR_HAS_NULLS) && ray_vec_is_null(src, i);
 }
 
-static bool hashset_init(hashset_t* hs, ray_t* src, int64_t hint) {
-    int64_t cap = 16;
-    /* Cap target: 2× hint to keep load factor under 0.5. */
-    while (cap < (hint > 0 ? hint * 2 : 16)) cap *= 2;
-    hs->block = ray_alloc((size_t)cap * sizeof(int64_t));
-    if (!hs->block || RAY_IS_ERR(hs->block)) { hs->block = NULL; return false; }
-    hs->slots = (int64_t*)ray_data(hs->block);
-    for (int64_t i = 0; i < cap; i++) hs->slots[i] = HS_EMPTY;
-    hs->cap = cap;
-    hs->mask = cap - 1;
-    hs->count = 0;
-    hs->null_seen = 0;
-    hs->null_idx = HS_EMPTY;
-    hs->src = src;
-    hs->src_type = src ? src->type : 0;
-    hs->src_has_nulls = src ? ((src->attrs & RAY_ATTR_HAS_NULLS) != 0) : false;
-    hs->src_data = src ? ray_data(src) : NULL;
-    return true;
-}
-
-static void hashset_destroy(hashset_t* hs) {
-    if (hs->block) { ray_release(hs->block); hs->block = NULL; }
-    hs->slots = NULL;
-}
-
-static bool hashset_grow(hashset_t* hs) {
-    int64_t old_cap = hs->cap;
-    int64_t* old_slots = hs->slots;
-    int64_t new_cap = old_cap * 2;
-    if (new_cap < old_cap) return false;
-    ray_t* nb = ray_alloc((size_t)new_cap * sizeof(int64_t));
-    if (!nb || RAY_IS_ERR(nb)) return false;
-    int64_t* ns = (int64_t*)ray_data(nb);
-    for (int64_t i = 0; i < new_cap; i++) ns[i] = HS_EMPTY;
-    int64_t mask = new_cap - 1;
-    for (int64_t i = 0; i < old_cap; i++) {
-        int64_t ridx = old_slots[i];
-        if (ridx == HS_EMPTY) continue;
-        uint64_t h = hs_hash_row(hs->src, ridx, hs->src_type, hs->src_data);
-        int64_t s = (int64_t)(h & (uint64_t)mask);
-        while (ns[s] != HS_EMPTY) s = (s + 1) & mask;
-        ns[s] = ridx;
-    }
-    ray_release(hs->block);
-    hs->block = nb;
-    hs->slots = ns;
-    hs->cap = new_cap;
-    hs->mask = mask;
-    return true;
-}
-
-/* Probe the set for the row (probe_src, probe_i).  Returns the stored
+/* Probe the ROW lane for the row (probe_src, probe_i).  Returns the stored
  * row index from the build-side vec on hit, HS_EMPTY on miss. */
 static int64_t hashset_find_xrow(hashset_t* hs, ray_t* probe_src, int64_t probe_i,
                                   int8_t probe_type, void* probe_data) {
-    if (hs_row_is_null(probe_src, probe_i, probe_data))
-        return hs->null_seen ? hs->null_idx : HS_EMPTY;
-    /* sym-domain Phase 2: SYM-vec vs SYM-vec probes across DIFFERENT
-     * domains cannot compare (or hash) raw ids.  Re-express the probe
-     * cell in the build side's domain once, then run the standard raw
-     * probe.  Absent from the build domain ⇒ no build row can hold
-     * that symbol ⇒ miss.  Same-domain probes (the only pre-flip case)
-     * skip this entirely: byte-identical fast path. */
-    if (probe_type == RAY_SYM && hs->src_type == RAY_SYM &&
-        probe_src->type == RAY_SYM && hs->src && hs->src->type == RAY_SYM) {
+    const int64_t* slots = hs->slots;
+    if (hs_row_is_null(probe_src, probe_i, probe_data)) return hs->null_idx;
+    /* SYM-vec vs SYM-vec probes across DIFFERENT domains cannot compare
+     * (or hash) raw ids.  Re-express the probe cell in the build side's
+     * domain once, then run the standard raw probe.  Absent from the
+     * build domain ⇒ no build row can hold that symbol ⇒ miss. */
+    if (probe_type == RAY_SYM && hs->src_type == RAY_SYM) {
         struct ray_sym_domain_s* bdom = ray_sym_vec_domain(hs->src);
         struct ray_sym_domain_s* pdom = ray_sym_vec_domain(probe_src);
         if (bdom != pdom) {
@@ -323,10 +270,9 @@ static int64_t hashset_find_xrow(hashset_t* hs, ray_t* probe_src, int64_t probe_
             int64_t xid = s ? ray_sym_domain_find(bdom, ray_str_ptr(s),
                                                   ray_str_len(s)) : -1;
             if (xid < 0) return HS_EMPTY;
-            uint64_t hx = ray_hash_i64(xid);
-            int64_t sx = (int64_t)(hx & (uint64_t)hs->mask);
-            while (hs->slots[sx] != HS_EMPTY) {
-                int64_t stored = hs->slots[sx];
+            uint64_t sx = ray_hash_i64(xid) & hs->mask;
+            while (slots[sx] != HS_EMPTY) {
+                int64_t stored = slots[sx];
                 if (ray_read_sym(hs->src_data, stored, hs->src_type,
                                  hs->src->attrs) == xid)
                     return stored;
@@ -335,16 +281,233 @@ static int64_t hashset_find_xrow(hashset_t* hs, ray_t* probe_src, int64_t probe_
             return HS_EMPTY;
         }
     }
-    uint64_t h = hs_hash_row(probe_src, probe_i, probe_type, probe_data);
-    int64_t s = (int64_t)(h & (uint64_t)hs->mask);
-    while (hs->slots[s] != HS_EMPTY) {
-        int64_t stored = hs->slots[s];
+    uint64_t s = hs_hash_row(probe_src, probe_i, probe_type, probe_data) & hs->mask;
+    while (slots[s] != HS_EMPTY) {
+        int64_t stored = slots[s];
         if (hs_eq_rows(probe_src, probe_i, probe_type, probe_data,
                        hs->src,    stored,   hs->src_type, hs->src_data))
             return stored;
         s = (s + 1) & hs->mask;
     }
     return HS_EMPTY;
+}
+
+/* All-ones (HS_EMPTY) slots of `slot` bytes for an open-addressing table over up to `rows` entries, at most half
+ * full; an allocation failure is the owned error */
+static ray_t* row_slots(int64_t rows, size_t slot, uint64_t* mask) {
+    uint64_t cap = 16;
+    while (cap < (uint64_t)rows * 2) cap *= 2;
+    uint64_t bytes = cap * slot;
+    ray_t* b = bytes > SIZE_MAX ? NULL : ray_alloc((size_t)bytes);
+    if (!b) return ray_error("oom", NULL);
+    if (RAY_IS_ERR(b)) return b;
+    memset(ray_data(b), 0xFF, (size_t)bytes);
+    *mask = cap - 1;
+    return b;
+}
+
+static void hsrow_find(hashset_t* hs, ray_t* probe, int64_t j0, int64_t j1, int64_t* out) {
+    void* pd = ray_data(probe);
+    for (int64_t j = j0; j < j1; j++) out[j - j0] = hashset_find_xrow(hs, probe, j, probe->type, pd);
+}
+
+static void hsrow_build(hashset_t* hs, int64_t* rows) {
+    int64_t* slots = hs->slots;
+    for (int64_t i = 0, n = hs->src->len; i < n; i++) {
+        if (hs_row_is_null(hs->src, i, hs->src_data)) {
+            if (hs->null_idx == HS_EMPTY) hs->null_idx = i;
+            continue;
+        }
+        uint64_t s = hs_hash_row(hs->src, i, hs->src_type, hs->src_data) & hs->mask;
+        while (slots[s] != HS_EMPTY && !hs_eq_rows(hs->src, i,        hs->src_type, hs->src_data,
+                                                   hs->src, slots[s], hs->src_type, hs->src_data))
+            s = (s + 1) & hs->mask;
+        if (slots[s] == HS_EMPTY) slots[s] = i;
+    }
+    if (rows) hsrow_find(hs, hs->src, 0, hs->src->len, rows);
+}
+
+static uint8_t hs_lane(const ray_t* v) {
+    bool sym = v->type == RAY_SYM, flt = float_family(v->type);
+    if (!ray_is_vec(v) || v->type == RAY_STR) return HS_ROW;
+    switch (col_esz(v)) {
+        case 1:  return sym ? HS_SYM8 : HS_U8;
+        case 2:  return sym ? HS_SYM16 : HS_U16;
+        case 4:  return sym ? HS_SYM32 : flt ? HS_F32 : HS_U32;
+        case 8:  return flt ? HS_F64 : HS_U64;
+        case 16: return HS_GUID;
+        default: return HS_ROW;
+    }
+}
+
+#define HS_WIDEN(K, T) for (int b = 0; b < n; b++) ((K*)keys)[b] = ((const T*)d)[b]
+
+/* Rows i0.. of v as n keys of its lane's kind, flag[b] saying which rows are none */
+static void hs_load(ray_t* v, uint8_t lane, int64_t i0, int n, void* keys, uint8_t* flag) {
+    size_t esz = col_esz(v);
+    const uint8_t* d = (const uint8_t*)ray_data(v) + (size_t)i0 * esz;
+    memset(flag, HS_KEY, (size_t)n);
+    switch (lane) {
+        case HS_U8:    HS_WIDEN(uint32_t, uint8_t);  break;
+        case HS_U16:   HS_WIDEN(uint32_t, uint16_t); break;
+        case HS_SYM8:  HS_WIDEN(uint64_t, uint8_t);  break;
+        case HS_SYM16: HS_WIDEN(uint64_t, uint16_t); break;
+        case HS_SYM32: HS_WIDEN(uint64_t, uint32_t); break;
+        case HS_F32:
+            for (int b = 0; b < n; b++) {
+                float f = ((const float*)d)[b];
+                uint32_t bits;
+                memcpy(&bits, &f, sizeof bits);
+                ((uint32_t*)keys)[b] = bits == UINT32_C(0x80000000) ? 0 : bits;
+                flag[b] = f != f ? HS_NAN : HS_KEY;
+            }
+            break;
+        case HS_F64:
+            for (int b = 0; b < n; b++) {
+                double f = clear_neg_zero(((const double*)d)[b]);
+                memcpy((uint64_t*)keys + b, &f, sizeof f);
+                flag[b] = f != f ? HS_NAN : HS_KEY;
+            }
+            break;
+        default: memcpy(keys, d, (size_t)n * esz); break;   /* the key is the cell: 4, 8 or 16 bytes */
+    }
+    if (v->attrs & RAY_ATTR_HAS_NULLS)
+        for (int b = 0; b < n; b++) if (ray_vec_is_null(v, i0 + b)) flag[b] = HS_NULL;
+}
+
+typedef struct { uint8_t b[16]; } hs_guid_t;
+#define HS_HASH_INT(k)   ray_hash_i64((int64_t)(k))
+#define HS_HASH_GUID(k)  ray_hash_bytes((k).b, sizeof (k).b)
+#define HS_EQ_INT(a, b)  ((a) == (b))
+#define HS_EQ_GUID(x, y) ray_guid_eq((x).b, (y).b)
+
+/* One slot kind's build and probe.  build numbers every row with the first row holding its key (HS_EMPTY for a
+ * non-null NaN) when `rows` asks: the self-Find, in the one pass. */
+#define HS_KERNELS(K, KEY_T, ROW_T, HASH, EQ)                                                                  \
+typedef struct { KEY_T key; ROW_T row; } K##_slot_t;                                                           \
+static inline void K##_batch(const hashset_t* hs, ray_t* v, uint8_t lane, int64_t i0, int n, KEY_T* keys,      \
+                             uint64_t* at, uint8_t* flag) {                                                    \
+    hs_load(v, lane, i0, n, keys, flag);                                                                       \
+    for (int b = 0; b < n; b++) {                                                                              \
+        at[b] = HASH(keys[b]) & hs->mask;                                                                      \
+        __builtin_prefetch((const K##_slot_t*)hs->slots + at[b]);                                              \
+    }                                                                                                          \
+}                                                                                                              \
+static inline uint64_t K##_seek(const K##_slot_t* slots, uint64_t mask, uint64_t s, KEY_T key) {               \
+    while (slots[s].row != (ROW_T)HS_EMPTY && !EQ(slots[s].key, key)) s = (s + 1) & mask;                      \
+    return s;                                                                                                  \
+}                                                                                                              \
+static void K##_build(hashset_t* hs, int64_t* rows) {                                                          \
+    K##_slot_t* slots = hs->slots;                                                                             \
+    KEY_T keys[HS_BATCH];                                                                                      \
+    uint64_t at[HS_BATCH];                                                                                     \
+    uint8_t flag[HS_BATCH];                                                                                    \
+    for (int64_t i0 = 0, len = hs->src->len; i0 < len; i0 += HS_BATCH) {                                       \
+        int n = len - i0 < HS_BATCH ? (int)(len - i0) : HS_BATCH;                                              \
+        K##_batch(hs, hs->src, hs->lane, i0, n, keys, at, flag);                                               \
+        for (int b = 0; b < n; b++) {                                                                          \
+            int64_t i = i0 + b, r = i;                                                                         \
+            if (flag[b] == HS_NAN) r = HS_EMPTY;                                                               \
+            else if (flag[b] == HS_NULL) {                                                                     \
+                if (hs->null_idx == HS_EMPTY) hs->null_idx = i;                                                \
+                r = hs->null_idx;                                                                              \
+            } else {                                                                                           \
+                uint64_t s = K##_seek(slots, hs->mask, at[b], keys[b]);                                        \
+                if (slots[s].row == (ROW_T)HS_EMPTY) slots[s] = (K##_slot_t){ keys[b], (ROW_T)i };             \
+                else r = (int64_t)slots[s].row;                                                                \
+            }                                                                                                  \
+            if (rows) rows[i] = r;                                                                             \
+        }                                                                                                      \
+    }                                                                                                          \
+}                                                                                                              \
+static void K##_find(hashset_t* hs, ray_t* probe, int64_t j0, int64_t j1, int64_t* out) {                      \
+    const K##_slot_t* slots = hs->slots;                                                                       \
+    uint8_t lane = hs_lane(probe);                                                                             \
+    KEY_T keys[HS_BATCH];                                                                                      \
+    uint64_t at[HS_BATCH];                                                                                     \
+    uint8_t flag[HS_BATCH];                                                                                    \
+    for (int64_t j = j0; j < j1; j += HS_BATCH) {                                                              \
+        int n = j1 - j < HS_BATCH ? (int)(j1 - j) : HS_BATCH;                                                  \
+        K##_batch(hs, probe, lane, j, n, keys, at, flag);                                                      \
+        for (int b = 0; b < n; b++) {                                                                          \
+            ROW_T row = slots[K##_seek(slots, hs->mask, at[b], keys[b])].row;                                  \
+            out[j - j0 + b] = flag[b] == HS_NAN ? HS_EMPTY : flag[b] == HS_NULL ? hs->null_idx                 \
+                            : row == (ROW_T)HS_EMPTY ? HS_EMPTY : (int64_t)row;                                \
+        }                                                                                                      \
+    }                                                                                                          \
+}
+
+HS_KERNELS(hs32, uint32_t, uint32_t, HS_HASH_INT, HS_EQ_INT)
+HS_KERNELS(hs64, uint64_t, int64_t, HS_HASH_INT, HS_EQ_INT)
+HS_KERNELS(hsguid, hs_guid_t, int64_t, HS_HASH_GUID, HS_EQ_GUID)
+
+static const struct {
+    size_t slot;
+    void (*build)(hashset_t* hs, int64_t* rows);
+    void (*find)(hashset_t* hs, ray_t* probe, int64_t j0, int64_t j1, int64_t* out);
+} HS_KINDS[] = {
+    { sizeof(hs32_slot_t), hs32_build, hs32_find },
+    { sizeof(hs64_slot_t), hs64_build, hs64_find },
+    { sizeof(hsguid_slot_t), hsguid_build, hsguid_find },
+    { sizeof(int64_t), hsrow_build, hsrow_find },
+};
+
+/* Keys stay inline only where the probe reads them the same way: its type, and for symbols its domain, are src's.
+ * 32-bit slots hold 32-bit rows. */
+static uint8_t hs_pair_lane(ray_t* src, ray_t* probe) {
+    bool mixed = probe && (probe->type != src->type ||
+                           (src->type == RAY_SYM && ray_sym_vec_domain(probe) != ray_sym_vec_domain(src)));
+    uint8_t lane = hs_lane(src);
+    return mixed || (lane <= HS_F32 && src->len >= UINT32_MAX) ? HS_ROW : lane;
+}
+
+/* The set of src's rows, for probes by `probe` (NULL: by src alone), released as hs->block; NULL, or the owned
+ * error.  An inline table under a longer probe is sized for an eighth of the probe's rows, up to 8 times its own,
+ * so most misses end at their first slot; it costs under 12 bytes a probe row, and falls back to its own size when
+ * that cannot be had. */
+static ray_t* hashset_build(hashset_t* hs, ray_t* src, ray_t* probe, int64_t* rows) {
+    hs->lane = hs_pair_lane(src, probe);
+    size_t slot = HS_KINDS[hs->lane >> 4].slot;
+    int64_t n = src->len, m = probe && hs->lane != HS_ROW ? probe->len / 8 : 0, wide = m < 8 * n ? m : 8 * n;
+    /* widened only within 64 MB: past that the memory costs more than the shorter probe chains save */
+    int64_t budget = (int64_t)((64u << 20) / (2 * slot));
+    if (wide > budget) wide = budget;
+    hs->block = row_slots(wide > n ? wide : n, slot, &hs->mask);
+    if (RAY_IS_ERR(hs->block) && wide > n) {
+        ray_release(hs->block);
+        hs->block = row_slots(n, slot, &hs->mask);
+    }
+    if (RAY_IS_ERR(hs->block)) return hs->block;
+    hs->slots = ray_data(hs->block);
+    hs->null_idx = HS_EMPTY;
+    hs->src = src;
+    hs->src_type = src->type;
+    hs->src_data = ray_data(src);
+    HS_KINDS[hs->lane >> 4].build(hs, rows);
+    return NULL;
+}
+
+/* out[j - j0] = the build row equal to probe row j, the first of them, or HS_EMPTY */
+static void hashset_find(hashset_t* hs, ray_t* probe, int64_t j0, int64_t j1, int64_t* out) {
+    HS_KINDS[hs->lane >> 4].find(hs, probe, j0, j1, out);
+}
+
+/* Find the other way round, for needles fewer than the list: the set is the NEEDLES', built with rows = out, and
+ * one pass of `list` hands each key's first needle its first row (stopping once all have one).  out[j] is needle
+ * j's first row in list or HS_EMPTY; until the last pass a key's first needle holds itself, then -2 - its row. */
+static void hashset_first_rows(hashset_t* hs, ray_t* list, int64_t* out) {
+    int64_t m = hs->src->len, left = 0, rows[HS_BATCH];
+    for (int64_t j = 0; j < m; j++) left += out[j] == j;
+    for (int64_t i = 0, n = list->len; i < n && left; i += HS_BATCH) {
+        int64_t c = n - i < HS_BATCH ? n - i : HS_BATCH;
+        hashset_find(hs, list, i, i + c, rows);
+        for (int64_t b = 0; b < c; b++) {
+            int64_t j = rows[b];
+            if (j != HS_EMPTY && out[j] == j) { out[j] = -2 - (i + b); left--; }
+        }
+    }
+    for (int64_t j = 0; j < m; j++)
+        out[j] = out[j] == j ? HS_EMPTY : out[j] < HS_EMPTY ? -2 - out[j] : out[j] == HS_EMPTY ? HS_EMPTY : out[out[j]];
 }
 
 /* qsort comparator state for distinct_sort_indices: thread-local so
@@ -404,33 +567,6 @@ static void distinct_sort_indices(ray_t* src, int64_t* idx, int64_t count) {
     g_dsort_type = src->type;
     g_dsort_data = ray_data(src);
     qsort(idx, (size_t)count, sizeof(int64_t), distinct_sort_cmp);
-}
-
-/* Insert row i (from the set's build-side src) if absent.
- * Returns true if newly inserted, false if duplicate.  On grow OOM
- * the set silently keeps the previous capacity (caller proceeds). */
-static bool hashset_insert(hashset_t* hs, int64_t i) {
-    if (hs_row_is_null(hs->src, i, hs->src_data)) {
-        if (hs->null_seen) return false;
-        hs->null_seen = 1;
-        hs->null_idx = i;
-        return true;
-    }
-    if (hs->count * 2 >= hs->cap) {
-        if (!hashset_grow(hs)) { /* fall through, may degrade */ }
-    }
-    uint64_t h = hs_hash_row(hs->src, i, hs->src_type, hs->src_data);
-    int64_t s = (int64_t)(h & (uint64_t)hs->mask);
-    while (hs->slots[s] != HS_EMPTY) {
-        int64_t stored = hs->slots[s];
-        if (hs_eq_rows(hs->src, i,      hs->src_type, hs->src_data,
-                       hs->src, stored, hs->src_type, hs->src_data))
-            return false;
-        s = (s + 1) & hs->mask;
-    }
-    hs->slots[s] = i;
-    hs->count++;
-    return true;
 }
 
 /* ══════════════════════════════════════════
@@ -921,15 +1057,15 @@ ray_t* distinct_vec_eager(ray_t* x) {
     }
 
     hashset_t hs;
-    if (!hashset_init(&hs, x, len)) {
+    ray_t* err = hashset_build(&hs, x, NULL, idx);
+    if (err) {
         if (idx != idx_stack) ray_sys_free(idx);
-        return ray_error("oom", NULL);
+        return err;
     }
+    ray_release(hs.block);
     int64_t count = 0;
-    for (int64_t i = 0; i < len; i++) {
-        if (hashset_insert(&hs, i)) idx[count++] = i;
-    }
-    hashset_destroy(&hs);
+    for (int64_t i = 0; i < len; i++)
+        if (idx[i] == i || idx[i] == HS_EMPTY) idx[count++] = i;
 
     /* Sort unique indices by value for numeric/temporal types — preserves
      * pre-existing distinct semantics.  qsort-based; was O(count^2). */
@@ -1107,6 +1243,7 @@ static int sym_in_dense(ray_t* val, ray_t* vec, bool* out) {
 /* Find's twin of sym_in_dense: a table of each id's first row answers each needle with one load.  0 declines, as
  * there; the table is 64 times the bitmap, so the domain must be narrower. */
 #define SYM_DENSE_SHARE 8
+#define FIND_FEW_SHARE 8
 static int sym_find_dense(ray_t* vec, ray_t* val, ray_t* result) {
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(vec);
     if (ray_sym_vec_domain(val) != dom) return 0;
@@ -1357,17 +1494,18 @@ ray_t* ray_in_fn(ray_t* val, ray_t* vec) {
             }
             if (val->type == RAY_SYM && vec->type == RAY_SYM && sym_in_dense(val, vec, out)) return result;
             hashset_t hs;
-            if (!hashset_init(&hs, vec, vec->len)) {
+            ray_t* err = hashset_build(&hs, vec, val, NULL);
+            if (err) {
                 ray_release(result);
-                return ray_error("oom", NULL);
+                return err;
             }
-            for (int64_t j = 0; j < vec->len; j++) hashset_insert(&hs, j);
-            int8_t val_type = val->type;
-            void*  val_data = ray_data(val);
-            for (int64_t i = 0; i < vlen; i++) {
-                out[i] = hashset_find_xrow(&hs, val, i, val_type, val_data) != HS_EMPTY;
+            int64_t rows[HS_BATCH];
+            for (int64_t i = 0; i < vlen; i += HS_BATCH) {
+                int64_t n = vlen - i < HS_BATCH ? vlen - i : HS_BATCH;
+                hashset_find(&hs, val, i, i + n, rows);
+                for (int64_t b = 0; b < n; b++) out[i + b] = rows[b] != HS_EMPTY;
             }
-            hashset_destroy(&hs);
+            ray_release(hs.block);
             return result;
         }
         /* Probe first element to check if result is scalar or vector */
@@ -1484,15 +1622,11 @@ ray_t* list_to_typed_vec(ray_t* list, int8_t orig_vec_type) {
     return vec;
 }
 
-/* (vec_elem_in helper removed — replaced by hashset-based lookups in
- * except/union/sect/in/distinct.) */
-
 /* (except vec1 vec2) — elements in vec1 not in vec2 */
 ray_t* ray_except_fn(ray_t* vec1, ray_t* vec2) {
     if (ray_is_lazy(vec1)) vec1 = ray_lazy_materialize(vec1);
     if (ray_is_lazy(vec2)) vec2 = ray_lazy_materialize(vec2);
 
-    /* Typed vector path: hash-based.  Was O(len1×len2); now O(len1+len2). */
     if (ray_is_vec(vec1) && (ray_is_vec(vec2) || ray_is_atom(vec2))) {
         int64_t len1 = vec1->len;
         int64_t idx_stack[256];
@@ -1510,18 +1644,15 @@ ray_t* ray_except_fn(ray_t* vec1, ray_t* vec2) {
             }
         } else {
             hashset_t hs;
-            if (!hashset_init(&hs, vec2, vec2->len)) {
+            ray_t* err = hashset_build(&hs, vec2, vec1, NULL);
+            if (err) {
                 if (idx != idx_stack) ray_sys_free(idx);
-                return ray_error("oom", NULL);
+                return err;
             }
-            for (int64_t j = 0; j < vec2->len; j++) hashset_insert(&hs, j);
-            int8_t v1_type = vec1->type;
-            void*  v1_data = ray_data(vec1);
-            for (int64_t i = 0; i < len1; i++) {
-                if (hashset_find_xrow(&hs, vec1, i, v1_type, v1_data) == HS_EMPTY)
-                    idx[count++] = i;
-            }
-            hashset_destroy(&hs);
+            hashset_find(&hs, vec1, 0, len1, idx);
+            ray_release(hs.block);
+            for (int64_t i = 0; i < len1; i++)
+                if (idx[i] == HS_EMPTY) idx[count++] = i;
         }
         ray_t* result = ray_gather_by_idx(vec1, idx, count);
         if (idx != idx_stack) ray_sys_free(idx);
@@ -1580,28 +1711,8 @@ ray_t* ray_union_fn(ray_t* vec1, ray_t* vec2) {
     if (ray_is_lazy(vec1)) vec1 = ray_lazy_materialize(vec1);
     if (ray_is_lazy(vec2)) vec2 = ray_lazy_materialize(vec2);
 
-    /* Typed vector path: hash-based.  Was O(len1×len2); now O(len1+len2). */
     if (ray_is_vec(vec1) && ray_is_vec(vec2)) {
-        int64_t len2 = vec2->len;
-        int64_t idx_stack[256];
-        int64_t* idx = (len2 <= 256) ? idx_stack : (int64_t*)ray_sys_alloc((size_t)len2 * sizeof(int64_t));
-        if (!idx) return ray_error("oom", NULL);
-        hashset_t hs;
-        if (!hashset_init(&hs, vec1, vec1->len)) {
-            if (idx != idx_stack) ray_sys_free(idx);
-            return ray_error("oom", NULL);
-        }
-        for (int64_t j = 0; j < vec1->len; j++) hashset_insert(&hs, j);
-        int8_t v2_type = vec2->type;
-        void*  v2_data = ray_data(vec2);
-        int64_t extra = 0;
-        for (int64_t i = 0; i < len2; i++) {
-            if (hashset_find_xrow(&hs, vec2, i, v2_type, v2_data) == HS_EMPTY)
-                idx[extra++] = i;
-        }
-        hashset_destroy(&hs);
-        ray_t* part2 = ray_gather_by_idx(vec2, idx, extra);
-        if (idx != idx_stack) ray_sys_free(idx);
+        ray_t* part2 = ray_except_fn(vec2, vec1);
         if (RAY_IS_ERR(part2)) return part2;
         ray_t* result = ray_concat_fn(vec1, part2);
         ray_release(part2);
@@ -1642,26 +1753,22 @@ ray_t* ray_sect_fn(ray_t* vec1, ray_t* vec2) {
     if (ray_is_lazy(vec1)) vec1 = ray_lazy_materialize(vec1);
     if (ray_is_lazy(vec2)) vec2 = ray_lazy_materialize(vec2);
 
-    /* Typed vector path: hash-based.  Was O(len1×len2); now O(len1+len2). */
     if (ray_is_vec(vec1) && ray_is_vec(vec2)) {
         int64_t len1 = vec1->len;
         int64_t idx_stack[256];
         int64_t* idx = (len1 <= 256) ? idx_stack : (int64_t*)ray_sys_alloc((size_t)len1 * sizeof(int64_t));
         if (!idx) return ray_error("oom", NULL);
         hashset_t hs;
-        if (!hashset_init(&hs, vec2, vec2->len)) {
+        ray_t* err = hashset_build(&hs, vec2, vec1, NULL);
+        if (err) {
             if (idx != idx_stack) ray_sys_free(idx);
-            return ray_error("oom", NULL);
+            return err;
         }
-        for (int64_t j = 0; j < vec2->len; j++) hashset_insert(&hs, j);
-        int8_t v1_type = vec1->type;
-        void*  v1_data = ray_data(vec1);
+        hashset_find(&hs, vec1, 0, len1, idx);
+        ray_release(hs.block);
         int64_t count = 0;
-        for (int64_t i = 0; i < len1; i++) {
-            if (hashset_find_xrow(&hs, vec1, i, v1_type, v1_data) != HS_EMPTY)
-                idx[count++] = i;
-        }
-        hashset_destroy(&hs);
+        for (int64_t i = 0; i < len1; i++)
+            if (idx[i] != HS_EMPTY) idx[count++] = i;
         ray_t* result = ray_gather_by_idx(vec1, idx, count);
         if (idx != idx_stack) ray_sys_free(idx);
         return result;
@@ -2584,15 +2691,17 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
             }
             /* Hash fast path: both sides typed vecs — O(n+m), mirrors ray_in_fn. */
             hashset_t hs;
-            if (!hashset_init(&hs, vec, vec->len)) { ray_release(result); return ray_error("oom", NULL); }
-            for (int64_t j = 0; j < vec->len; j++) hashset_insert(&hs, j);
-            int8_t vt = val->type; void* vd = ray_data(val);
-            for (int64_t i = 0; i < vlen; i++) {
-                int64_t row = hashset_find_xrow(&hs, val, i, vt, vd);
-                if (row == HS_EMPTY) { out[i] = NULL_I64; any_null = true; }
-                else out[i] = row;
+            bool few = vlen * FIND_FEW_SHARE <= vec->len && hs_pair_lane(val, vec) != HS_ROW;
+            ray_t* err = hashset_build(&hs, few ? val : vec, few ? vec : val, few || val == vec ? out : NULL);
+            if (err) {
+                ray_release(result);
+                return err;
             }
-            hashset_destroy(&hs);
+            if (few) hashset_first_rows(&hs, vec, out);
+            else if (val != vec) hashset_find(&hs, val, 0, vlen, out);
+            ray_release(hs.block);
+            for (int64_t i = 0; i < vlen; i++)
+                if (out[i] == HS_EMPTY) { out[i] = NULL_I64; any_null = true; }
         } else {
             /* Fallback (LIST/mixed): per-element scalar find into the dense buffer. */
             for (int64_t j = 0; j < vlen; j++) {
@@ -2709,19 +2818,6 @@ static uint64_t class_slot(const int64_t* slots, uint64_t mask, ray_t* const* pr
     return s;
 }
 
-/* n slots for an open-addressing table over up to `rows` entries; an allocation failure is the owned error */
-static ray_t* row_slots(int64_t rows, uint64_t* mask) {
-    int64_t cap = 16;
-    while (cap < rows * 2) cap *= 2;
-    ray_t* b = ray_alloc((size_t)cap * sizeof(int64_t));
-    if (!b) return ray_error("oom", NULL);
-    if (RAY_IS_ERR(b)) return b;
-    int64_t* slots = (int64_t*)ray_data(b);
-    for (int64_t i = 0; i < cap; i++) slots[i] = HS_EMPTY;
-    *mask = (uint64_t)cap - 1;
-    return b;
-}
-
 int ray_item_has_enum(ray_t* e) { return item_has_enum(e, 0); }
 
 int ray_items_have_enum(ray_t* c, int64_t from) {
@@ -2799,7 +2895,7 @@ ray_t* ray_find_rows_fn(ray_t* const* dom, ray_t* const* probe, int64_t k, int64
         }
     if (j < m) {
         uint64_t mask;
-        ray_t* block = row_slots(n, &mask);
+        ray_t* block = row_slots(n, sizeof(int64_t), &mask);
         if (RAY_IS_ERR(block)) { ray_release(result); return block; }
         int64_t* slots = (int64_t*)ray_data(block);
         if (k == 1 && dom[0]->type == RAY_LIST && probe[0]->type == RAY_LIST)
@@ -2846,7 +2942,7 @@ ray_t* ray_find_rows_class_fn(ray_t* const* dom, ray_t* const* probe, int64_t k,
         }
     if (j == m) return out;
     uint64_t mask;
-    ray_t* sb = row_slots(m - j, &mask);
+    ray_t* sb = row_slots(m - j, sizeof(int64_t), &mask);
     ray_t* cb = RAY_IS_ERR(sb) ? sb : ray_alloc((size_t)m * sizeof(int64_t));
     if (!cb || RAY_IS_ERR(cb)) {
         ray_t* e = cb ? cb : ray_error("oom", NULL);
