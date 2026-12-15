@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 /* ops/q_setops.c — q `distinct` `union` `inter` `except` `cross`.  `except`/`inter` are `x where [not] x in y`
  * (ref/except.md:30, ref/inter.md:18) and `union` is `distinct x,y`, so the set ops own no membership law: the type,
- * rank, null and index laws all arrive from Find.  Table arms compose the family's row primitives; dict/keyed
- * operands stay 'nyi — an error beats a wrong answer. */
+ * rank, null and index laws arrive from Find and the group core.  Table arms compose the family's row primitives;
+ * dict/keyed operands stay 'nyi — an error beats a wrong answer. */
 #define _POSIX_C_SOURCE 200809L
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h"
@@ -12,6 +12,7 @@
 #include "qlang/ops/q_table.h"
 #include "qlang/ops/q_index.h" /* q_index_at — the gather */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_value — `not` through the registry */
+#include "ops/ops.h"         /* agg_group_keys_direct — distinct of a small range */
 #include "ops/idxop.h"       /* the key-set fronts: distinct/group read the attribute index */
 #include "table/sym.h"       /* ray_read_sym */
 #include <stdlib.h>
@@ -132,9 +133,18 @@ static ray_t* sorted_distinct(ray_t* x) {
     return RAY_IS_ERR(r) ? r : q_attr_stamp_trusted(r, 's');
 }
 
-/* A typed vector's uniques are the items Find answers with their own row, `x where (x?x)>=til count x`: one hashed
- * pass and no index lists.  A miss, Find's count, is a non-null NaN, which equals nothing and is its own key. */
+/* A typed vector's uniques are its groups' first rows: the group core's direct index where it takes the list, else
+ * the items self-Find answers with their own row.  A non-null NaN misses itself (Find's count) and is kept. */
 static ray_t* vec_distinct(ray_t* x) {
+    agg_groups_t groups = { 0 };
+    int direct = agg_group_keys_direct(&x, 1, q_count(x), &groups);
+    if (direct < 0) return q_err(QE_WSFULL);
+    if (direct) {
+        ray_t* ix = ray_vec_from_raw(RAY_I64, groups.first_row, groups.ngroups);
+        agg_groups_free(&groups);
+        if (!ix || RAY_IS_ERR(ix)) return ix ? ix : q_err(QE_WSFULL);
+        return uniques_at(x, ix);
+    }
     ray_t* f = q_search_find(x, x);
     if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_TYPE);
     f = ray_cow(f);
