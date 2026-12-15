@@ -42,7 +42,9 @@
  * reads each through as_f64 (`0W` a large finite), applies one IEEE op and
  * answers promote_float_type's tag (mod its grid's, div x's, % xexp xlog a float).  The
  * lane reads nulls as NaN, which every op propagates, narrows a real through
- * `float` and writes every NaN as the null.  A char stays out, and so does a temporal but under %.
+ * `float` and writes every NaN as the null.  A char stays out.  A temporal rides DBL under %, and under + - * div
+ * mod beside a float, real or datetime where the kernel reads it through as_f64 too (temporal_float_rt); an
+ * int-backed answer lands as float_lane_atom's.
  */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_vecop.h"
@@ -490,7 +492,7 @@ static int sym_fill_body(const vctx_t* c, int64_t i0, int64_t m) {
 /* ===== the arithmetic lane ===============================================
  * The plain integer tags + - * read on INT.  A char is out (its 0x20 null is
  * in-band, and the byte lane's own reading of it is not arithmetic's); a float
- * goes to DBL; a temporal is temporal_rt's.  ray_is_byte_only keeps a byte,
+ * goes to DBL; a temporal is temporal_rt's, or temporal_float_rt's beside a float side.  ray_is_byte_only keeps a byte,
  * which widens like any other operand.
  * div and mod read every int-backed count, a char's code point included. */
 static int arith_tag(int8_t t) {
@@ -670,7 +672,35 @@ static int ns_body(const vctx_t* c, int64_t i0, int64_t m) {
 /* % reads a temporal as its payload, as ray_div_fn's as_f64 does */
 static int float_operand(vop_t op, int8_t t) { return q_type_is_num_tag(t) || (op == VO_DIV && temporal_tag(t)); }
 
-static int8_t float_rt(vop_t op, int8_t xt, int8_t yt) {
+/* + - * div mod beside a temporal ride DBL where the kernel takes its float lane, a float, real or datetime side,
+ * and reads both through as_f64 into float_lane_atom.  Two cases keep the kernel's own reading: + or - of a real
+ * beside an int temporal offsets by as_i64, and two temporals under + - * mod (two datetimes aside) convert units.
+ * div and mod answer their grids; + - * the kernel's own tag, asked of two nulls as temporal_rt asks of two zeros.
+ * A tag the lane cannot store declines. */
+static int8_t temporal_float_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8_t yt) {
+    int tx = temporal_tag(xt), ty = temporal_tag(yt), dx = RAY_IS_TEMPORALF(xt), dy = RAY_IS_TEMPORALF(yt);
+    int real_offset = op <= VO_SUB && (RAY_IS_TEMPORAL(xt) || RAY_IS_TEMPORAL(yt)) && (xt == RAY_F32 || yt == RAY_F32);
+    int converts = tx && ty && !(dx && dy) && op != VO_IDIV;
+    if (op > VO_MOD || !(tx || q_type_is_num_tag(xt)) || !(ty || q_type_is_num_tag(yt)) ||
+        !(dx || dy || q_type_is_float_tag(xt) || q_type_is_float_tag(yt)) || converts || real_offset)
+        return 0;
+    int8_t rt = op == VO_IDIV ? div_type(xt, yt) : op == VO_MOD ? mod_type(xt, yt) : 0;
+    if (op <= VO_MUL) {
+        ray_t* a = ray_typed_null((int8_t)-xt);
+        ray_t* b = ray_typed_null((int8_t)-yt);
+        ray_t* r = f(a, b);
+        rt = RAY_IS_ERR(r) ? 0 : (int8_t)-r->type;
+        if (RAY_IS_ERR(r)) ray_error_free(r);
+        else ray_release(r);
+        ray_release(a);
+        ray_release(b);
+    }
+    int float_backed = q_type_is_float_tag(rt) || RAY_IS_TEMPORALF(rt);
+    return float_backed || rt == RAY_I32 || rt == RAY_I64 || RAY_IS_TEMPORAL(rt) ? rt : 0;
+}
+
+static int8_t float_rt(ray_t* (*f)(ray_t*, ray_t*), vop_t op, int8_t xt, int8_t yt) {
+    if (op != VO_DIV && (temporal_tag(xt) || temporal_tag(yt))) return temporal_float_rt(f, op, xt, yt);
     if (!float_operand(op, xt) || !float_operand(op, yt)) return 0;
     if (op >= VO_DIV) return RAY_F64;
     if (!q_type_is_float_tag(xt) && !q_type_is_float_tag(yt)) return 0;
@@ -685,14 +715,20 @@ static inline double xexp_f(double x, double y) {
 }
 
 #define FLT_OP(EXPR) DBL_STORE(EXPR, v != v)
+#define FLT_INT_OP(EXPR)                                                               \
+    do {                                                                               \
+        if (int_width == 8) DBL_INT_W(int64_t, NULL_I64, EXPR);                        \
+        else if (int_width == 4) DBL_INT_W(int32_t, NULL_I32, EXPR);                   \
+        else FLT_OP(EXPR);                                                             \
+    } while (0)
 
-/* An int x div a float y floors in double and lands on x's int tag as float_lane_atom does: a zero divisor, a NaN or
- * a quotient off the int64 range is the null. */
-#define FLR_W(T, NUL)                                                                  \
+/* A double answer on an int-backed tag (an int x div a float y, a real scale or remainder of an int temporal) lands
+ * as float_lane_atom does: a NaN, or a value off the int64 range, is the null.  Only * div mod answer one. */
+#define DBL_INT_W(T, NUL, EXPR)                                                            \
     do {                                                                               \
         T* d = (T*)c->out + i0;                                                        \
         SHAPED(double, px, py, xv, yv, m, {                                            \
-            double v = y == 0.0 ? NAN : floor(x / y);                                  \
+            double v = (EXPR);                                                         \
             T r = v >= -0x1p63 && v < 0x1p63 ? (T)(int64_t)v : (NUL);                  \
             d[i] = r;                                                                  \
             any |= r == (NUL);                                                         \
@@ -703,14 +739,13 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
     double xbuf[LANE_RUN], ybuf[LANE_RUN];
     const double *px = flt_run(xbuf, &c->x, i0, m), *py = flt_run(ybuf, &c->y, i0, m);
     int xv = c->x.p != NULL, yv = c->y.p != NULL, any = 0;
-    if (c->rt == RAY_I64) { FLR_W(int64_t, NULL_I64); return any; }
-    if (c->rt == RAY_I32) { FLR_W(int32_t, NULL_I32); return any; }
+    int int_width = q_type_is_float_tag(c->rt) || RAY_IS_TEMPORALF(c->rt) ? 0 : ray_type_sizes[c->rt];
     switch (c->op) {
         case VO_ADD: FLT_OP(x + y); break;
         case VO_SUB: FLT_OP(x - y); break;
-        case VO_MUL: FLT_OP(x * y); break;
-        case VO_IDIV: FLT_OP(y == 0.0 ? NAN : floor(x / y)); break;
-        case VO_MOD: FLT_OP(c->round_y ? q_math_round_mod(x, y) : y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
+        case VO_MUL: FLT_INT_OP(x * y); break;
+        case VO_IDIV: FLT_INT_OP(y == 0.0 ? NAN : floor(x / y)); break;
+        case VO_MOD: FLT_INT_OP(c->round_y ? q_math_round_mod(x, y) : y == 0.0 ? NAN : floor_mod_f64(x, y)); break;
         case VO_XEXP: FLT_OP(xexp_f(x, y)); break;
         case VO_XLOG: FLT_OP(x != x || y != y ? NAN : log(y) / log(x)); break;
         default: FLT_OP(x / y); break;
@@ -720,9 +755,11 @@ static int float_body(const vctx_t* c, int64_t i0, int64_t m) {
 
 static ray_t* arith_binary(ray_t* (*f)(ray_t*, ray_t*), vop_t op, ray_t* x, ray_t* y, int8_t xt, int8_t yt, int xv,
                            int yv, int64_t n) {
-    vctx_t c = {.op = op, .rt = float_rt(op, xt, yt)};
-    c.round_y = (f == q_div_wrap && (c.rt == RAY_I64 || c.rt == RAY_I32)) ||
-                (f == q_mod_wrap && c.rt && !q_type_is_float_tag(xt) && q_type_is_float_tag(yt));
+    vctx_t c = {.op = op, .rt = float_rt(f, op, xt, yt)};
+    /* q_math.c's div_rounds: a float divisor of an x neither float nor datetime is the long it casts to; mod only
+     * where it answers a float */
+    int rounds = !q_type_is_float_tag(xt) && !RAY_IS_TEMPORALF(xt) && q_type_is_float_tag(yt);
+    c.round_y = rounds && c.rt && (f == q_div_wrap || (f == q_mod_wrap && q_type_is_float_tag(c.rt)));
     lane_t ln = c.rt && !(c.round_y && op == VO_IDIV) ? LN_DBL : LN_INT;
     if (!c.rt) {
         if (op >= VO_DIV) return NULL;
