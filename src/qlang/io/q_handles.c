@@ -575,7 +575,8 @@ ray_t* q_handles_broadcast(ray_t* handles, ray_t* msg) {
     ray_err_t rc = RAY_IS_NULL(msg) ? RAY_OK : ray_ipc_send_async_many(ids, n, msg);
     free(ids);
     if (rc == RAY_OK) return flushed;
-    return q_err(rc == RAY_ERR_IO ? QE_IO : rc == RAY_ERR_OOM ? QE_OOM : rc == RAY_ERR_UTF8 ? QE_UTF8 : QE_TYPE);
+    return q_err(rc == RAY_ERR_IO ? QE_IO : rc == RAY_ERR_OOM ? QE_OOM : rc == RAY_ERR_UTF8 ? QE_UTF8
+               : rc == RAY_ERR_LIMIT ? QE_LIMIT : QE_TYPE);
 }
 
 ray_t* q_handles_deferred(ray_t* y) {

@@ -562,9 +562,10 @@ int64_t ray_sock_send(ray_sock_t s, const void* buf, size_t len)
 
 static int64_t sock_send_once(ray_sock_t s, const void* buf, size_t len)
 {
+    if (len > INT_MAX) len = INT_MAX;   /* Windows takes an int, and macOS refuses more (EINVAL) */
     for (;;) {
 #ifdef RAY_OS_WINDOWS
-        int n = send(s, (const char*)buf, (int)(len > INT_MAX ? INT_MAX : len), 0);
+        int n = send(s, (const char*)buf, (int)len, 0);
 #else
         ssize_t n = send(s, buf, len, MSG_NOSIGNAL);
 #endif
@@ -604,6 +605,7 @@ int64_t ray_sock_recv(ray_sock_t s, void* buf, size_t len)
 
 int64_t ray_sock_recv_plain(ray_sock_t s, void* buf, size_t len)
 {
+    if (len > INT_MAX) len = INT_MAX;   /* as sock_send_once */
     for (;;) {
 #ifdef RAY_OS_WINDOWS
         int n = recv(s, (char*)buf, (int)len, 0);

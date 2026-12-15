@@ -1060,12 +1060,13 @@ K vi(K x, UJ j) {
 
 /* ee.  Every mode unenumerates — the wire never carries an enum (kb/serialization.md:361) — and allows
  * timestamps.  None compresses, though capiref.md's table says 3 does: kxkdb's published suite has
- * b9(3,x) ~ -8!x for a 6026-byte frame that q_wire_compress takes to 90 (Dclgcn, the doc-vs-witness split). */
+ * b9(3,x) ~ -8!x for a 6026-byte frame that q_wire_compress takes to 90 (Dclgcn, the doc-vs-witness split).
+ * Only modes 5 and 6 "allow 1TB msgs"; the others keep the 2 GB frame. */
 K b9(I mode, K x) {
     if (mode < -1 || mode > 6 || mode == 4) return krr((S) "type");
     ray_t* v = k_to_ray(x);
     if (!v || RAY_IS_ERR(v)) return k_take(v ? v : q_err(QE_TYPE), 1);
-    ray_t* f = q_wire_serialize(v, Q_WIRE_ASYNC);
+    ray_t* f = q_wire_serialize_max(v, Q_WIRE_ASYNC, mode >= 5 ? Q_WIRE_MSG_MAX5 : Q_WIRE_MSG_MAX);
     ray_release(v);
     return k_take(f, 1);
 }

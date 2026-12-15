@@ -55,7 +55,7 @@ void ray_poll_rx_release(ray_poll_t* poll, ray_poll_buf_t* buf)
         ray_sys_free(buf);
 }
 
-void ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel, int64_t size)
+bool ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel, int64_t size)
 {
     ray_poll_buf_t* buf = sel->rx.buf;
     if (buf && buf->capacity < size) {
@@ -76,6 +76,7 @@ void ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel, int64_t size)
         buf->offset = 0;
     }
     sel->rx.buf = buf;
+    return buf != NULL;
 }
 
 int ray_poll_tx_push(ray_selector_t* sel, ray_t* frame)

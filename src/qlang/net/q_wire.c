@@ -40,6 +40,7 @@ static int wbuf_fail(q_wire_wbuf_t* b, ray_t* err) {
 static int wbuf_reserve(q_wire_wbuf_t* b, size_t need) {
     if (need <= b->cap - b->len) return 0;
     if (need > SIZE_MAX - b->len) return wbuf_fail(b, q_err(QE_WSFULL));
+    if (b->max && b->len + need > b->max) return wbuf_fail(b, q_err(QE_LIMIT));
     size_t cap = b->len + need;
     uint8_t* p = (uint8_t*)ray_realloc_raw(b->p, cap);
     if (!p) return wbuf_fail(b, q_err(QE_WSFULL));
@@ -559,10 +560,12 @@ out:
     return rc;
 }
 
-ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) {
+ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) { return q_wire_serialize_max(x, msgtype, Q_WIRE_MSG_MAX5); }
+
+ray_t* q_wire_serialize_max(ray_t* x, uint8_t msgtype, uint64_t max) {
     ray_retain(x);
     x = q_eval_apply_concrete(x);              /* IPC boundary seam: no lazy on the wire */
-    q_wire_wbuf_t b = {0};
+    q_wire_wbuf_t b = { .max = max };
     /* 8-byte header placeholder: endian=LE, msgtype, uncompressed, pad, len */
     uint8_t hdr[8] = { 0x01, msgtype, 0x00, 0x00, 0, 0, 0, 0 };
     if (w_raw(&b, hdr, 8) || q_wire_write_obj(&b, x)) {
@@ -572,15 +575,11 @@ ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) {
         return e;
     }
     ray_release(x);
-    if (b.len > Q_WIRE_MSG_MAX) {
+    if (b.len > max) {
         q_wire_wbuf_free(&b);
         return q_err(QE_LIMIT);
     }
-    uint32_t total = (uint32_t)b.len;
-    b.p[4] = (uint8_t)total;
-    b.p[5] = (uint8_t)(total >> 8);
-    b.p[6] = (uint8_t)(total >> 16);
-    b.p[7] = (uint8_t)(total >> 24);
+    q_wire_hdr_set_len(b.p, b.len);
     return ray_raw_take(b.p, b.len);
 }
 
@@ -597,7 +596,7 @@ ray_t* q_wire_serialize_len(ray_t* x) {
     }
     size_t len = b.len;
     q_wire_wbuf_free(&b);
-    return len > Q_WIRE_MSG_MAX ? q_err(QE_LIMIT) : ray_i64((int64_t)len);
+    return len > Q_WIRE_MSG_MAX5 ? q_err(QE_LIMIT) : ray_i64((int64_t)len);
 }
 
 /* ==========================================================================
@@ -1323,7 +1322,8 @@ ray_t* q_wire_compress(ray_t* frame) {
     /* basics/ipc.md gates compression on the serialized DATA exceeding 2000 bytes; the
      * 8-byte message header is not data, so q ships a 2008-byte frame whole.  javakdb
      * c.java gates on the whole frame (`wBuffPos>2000`) — a deliberate divergence. */
-    if (t <= 8 + 2000) { ray_retain(frame); return frame; }
+    /* Frames over 2 GiB go plain, so the 4-byte uncompressed total below is never read past its signed range. */
+    if (t <= 8 + 2000 || t > Q_WIRE_MSG_MAX) { ray_retain(frame); return frame; }
     int be = (y[0] == 0x00);                                /* frame's byte order */
     size_t e = t / 2;                                       /* under-half cap */
     uint8_t* z = (uint8_t*)ray_alloc_raw(e);
@@ -1366,10 +1366,7 @@ ray_t* q_wire_compress(ray_t* frame) {
         }
     }
     z[c] = (uint8_t)f;
-    z[4 + (be ? 3 : 0)] = (uint8_t)d;                       /* compressed total */
-    z[4 + (be ? 2 : 1)] = (uint8_t)(d >> 8);
-    z[4 + (be ? 1 : 2)] = (uint8_t)(d >> 16);
-    z[4 + (be ? 0 : 3)] = (uint8_t)(d >> 24);
+    q_wire_hdr_set_len(z, d);                               /* compressed total */
     ray_t* out = ray_vec_from_raw(RAY_BYTE_ONLY, z, (int64_t)d);
     ray_free_raw(z);
     return out;
@@ -1444,23 +1441,14 @@ ray_t* q_wire_deserialize_ex(ray_t* bytes, int* sent_err) {
         return q_err(QE_TYPE);
     const uint8_t* p = (const uint8_t*)ray_data(bytes);
     int64_t n = q_count(bytes);
-    if (n < 9)
+    q_wire_hdr_t h;
+    if (n < 9 || q_wire_hdr_read(p, Q_WIRE_MSG_MAX5, &h) || h.total != (uint64_t)n)
         return q_err(QE_DOMAIN);
-    int frame_be;
-    if (p[0] == 0x01)      frame_be = 0;
-    else if (p[0] == 0x00) frame_be = 1;
-    else return q_err(QE_DOMAIN);
-    if (p[2] > 1)
-        return q_err(QE_DOMAIN);
-    uint32_t total = frame_be
-        ? ((uint32_t)p[4] << 24 | (uint32_t)p[5] << 16 | (uint32_t)p[6] << 8 | p[7])
-        : ((uint32_t)p[7] << 24 | (uint32_t)p[6] << 16 | (uint32_t)p[5] << 8 | p[4]);
-    if ((int64_t)total != n)
-        return q_err(QE_DOMAIN);
+    int frame_be = h.frame_be;
     const uint8_t* body = p + 8;
     size_t blen = (size_t)(n - 8);
     ray_t* ub = NULL;
-    if (p[2] == 1) {
+    if (h.zip) {
         ub = q_wire_uncompress_payload(body, blen, frame_be);
         if (!ub || RAY_IS_ERR(ub)) return ub ? ub : q_err(QE_WSFULL);
         body = (const uint8_t*)ray_data(ub);

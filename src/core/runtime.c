@@ -122,6 +122,7 @@ ray_err_t ray_err_from_obj(ray_t* err) {
         {"schema",  6, RAY_ERR_SCHEMA},  {"corrupt", 7, RAY_ERR_CORRUPT},
         {"cancel",  6, RAY_ERR_CANCEL},  {"parse",   5, RAY_ERR_PARSE},
         {"name",    4, RAY_ERR_NAME},    {"limit",   5, RAY_ERR_LIMIT},
+        {"wsfull",  6, RAY_ERR_OOM},
         {"reserve", 7, RAY_ERR_RESERVED},
         {"version", 7, RAY_ERR_VERSION},
     };

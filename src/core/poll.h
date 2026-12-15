@@ -134,7 +134,8 @@ void            ray_poll_exit(ray_poll_t* poll, int64_t code);
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id);
 
 void            ray_poll_rx_release(ray_poll_t* poll, ray_poll_buf_t* buf);
-void            ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel,
+/* False, with no buffer attached, when size bytes cannot be allocated. */
+bool            ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel,
                                     int64_t size);
 
 /* The outbound queue: a FIFO of frames per selector, written by whichever thread owns the selector through

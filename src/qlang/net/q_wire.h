@@ -13,8 +13,8 @@
  *             when ipc.c's send path elects to compress; inbound 0x01
  *             decompresses.  q_wire_serialize itself always emits 0 (it has
  *             no connection context); compression is a send-path decision.
- *   byte 3    0x00
- *   bytes 4-7 total message length (int32, includes these 8 header bytes)
+ *   byte 3    bits 32-39 of the total length (capability 5; 0 below 4 GiB)
+ *   bytes 4-7 low 32 bits of the total message length (includes these 8 header bytes)
  *   bytes 8.. payload (one serialized object)
  *
  * Object grammar (kb/serialization.md):
@@ -72,8 +72,9 @@ enum { Q_WIRE_ASYNC = 0, Q_WIRE_SYNC = 1, Q_WIRE_RESP = 2 };
 
 /* Serialize x into a complete kdb IPC message (8-byte LE header + payload).
  * Returns an owned RAY_U8 vector, or a RAY_ERROR ('nyi for unwireable
- * values, 'limit for >2GB frames). */
+ * values, 'limit for a frame over 1 TB, or over max). */
 ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype);
+ray_t* q_wire_serialize_max(ray_t* x, uint8_t msgtype, uint64_t max);
 
 /* `-22!x`: the byte length q_wire_serialize would return, without building the
  * frame.  Owned i64 atom, or the same 'nyi / 'limit errors. */
@@ -87,8 +88,38 @@ ray_t* q_wire_deserialize(ray_t* bytes);
 /* As above; *sent_err says an error result is the message's own -128h payload, not a decode failure. */
 ray_t* q_wire_deserialize_ex(ray_t* bytes, int* sent_err);
 
-/* The largest frame, header included, at the capability we speak: the 32-bit length (basics/ipc.md:360-369). */
-#define Q_WIRE_MSG_MAX ((uint32_t)INT32_MAX)
+/* The largest frame, header included: below capability 5 the signed 32-bit length (basics/ipc.md:360-369); at 5
+ * the 40-bit one, 1 TB (capiref.md b9; PyKX ipc.py:970-983 reads byte 3 as the high byte). */
+#define Q_WIRE_HDR_LEN  8
+#define Q_WIRE_MSG_MAX  ((uint64_t)INT32_MAX)
+#define Q_WIRE_MSG_MAX5 (((uint64_t)1 << 40) - 1)   /* a frame is one heap block: past ~128 GB (heap.h) 'wsfull */
+
+typedef struct q_wire_hdr {
+    uint8_t  msgtype, zip;
+    int      frame_be;
+    uint64_t total;      /* header included */
+} q_wire_hdr_t;
+
+/* The one header reader: 0, or -1 for a bad endian or compression byte, or a total below 9 or above max.
+ * Inline, with the byte orders spelled out, because every frame pays for it (the tickerplant path). */
+static inline int q_wire_hdr_read(const uint8_t h[Q_WIRE_HDR_LEN], uint64_t max, q_wire_hdr_t* out) {
+    if (h[0] > 1 || h[2] > 1) return -1;
+    out->frame_be = h[0] == 0;
+    out->msgtype  = h[1];
+    out->zip      = h[2];
+    uint32_t lo = h[0] ? (uint32_t)h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24
+                       : (uint32_t)h[7] | (uint32_t)h[6] << 8 | (uint32_t)h[5] << 16 | (uint32_t)h[4] << 24;
+    out->total = (uint64_t)h[3] << 32 | lo;
+    return out->total < Q_WIRE_HDR_LEN + 1 || out->total > max ? -1 : 0;
+}
+
+/* Writes total into bytes 3-7 in the byte order h[0] names. */
+static inline void q_wire_hdr_set_len(uint8_t h[Q_WIRE_HDR_LEN], uint64_t total) {
+    uint8_t b[4] = { (uint8_t)total, (uint8_t)(total >> 8), (uint8_t)(total >> 16), (uint8_t)(total >> 24) };
+    h[3] = (uint8_t)(total >> 32);
+    if (h[0]) { h[4] = b[0]; h[5] = b[1]; h[6] = b[2]; h[7] = b[3]; }
+    else      { h[4] = b[3]; h[5] = b[2]; h[6] = b[1]; h[7] = b[0]; }
+}
 
 /* ---- Phase F compression codec (javakdb c.java scheme) ----
  * Compress a complete frame: returns the compressed frame when its serialized
@@ -116,6 +147,7 @@ typedef struct q_wire_wbuf {
     ray_t*   err;      /* set on failure (owned RAY_ERROR) */
     bool     measure;  /* measure mode: len counts the bytes, none are written */
     bool     disk;     /* a table image bound for disk: a 20h vector keeps its domain (IPC sends its values) */
+    uint64_t max;      /* nonzero: growing past it fails 'limit before allocating */
 } q_wire_wbuf_t;
 
 /* Append x's payload bytes (no message header).  0 on success; -1 on

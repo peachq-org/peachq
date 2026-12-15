@@ -29,11 +29,11 @@
  *              (older clients omit the capability byte); the server
  *              validates (constant-time -u/-U secret compare first, then
  *              the `.z.pw` hook may narrow) and replies with ONE
- *              byte min(cap, 3) — or closes the connection on rejection.
- *   header     8 bytes: [endian(01=LE) msgtype(0/1/2) compressed(0/1)
- *              total-len:int32] — total-len INCLUDES the header; both
- *              endiannesses are read, little-endian is emitted.  The
- *              2 GB frame limit (Q_WIRE_MSG_MAX) is enforced here.  Compressed inbound
+ *              byte min(cap, ours), reserved 4 as 3 — or closes on rejection.
+ *   header     8 bytes read and written by q_wire_hdr_read / _set_len (total
+ *              length INCLUDES the header; byte 3 is its high byte at
+ *              capability 5); both endiannesses are read, little-endian is
+ *              emitted.  The frame limit is the negotiated one.  Compressed inbound
  *              frames (byte 2 == 1) decompress via
  *              q_wire_uncompress_payload before routing — Phase F.  EMIT
  *              mirrors it: a frame is compressed on send (q_wire_compress)
@@ -102,31 +102,16 @@
 #define RAY_IPC_PHASE_TLS       5   /* `-E` accept-side handshake, driven by poll events */
 #define RAY_IPC_TLS_HS_MS    5000   /* a negotiation that stalls this long is reaped */
 
-#define KDB_HDR_LEN 8
+#define KDB_HDR_LEN Q_WIRE_HDR_LEN
 #define KDB_HS_MAX  512                      /* creds line hard cap */
-#define KDB_CAPABILITY 3                     /* what we speak (V3.0 level) */
-#define IPC_LINK (-2)                        /* listener_id of a link ray_ipc_serve_link adopted */
+#define KDB_CAPABILITY 5                     /* what we speak: messages over 2 GB (basics/ipc.md:368) */
 
-/* Parse an 8-byte kdb header.  0 ok / -1 bad (caller closes).  *swap is
- * set when the frame is big-endian; *zip when the frame is compressed
- * (byte 2 == 1, decompressed by the payload readers — Phase F);
- * *payload_len EXCLUDES the header. */
-static int kdb_hdr_parse(const uint8_t in[KDB_HDR_LEN], uint8_t* msgtype,
-                         int* swap, uint8_t* zip, uint32_t* payload_len) {
-    if (in[0] != 0x00 && in[0] != 0x01) return -1;
-    *swap = (in[0] == 0x00);
-    if (in[1] > 2) return -1;
-    *msgtype = in[1];
-    if (in[2] > 0x01) return -1;
-    *zip = in[2];
-    if (in[3] != 0x00) return -1;              /* reserved byte must be zero */
-    uint32_t n = *swap
-        ? ((uint32_t)in[4] << 24) | ((uint32_t)in[5] << 16) | ((uint32_t)in[6] << 8) | in[7]
-        : ((uint32_t)in[7] << 24) | ((uint32_t)in[6] << 16) | ((uint32_t)in[5] << 8) | in[4];
-    if (n < KDB_HDR_LEN + 1 || n > Q_WIRE_MSG_MAX) return -1;
-    *payload_len = n - KDB_HDR_LEN;
-    return 0;
+/* The agreed capability is the lower of the two sides (basics/ipc.md:358-373); reserved 4 is taken as 3. */
+static uint8_t cap_agree(uint8_t theirs) {
+    uint8_t c = theirs < KDB_CAPABILITY ? theirs : KDB_CAPABILITY;
+    return c == 4 ? 3 : c;
 }
+#define IPC_LINK (-2)                        /* listener_id of a link ray_ipc_serve_link adopted */
 
 /* Constant-time comparison — prevents timing side-channel on password. */
 static bool ct_eq(const void* a, const void* b, size_t len) {
@@ -547,21 +532,21 @@ static int conn_queue_frame(ray_selector_t* sel, ray_t* frame, bool zip_ok)
     return rc;
 }
 
-/* Serialize + queue one kdb frame: 0, or -1 when the value has no wire form or no memory. */
-static int conn_queue_msg(ray_selector_t* sel, ray_t* msg, uint8_t msgtype, bool zip_ok)
+/* Serialize + queue one kdb frame of at most max bytes: NULL, or the owned error ('limit, 'nyi, 'oom). */
+static ray_t* conn_queue_msg(ray_selector_t* sel, ray_t* msg, uint8_t msgtype, bool zip_ok, uint64_t max)
 {
-    ray_t* frame = q_wire_serialize(msg, msgtype);
-    if (!frame) return -1;
-    if (RAY_IS_ERR(frame)) { ray_error_free(frame); return -1; }
-    return conn_queue_frame(sel, frame, zip_ok);
+    ray_t* frame = q_wire_serialize_max(msg, msgtype, max);
+    if (!frame) return q_err(QE_OOM);
+    if (RAY_IS_ERR(frame)) return frame;
+    return conn_queue_frame(sel, frame, zip_ok) < 0 ? q_err(QE_OOM) : NULL;
 }
 
 /* The RESP frame for a result.  One q_wire cannot express must never leave
  * the client waiting forever (issue #285): substitute the serialization
  * error itself — errors always wire as -128h + code.  Owned, or NULL. */
-static ray_t* resp_frame(ray_t* result)
+static ray_t* resp_frame(ray_t* result, uint64_t max)
 {
-    ray_t* frame = q_wire_serialize(result, RAY_IPC_MSG_RESP);
+    ray_t* frame = q_wire_serialize_max(result, RAY_IPC_MSG_RESP, max);
     if (frame && RAY_IS_ERR(frame)) {
         ray_t* sub = frame;                 /* the 'nyi/'type explains why */
         frame = q_wire_serialize(sub, RAY_IPC_MSG_RESP);
@@ -573,9 +558,9 @@ static ray_t* resp_frame(ray_t* result)
 
 /* A reply waits behind the asyncs already queued on its handle, and the queue is written as far as the socket
  * takes it now that the request is complete.  May close the connection (a failed write). */
-static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result, bool zip_ok)
+static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result, bool zip_ok, uint64_t max)
 {
-    ray_t* frame = resp_frame(result);
+    ray_t* frame = resp_frame(result, max);
     /* out of memory: the caller sees a close, not a wait for ever */
     if (!frame || conn_queue_frame(sel, frame, zip_ok) < 0) ray_poll_deregister(poll, sel->id);
     else                                                    ray_poll_tx_drain(poll, sel);
@@ -661,9 +646,9 @@ typedef struct {
     uint8_t          msgtype;      /* current frame's msgtype */
     uint8_t          swap;         /* current frame is big-endian */
     uint8_t          zip;          /* current frame is compressed */
-    bool             peer_zip;     /* peer negotiated compression (cap >= 1) */
+    uint8_t          cap;          /* agreed capability */
     bool             local;        /* peer is this host (ray_sock_is_local) */
-    uint32_t         plen;         /* current frame's payload length */
+    uint64_t         plen;         /* current frame's payload length */
     uint8_t          hs[KDB_HS_MAX];  /* handshake creds accumulator */
     uint16_t         hs_len;
     int64_t          listener_id;  /* id of the listener selector; -1 = outbound, IPC_LINK = an adopted inbound link */
@@ -723,7 +708,12 @@ typedef struct {
 /* kdb's emit-compression gate for a connection: the peer negotiated
  * compression AND the peer is not this host (basics/ipc.md:380-387). */
 static inline bool conn_zip_ok(const ray_ipc_conn_data_t* cd) {
-    return cd->peer_zip && !cd->local;
+    return cd->cap >= 1 && !cd->local;
+}
+
+/* The largest frame either direction of this connection carries. */
+static inline uint64_t conn_frame_max(const ray_ipc_conn_data_t* cd) {
+    return cd->cap >= 5 ? Q_WIRE_MSG_MAX5 : Q_WIRE_MSG_MAX;
 }
 
 /* The handshake userid, interned on FIRST ask only — an unconsulted
@@ -1045,9 +1035,8 @@ static ray_t* ipc_read_handshake(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
     }
 
-    uint8_t common = cap < KDB_CAPABILITY ? cap : KDB_CAPABILITY;
-    ray_sock_send(fd, &common, 1);
-    cd->peer_zip = (common >= 1);
+    cd->cap = cap_agree(cap);
+    ray_sock_send(fd, &cd->cap, 1);
 
     cd->phase = RAY_IPC_PHASE_HEADER;
     sel->rx.read_fn = ipc_read_header;
@@ -1065,20 +1054,20 @@ static ray_t* ipc_read_header(ray_poll_t* poll, ray_selector_t* sel)
         return NULL;
 
     ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
-    uint8_t msgtype; int swap; uint8_t zip; uint32_t plen;
-    if (kdb_hdr_parse(sel->rx.buf->data, &msgtype, &swap, &zip, &plen) != 0) {
+    q_wire_hdr_t h;
+    if (q_wire_hdr_read(sel->rx.buf->data, conn_frame_max(cd), &h) || h.msgtype > 2) {
         ray_poll_deregister(poll, sel->id);
         return NULL;
     }
-    cd->msgtype = msgtype;
-    cd->swap    = (uint8_t)swap;
-    cd->zip     = zip;
-    cd->plen    = plen;
+    cd->msgtype = h.msgtype;
+    cd->swap    = (uint8_t)h.frame_be;
+    cd->zip     = h.zip;
+    cd->plen    = h.total - KDB_HDR_LEN;
 
     cd->phase = RAY_IPC_PHASE_PAYLOAD;
     sel->rx.read_fn = ipc_read_payload;
-    ray_poll_rx_request(poll, sel, (int64_t)plen);
-
+    /* a frame we cannot hold closes the connection now, rather than leaving it parked with no buffer */
+    if (!ray_poll_rx_request(poll, sel, (int64_t)cd->plen)) ray_poll_deregister(poll, sel->id);
     return NULL;
 }
 
@@ -1099,7 +1088,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     uint8_t  msgtype = cd->msgtype;
     int      swap    = cd->swap;
     uint8_t  zip     = cd->zip;
-    uint32_t plen    = cd->plen;
+    size_t   plen    = (size_t)cd->plen;
     ray_poll_buf_t*  payload = sel->rx.buf;
     int64_t          id      = sel->id;
     sel->rx.buf = NULL;
@@ -1121,7 +1110,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             ray_poll_rx_release(poll, payload);
             payload = NULL;
             pdata = (uint8_t*)ray_data(uz);
-            plen  = (uint32_t)uz->len;
+            plen  = (size_t)uz->len;
         }
     }
 
@@ -1211,7 +1200,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             cur = ray_poll_get(poll, id);
             if (cur && cur->data == (void*)cd) {
                 ray_t* e = ray_error("badmsg", NULL);
-                queue_response(poll, cur, e, conn_zip_ok(cd));
+                queue_response(poll, cur, e, conn_zip_ok(cd), conn_frame_max(cd));
                 ray_error_free(e);
             }
         }
@@ -1228,7 +1217,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * out inside the request. */
     if (msgtype == RAY_IPC_MSG_SYNC && live) {
         if (cd->defer_seq != seq)
-            queue_response(poll, cur, result, conn_zip_ok(cd));
+            queue_response(poll, cur, result, conn_zip_ok(cd), conn_frame_max(cd));
         else if (cd->defer_replied)
             cd->defer_seq = 0;
     }
@@ -1556,9 +1545,7 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
      * min(client, server), so it can never exceed what we offered.  A byte
      * above KDB_CAPABILITY means the peer is not speaking our protocol (or a
      * non-kdb service that accepted the TCP connection): refuse rather than
-     * register a live handle that would hang on the first request.  We still
-     * do not otherwise ACT on the level (no >2GB frames / no compression yet
-     * — Phase F), so any value in [0, KDB_CAPABILITY] is accepted. */
+     * register a live handle that would hang on the first request. */
     if (common > KDB_CAPABILITY) {
         ray_sock_close(fd);
         errno = EPROTO;
@@ -1577,7 +1564,7 @@ int64_t ray_ipc_adopt_client(ray_sock_t fd, const char* user, const char* passwo
     cd->open_ns     = q_dotz_now_ns(0);
     cd->restricted  = poll->restricted; /* -u narrows pushed evals too */
     cd->blocked     = poll->blocked;
-    cd->peer_zip    = (common >= 1);    /* negotiated compression eligibility */
+    cd->cap         = cap_agree(common);
     cd->local       = ray_sock_is_local(fd);   /* emit-zip gate */
     cd->user_sym    = -1;
     conn_stamp_peer(cd, fd);
@@ -1793,11 +1780,9 @@ static ray_t* sync_send(int64_t handle, ray_t* msg)
         return ray_error("io", "nested sync send on busy handle");
     }
 
-    if (conn_queue_msg(sel, msg, RAY_IPC_MSG_SYNC, conn_zip_ok(cd)) < 0) {
-        if (owned) ray_release(msg);
-        return ray_error("io", "ipc send failed");
-    }
+    ray_t* err = conn_queue_msg(sel, msg, RAY_IPC_MSG_SYNC, conn_zip_ok(cd), conn_frame_max(cd));
     if (owned) ray_release(msg);
+    if (err) return err;
 
     return sync_wait(poll, sel, false);
 }
@@ -1872,10 +1857,14 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg)
     ray_err_t rc;
     if (sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS)
         rc = q_ws_send((q_ws_conn_t*)((ray_ipc_conn_data_t*)sel->data)->ws, (ray_sock_t)sel->fd, msg);
-    else
-        rc = (!sel || conn_queue_msg(sel, msg, RAY_IPC_MSG_ASYNC,
-                                     conn_zip_ok((ray_ipc_conn_data_t*)sel->data)) < 0)
-             ? RAY_ERR_IO : RAY_OK;
+    else if (!sel)
+        rc = RAY_ERR_IO;
+    else {
+        ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        ray_t* err = conn_queue_msg(sel, msg, RAY_IPC_MSG_ASYNC, conn_zip_ok(cd), conn_frame_max(cd));
+        rc = err ? ray_err_from_obj(err) : RAY_OK;
+        if (err) ray_error_free(err);
+    }
     if (owned) ray_release(msg);
     return rc;
 }
@@ -1901,13 +1890,16 @@ ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg)
     }
     ray_err_t rc = RAY_OK;
     bool kdb = false;
+    uint64_t max = Q_WIRE_MSG_MAX5;     /* the smallest kdb recipient's: the one frame must fit them all */
     for (int64_t i = 0; i < n && rc == RAY_OK; i++) {
         ray_selector_t* sel = conn_resolve(NULL, handles[i]);
-        bool ws = sel && ((ray_ipc_conn_data_t*)sel->data)->phase == RAY_IPC_PHASE_WS;
+        ray_ipc_conn_data_t* cd = sel ? (ray_ipc_conn_data_t*)sel->data : NULL;
+        bool ws = cd && cd->phase == RAY_IPC_PHASE_WS;
         rc = !sel ? RAY_ERR_TYPE : ws ? q_ws_check(msg) : RAY_OK;
         kdb |= !ws;
+        if (cd && !ws && conn_frame_max(cd) < max) max = conn_frame_max(cd);
     }
-    ray_t* frame = (rc == RAY_OK && kdb) ? q_wire_serialize(msg, RAY_IPC_MSG_ASYNC) : NULL;
+    ray_t* frame = (rc == RAY_OK && kdb) ? q_wire_serialize_max(msg, RAY_IPC_MSG_ASYNC, max) : NULL;
     if (rc == RAY_OK && kdb && !frame) rc = RAY_ERR_OOM;
     if (frame && RAY_IS_ERR(frame)) {
         rc = ray_err_from_obj(frame);
@@ -1978,7 +1970,7 @@ ray_err_t ray_ipc_send_deferred(int64_t handle, ray_t* msg)
         owned = true;
     }
     cd->defer_replied = true;   /* the frame clears defer_seq at its end; a stale one yields to the next defer */
-    queue_response(poll, sel, msg, conn_zip_ok(cd));
+    queue_response(poll, sel, msg, conn_zip_ok(cd), conn_frame_max(cd));
     if (owned) ray_release(msg);
     return RAY_OK;
 }
