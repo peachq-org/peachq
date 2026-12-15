@@ -234,9 +234,9 @@ $(BUILD_DIR)/src/qlang/%.win.o: WIN_CFLAGS += -Wmissing-prototypes
 # -O2, and its default model there refuses the runtime alias check the lanes need.  A flag, not a pragma:
 # `#pragma GCC optimize` drops -fno-signed-zeros, and the lanes must fold as the kernels do.
 # Clang vectorizes at -O2 already and rejects the cost-model flag.
-VEC_CFLAGS = $(if $(shell $(CC) -dM -E -x c /dev/null 2>/dev/null | grep __clang__),,-ftree-vectorize -fvect-cost-model=dynamic)
-$(BUILD_DIR)/src/qlang/ops/q_vecop.o $(BUILD_DIR)/src/ops/agg_reduce.o $(BUILD_DIR)/src/qlang/ops/q_dollar.o: CFLAGS += $(VEC_CFLAGS)
-$(BUILD_DIR)/src/qlang/ops/q_vecop.win.o $(BUILD_DIR)/src/ops/agg_reduce.win.o $(BUILD_DIR)/src/qlang/ops/q_dollar.win.o: WIN_CFLAGS += -ftree-vectorize -fvect-cost-model=dynamic
+vec_cflags = $(if $(shell $(1) -dM -E -x c /dev/null 2>/dev/null | grep __clang__),,-ftree-vectorize -fvect-cost-model=dynamic)
+$(BUILD_DIR)/src/qlang/ops/q_vecop.o $(BUILD_DIR)/src/ops/agg_reduce.o $(BUILD_DIR)/src/qlang/ops/q_dollar.o: CFLAGS += $(call vec_cflags,$(CC))
+$(BUILD_DIR)/src/qlang/ops/q_vecop.win.o $(BUILD_DIR)/src/ops/agg_reduce.win.o $(BUILD_DIR)/src/qlang/ops/q_dollar.win.o: WIN_CFLAGS += $(call vec_cflags,$(WIN_CC))
 # Without -fsigned-zeros the vectoriser drops a float fold's leading 0+, so a sum of -0f items answered -0f or 0f by its length.
 $(BUILD_DIR)/src/ops/agg_reduce.o: CFLAGS += -fsigned-zeros
 $(BUILD_DIR)/src/ops/agg_reduce.win.o: WIN_CFLAGS += -fsigned-zeros
@@ -328,7 +328,11 @@ RAY_WIN_JOBS  ?= 4
 WIN_OPT = -O2 -march=$(RAY_WIN_MARCH) -funroll-loops -fomit-frame-pointer \
   -fno-math-errno $(FP_CONTRACT) -fno-signed-zeros \
   -fno-trapping-math
-WIN_CROSS  ?= x86_64-w64-mingw32-
+# llvm-mingw, not mingw-gcc: gcc's emulated TLS made every thread-local read a call (Deiyth, 3.2x on do[]).
+# Unpack github.com/mstorsjo/llvm-mingw release 20261202, llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz, to
+# LLVM_MINGW; WIN_CROSS=x86_64-w64-mingw32- still builds with mingw-gcc.
+LLVM_MINGW ?= $(HOME)/opt/llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64
+WIN_CROSS  ?= $(LLVM_MINGW)/bin/x86_64-w64-mingw32-
 WIN_CC      = $(WIN_CROSS)gcc
 # The POSIX-threads flavour where the distro ships both: RE2 needs std::mutex
 # and std::once_flag, which mingw's win32-threads libstdc++ does not define.
@@ -425,8 +429,11 @@ q.exe: $(WIN_LIB_OBJ) $(WIN_Q_MAIN_OBJ) $(WIN_MANIFEST_RES) $(WIN_RE2_LIB) $(WIN
 
 # Recursive so the -j lands on the object rules even when the outer make is
 # serial (win-smoke and the bare `make win` both go through here).
-win:
+win: win-toolchain
 	+@$(MAKE) --no-print-directory -j$(RAY_WIN_JOBS) q.exe $(WIN_KAPI_FIXTURE)
+
+win-toolchain:
+	@command -v $(WIN_CROSS)gcc >/dev/null || { echo "make win: no $(WIN_CROSS)gcc; see LLVM_MINGW in Makefile" >&2; exit 1; }
 
 clean::
 	-rm -rf $(BUILD_DIR)
@@ -435,7 +442,7 @@ clean::
 version:
 	@echo $(RAY_VERSION)
 
-.PHONY: all clean version
+.PHONY: all clean version win-toolchain
 
 # The development tree adds tests, gates, benches and the release tooling. It is
 # NOT shipped, so -include silently skips it in the public tree — which is how the
