@@ -148,6 +148,7 @@ typedef struct q_wire_wbuf {
     bool     measure;  /* measure mode: len counts the bytes, none are written */
     bool     disk;     /* a table image bound for disk: a 20h vector keeps its domain (IPC sends its values) */
     uint64_t max;      /* nonzero: growing past it fails 'limit before allocating */
+    ray_t*   root;     /* borrowed, nonzero: the message after the header, measured once if its frame grows large */
 } q_wire_wbuf_t;
 
 /* Append x's payload bytes (no message header).  0 on success; -1 on

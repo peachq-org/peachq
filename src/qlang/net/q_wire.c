@@ -37,11 +37,40 @@ static int wbuf_fail(q_wire_wbuf_t* b, ray_t* err) {
     return -1;
 }
 
+/* A frame outgrowing a 64 MB block (the most it holds past its header) is measured once and written into one block of
+ * its exact length: growing it by copies would hold up to twice the frame. */
+#define Q_WIRE_MEASURE_PAST (((size_t)64 << 20) - sizeof(ray_t))
+
+/* x's frame length, header included, or the owned error the writer would meet first ('limit past max). */
+static ray_t* wire_frame_len(ray_t* x, uint64_t max, uint64_t* len) {
+    q_wire_wbuf_t m = { .measure = 1, .len = Q_WIRE_HDR_LEN, .max = max };
+    int depth = g_wire_depth;
+    g_wire_depth = 0;   /* a writer mid-frame measures from the root, however deep it is */
+    int rc = q_wire_write_obj(&m, x);
+    g_wire_depth = depth;
+    *len = m.len;
+    return rc ? q_wire_wbuf_take_err(&m) : NULL;
+}
+
+/* Out of line: the measure's locals would otherwise give every small append a larger frame. */
+static __attribute__((noinline)) int wbuf_size_to_root(q_wire_wbuf_t* b) {
+    uint64_t len;
+    ray_t* err = wire_frame_len(b->root, b->max, &len);
+    b->root = NULL;
+    if (err) return wbuf_fail(b, err);
+    b->max = len;
+    return 0;
+}
+
 static int wbuf_reserve(q_wire_wbuf_t* b, size_t need) {
     if (need <= b->cap - b->len) return 0;
     if (need > SIZE_MAX - b->len) return wbuf_fail(b, q_err(QE_WSFULL));
-    if (b->max && b->len + need > b->max) return wbuf_fail(b, q_err(QE_LIMIT));
     size_t cap = b->len + need;
+    if (b->root && cap > Q_WIRE_MEASURE_PAST) {
+        if (wbuf_size_to_root(b)) return -1;
+        cap = b->max > b->len + need ? b->max : b->len + need;   /* recomputed: nothing held across the call */
+    }
+    if (b->max && cap > b->max) return wbuf_fail(b, q_err(QE_LIMIT));
     uint8_t* p = (uint8_t*)ray_realloc_raw(b->p, cap);
     if (!p) return wbuf_fail(b, q_err(QE_WSFULL));
     b->p = p;
@@ -66,7 +95,11 @@ void q_wire_wbuf_free(q_wire_wbuf_t* b) {
  * stays append-only — an emitter that reserved space and back-patched it would
  * measure right and serialize wrong. */
 static int w_raw(q_wire_wbuf_t* b, const void* src, size_t n) {
-    if (b->measure) { b->len += n; return 0; }
+    if (b->measure) {
+        if (b->max && n > b->max - b->len) return wbuf_fail(b, q_err(QE_LIMIT));
+        b->len += n;
+        return 0;
+    }
     if (wbuf_reserve(b, n)) return -1;
     memcpy(b->p + b->len, src, n);
     b->len += n;
@@ -565,7 +598,7 @@ ray_t* q_wire_serialize(ray_t* x, uint8_t msgtype) { return q_wire_serialize_max
 ray_t* q_wire_serialize_max(ray_t* x, uint8_t msgtype, uint64_t max) {
     ray_retain(x);
     x = q_eval_apply_concrete(x);              /* IPC boundary seam: no lazy on the wire */
-    q_wire_wbuf_t b = { .max = max };
+    q_wire_wbuf_t b = { .max = max, .root = x };
     /* 8-byte header placeholder: endian=LE, msgtype, uncompressed, pad, len */
     uint8_t hdr[8] = { 0x01, msgtype, 0x00, 0x00, 0, 0, 0, 0 };
     if (w_raw(&b, hdr, 8) || q_wire_write_obj(&b, x)) {
@@ -575,7 +608,7 @@ ray_t* q_wire_serialize_max(ray_t* x, uint8_t msgtype, uint64_t max) {
         return e;
     }
     ray_release(x);
-    if (b.len > max) {
+    if (b.len > max || (!b.root && b.len != b.max)) {   /* or the writer disagreed with its measure */
         q_wire_wbuf_free(&b);
         return q_err(QE_LIMIT);
     }
@@ -586,17 +619,10 @@ ray_t* q_wire_serialize_max(ray_t* x, uint8_t msgtype, uint64_t max) {
 ray_t* q_wire_serialize_len(ray_t* x) {
     ray_retain(x);
     x = q_eval_apply_concrete(x);
-    q_wire_wbuf_t b = { .measure = 1, .len = 8 };   /* 8 = the header q_wire_serialize emits */
-    int rc = q_wire_write_obj(&b, x);
+    uint64_t len;
+    ray_t* err = wire_frame_len(x, Q_WIRE_MSG_MAX5, &len);
     ray_release(x);
-    if (rc) {
-        ray_t* e = q_wire_wbuf_take_err(&b);
-        q_wire_wbuf_free(&b);
-        return e;
-    }
-    size_t len = b.len;
-    q_wire_wbuf_free(&b);
-    return len > Q_WIRE_MSG_MAX5 ? q_err(QE_LIMIT) : ray_i64((int64_t)len);
+    return err ? err : ray_i64((int64_t)len);
 }
 
 /* ==========================================================================
