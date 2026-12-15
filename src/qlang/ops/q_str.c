@@ -607,14 +607,16 @@ static ray_t* sym_domain_item(ray_t* x, int64_t i) {
     return v;
 }
 
-#define SYM_DOMAIN_SPARSE 4     /* an enumeration this many times smaller than its domain decays instead */
+#define SYM_DOMAIN_SPARSE 4     /* a domain wider than this many times the items is sparse: an enumeration decays */
 #define SYM_DOMAIN_MIN 64       /* fewer items than this take the item walk */
 
-/* Does the walk keep the table, `distinct` ids met in the first `walked` of n items?  Not once its first 1024 items
- * repeat no id, nor while more than nine-tenths distinct a sixteenth of the way through. */
-static int sym_domain_repeats(int64_t distinct, int64_t walked, int64_t n) {
+/* Does the walk keep the table, `answers` holding one item per id met in the first `walked` of n items?  Not once
+ * its first 1024 items repeat no id, nor while more than nine-tenths distinct a sixteenth of the way through. */
+static inline int sym_domain_repeats(ray_t* answers, int64_t walked, int64_t n) {
+    if (walked != 1024 && walked != n / 16) return 1;
+    int64_t distinct = q_count(answers);
     if (walked == 1024) return distinct < walked;
-    return walked != n / 16 || walked < 1024 || distinct * 10 <= walked * 9;
+    return walked < 1024 || distinct * 10 <= walked * 9;
 }
 
 ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx) {
@@ -626,10 +628,12 @@ ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* 
         ray_t* dom = NULL;
         if (q_enum_domain_kind(q_enum_domain(x), &dom) != Q_EDOM_SYMLIST) return NULL;
         dn = q_count(dom);
-        if (dn / SYM_DOMAIN_SPARSE > n) return NULL;
-    }
-    /* the ordinal of each id met: an enumeration's positions index `pos`, every one outside the domain sharing the
-     * slot past its end (they all resolve to the null symbol); a symbol's id goes through the map */
+    } else dn = ray_sym_domain_count(ray_sym_vec_domain(x));
+    bool dense = dn <= SYM_DOMAIN_SPARSE * n;
+    if (en && !dense) return NULL;
+    /* the ordinal of each id met: a dense domain's ids index `pos`, an enumeration's positions outside its domain
+     * sharing the slot past its end (they all resolve to the null symbol); a sparse symbol domain's go through the
+     * map */
     q_symmap_t seen = { 0 };
     int32_t* pos = NULL;
     ray_t* ans = ray_list_new(0);
@@ -637,33 +641,34 @@ ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* 
     ray_t* ix = ray_vec_new(RAY_I64, n);
     if (RAY_IS_ERR(ix)) { ray_release(ans); return ix; }
     ray_t* out = NULL;
-    int ok = en ? (pos = (int32_t*)malloc(((size_t)dn + 1) * sizeof *pos)) != NULL : q_symmap_init(&seen, 64);
+    int ok = dense ? (pos = (int32_t*)malloc(((size_t)dn + 1) * sizeof *pos)) != NULL : q_symmap_init(&seen, 64);
     if (pos) memset(pos, 0xff, ((size_t)dn + 1) * sizeof *pos);
     const void* cells = ray_data(x);
-    int64_t prev = 0, at = -1;
+    int64_t prev = 0, at = -1, *slot = NULL, *ord = (int64_t*)ray_data(ix);
     for (int64_t i = 0; ok && i < n; i++) {
-        if (!sym_domain_repeats(q_count(ans), i, n)) { ok = 0; break; }
+        if (!sym_domain_repeats(ans, i, n)) { ok = 0; break; }
         int64_t id = en ? ((const int64_t*)cells)[i] : ray_read_sym(cells, i, RAY_SYM, x->attrs);
         if (en && (uint64_t)id >= (uint64_t)dn) id = dn;
-        if (at < 0 || id != prev) {
-            int64_t* s = en ? NULL : q_symmap_put(&seen, id);
-            if (!en && !s) { ok = 0; break; }
-            at = en ? pos[id] : *s;
-            if (at < 0) {
-                ray_t* e = sym_domain_item(x, i);
-                ray_t* r = !e || RAY_IS_ERR(e) ? e : one(e, ctx);
-                if (e && !RAY_IS_ERR(e)) ray_release(e);
-                if (!r || RAY_IS_ERR(r)) { out = r; ok = 0; break; }
-                at = q_count(ans);
-                if (en) pos[id] = (int32_t)at; else *s = at;
-                ray_t* grown = ray_list_append(ans, r);
-                ray_release(r);
-                if (RAY_IS_ERR(grown)) { out = grown; ok = 0; break; }
-                ans = grown;
-            }
-            prev = id;
+        /* a dense read beats the map's run shortcut, whose branch mispredicts on unsorted ids */
+        if (pos) at = pos[id];
+        else if (at < 0 || id != prev) {
+            if (!(slot = q_symmap_put(&seen, id))) { ok = 0; break; }
+            at = *slot;
         }
-        ((int64_t*)ray_data(ix))[i] = at;
+        prev = id;
+        if (at < 0) {
+            ray_t* e = sym_domain_item(x, i);
+            ray_t* r = !e || RAY_IS_ERR(e) ? e : one(e, ctx);
+            if (e && !RAY_IS_ERR(e)) ray_release(e);
+            if (!r || RAY_IS_ERR(r)) { out = r; ok = 0; break; }
+            at = q_count(ans);
+            if (pos) pos[id] = (int32_t)at; else *slot = at;
+            ray_t* grown = ray_list_append(ans, r);
+            ray_release(r);
+            if (RAY_IS_ERR(grown)) { out = grown; ok = 0; break; }
+            ans = grown;
+        }
+        ord[i] = at;
     }
     if (ok) {
         ix->len = n;

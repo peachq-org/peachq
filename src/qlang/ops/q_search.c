@@ -86,8 +86,10 @@ static int seq_has_item(ray_t* y, ray_t* v) {
 }
 
 /* "Find is implicit in in" (ref/find.md:118): the flag is `(y?x) < count y`, so in inherits Find's type law, enum
- * meeting, attribute indexes and speed. */
+ * meeting and attribute indexes.  Two symbol vectors, y unattributed, are the base membership kernel's: a symbol is
+ * its id, so it answers each item without Find's positions (an empty x it would answer `()`). */
 static ray_t* in_find(ray_t* x, ray_t* y) {
+    if (x->type == RAY_SYM && y->type == RAY_SYM && !q_attr_letter(y) && q_count(x) > 0) return ray_in_fn(x, y);
     ray_t* i = q_search_find(y, x);
     if (!i || RAY_IS_ERR(i)) return i ? i : q_err(QE_TYPE);
     ray_t* n = ray_i64(q_count(y));
