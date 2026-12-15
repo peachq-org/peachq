@@ -16,6 +16,7 @@
 #include "qlang/q_prim.h"         /* q_str_charv_of_str, q_str_text_bytes — its strings */
 #include "qlang/parse/q_parse.h"
 #include "qlang/q_ctx.h"
+#include "qlang/io/q_splay.h"   /* q_splay_caller_error — storage implementation boundary */
 #include "qlang/q_comment.h"   /* q_comment_origin — a load line's file + line */
 #include "qlang/q_console.h"
 #include "qlang/q_env.h"
@@ -32,7 +33,7 @@
 #define DBG_KEEP_ERR 4   /* _end token bit: this statement leaves with its own payload */
 #define DBG_TRAP_SHIFT 3 /* _end token bits from here: the trap depth the level beneath had */
 
-static _Thread_local ray_t* g_live[DBG_LIVE_MAX];  /* borrowed lambda values, or a `value`d text's charv */
+static _Thread_local ray_t* g_live[DBG_LIVE_MAX];  /* borrowed lambdas, texts, views and native traps */
 static _Thread_local ray_t* g_live_pos[DBG_LIVE_MAX];  /* a text frame's caret table (borrowed), NULL for a lambda */
 static _Thread_local int32_t g_live_env[DBG_LIVE_MAX];  /* their q_env frames */
 static _Thread_local const ray_t* g_live_call[DBG_LIVE_MAX];  /* the caller's node in flight at the push */
@@ -42,9 +43,10 @@ static _Thread_local int    g_frame_base;          /* the first live frame a sna
 static _Thread_local int    g_level_base;          /* the first statement level .Q.Ll reports (the runner's are beneath) */
 static _Thread_local int    g_frame_num;           /* the number its statement frame shows: 0, or a q)) line's */
 static _Thread_local int    g_cursor;              /* navigated frame, 0 = [0] */
-/* a `'err` typed at q)) leaves the frames from cut_depth up unobserved: kdb destroys that frame (debug.md §Signal) */
+/* Skip frames from cut_depth up when a debug re-signal destroys its frame (debug.md §Signal)
+ * or an implementation error unwinds to its caller. Only the latter can omit the top-level OS trace. */
 static _Thread_local const ray_t* g_cut_err;
-static _Thread_local int    g_cut_depth;
+static _Thread_local int    g_cut_depth, g_cut_impl;
 
 /* file/line: the loading script's, for a load line; 0 for console input (a q))
  * line typed into a suspended load included), so its lambdas and frame stay bare.
@@ -88,6 +90,7 @@ typedef struct {
     int    reported;
     ray_t* saved;                  /* `'(msg;bt)`: the retained frame records that replace frames sig and up */
     int    sig, own;                /* own: bt holds the signalling frame itself (.Q.Ll here): its numbers stand */
+    int    os_only;                /* a top-level missing partition reports the OS line alone */
     int    skip;                   /* live frames between the statement and the stored innermost DBG_SNAP_MAX */
     ray_t* ptext;                  /* a failed parse: its retained text and die offset, frames above the live ones */
     int64_t poff;
@@ -138,6 +141,7 @@ ray_t* q_dbg_frame_top(void) {
 }
 
 static int is_text(const ray_t* v) { return v->type == RAY_CHARV; }
+static int is_trap(const ray_t* v) { return v->type == RAY_VARY; }   /* only .Q.trp and .Q.trpd push native frames */
 static int is_view(const ray_t* v) { return v->type == RAY_LIST; }   /* a view recalculation: (text;pos;file;line) */
 static ray_t* live_lam(int i);
 
@@ -226,7 +230,7 @@ static int outer_live(void);
 ray_t* q_dbg_self(void) {
     int i = g_sus && g_live_depth == g_frame_base ? (g_out ? outer_live() : g_cursor) : g_live_depth;
     int floor = g_sus && !g_out ? g_sus->base : 0;
-    while (i > floor && (is_text(live_lam(i)) || is_view(live_lam(i)))) i--;
+    while (i > floor && q_eval_apply_carrier_kind(live_lam(i)) != Q_EVAL_CAR_LAMBDA) i--;
     if (i <= floor) return NULL;
     ray_t* lam = live_lam(i);
     ray_retain(lam);
@@ -279,8 +283,8 @@ int q_dbg_statement_pos(ray_t* pos) {
 void q_dbg_statement_startup(void) { if (g_depth > 0) g_stmt.hidden = 1; }
 
 int q_dbg_statement_begin(const char* src, size_t n, int console) {
-    int load_line = console < 0;
-    if (load_line) console = g_console_stmt ? 2 : 0;   /* load line: inherit */
+    int load_line = console == Q_DBG_LOAD;
+    if (load_line) console = g_console_stmt ? Q_DBG_INTERACTIVE_LOAD : Q_DBG_PASSIVE;   /* load line: inherit */
     int d = g_depth;
     int top = d > 0 ? frame_number(&g_stmt, g_frame_num, g_live_depth, g_frame_base) : 0;   /* beneath's top frame */
     if (d > 0 && d < DBG_NEST_MAX) g_holds[d] = q_dbg_hold();   /* the level beneath, before g_stmt moves */
@@ -418,7 +422,7 @@ static ray_t* lam_name(ray_t* lam) {
     return out;
 }
 
-/* the fields of a lambda, a `value`d text (charv) or — lam NULL — the statement; a file-less frame's line is 0 */
+/* A lambda, evaluated text, view, native trap or (lam NULL) statement. A file-less frame's line is 0. */
 static void fields_of(dbg_frame_t* f, ray_t* lam, const dbg_stmt_t* stmt, int64_t off) {
     memset(f, 0, sizeof *f);
     f->name = f->file = "";
@@ -430,6 +434,12 @@ static void fields_of(dbg_frame_t* f, ray_t* lam, const dbg_stmt_t* stmt, int64_
     if (lam && is_text(lam)) {
         f->text = (const char*)ray_data(lam);
         f->tn = (size_t)q_count(lam);
+        fs = 0;
+    } else if (lam && is_trap(lam)) {
+        f->name = (uintptr_t)lam->i64 == (uintptr_t)q_dbg_trpd_fn ? ".Q.trpd" : ".Q.trp";
+        f->nn = strlen(f->name);
+        f->tn = 0;
+        f->off = -1;
         fs = 0;
     } else if (lam && is_view(lam)) {
         ray_t* t = ray_list_get(lam, 0);
@@ -487,7 +497,8 @@ static char* frame_render(size_t* n, const dbg_frame_t* f, int64_t num, int mark
     memcpy(dst + k, src, le); k += le;
     if (paren) dst[k++] = ')';
     dst[k++] = '\n';
-    memset(dst + k, ' ', col); k += col;
+    /* Copy tab stops from the rendered line, including any prefix on the first line. */
+    for (size_t i = 0; i < col; i++) dst[k++] = dst[(ls ? plen + ls : 0) + i] == '\t' ? '\t' : ' ';
     if (off >= 0) dst[k++] = '^';
     dst[k++] = '\n';
     if (le < sn) { memcpy(dst + k, src + le + 1, sn - le - 1); k += sn - le - 1; dst[k++] = '\n'; }
@@ -545,12 +556,6 @@ static ray_t* rec_new(ray_t* code, const dbg_frame_t* f, int64_t num) {   /* cod
     push(&r, ray_i64(f->off));
     push(&r, ray_i64(num));
     return r;
-}
-
-/* a frame of no text: the C trap's own; its code is the global `global` names */
-static ray_t* rec_named(const char* name, const char* global, int64_t num) {
-    dbg_frame_t f = { .name = name, .file = "", .text = "", .nn = strlen(name), .off = -1 };
-    return rec_new(q_env_get(ray_sym_intern(global, strlen(global))), &f, num);
 }
 
 static ray_t* rec_live(ray_t* lam, const dbg_stmt_t* stmt, int64_t off, int64_t num) {   /* lam NULL = stmt's */
@@ -675,45 +680,29 @@ static void dbg_err_line(FILE* out, ray_t* err) {
 
 /* The snapshot as records, innermost first, numbered by position up from the statement's [num]: a failed parse's
  * text and `(.q.parse)` frames (debug.md §Trap); a re-signal's saved frames, which REPLACE the signalling frame and
- * stack on the live frames beneath it (SO 65303811); the live frames, with a trap's own frame (trap non-NULL) above
- * the `below` frames that called it (KDB-X safeRun); a bare statement has no frame [0]. */
-static ray_t* snap_records(const char* trap, int below) {
+ * stack on the live frames beneath it (SO 65303811); the live frames, including active traps. */
+static ray_t* snap_records(void) {
     int top = g_snap.depth, lo = stmt_bare(&snap_stmt);
     int64_t ns = g_snap.saved ? q_count(g_snap.saved) : 0;
-    if (g_snap.saved && g_snap.own) {   /* the saved list already is this stack: the trap goes beneath the frames it ran */
-        int64_t at = g_snap.num + below;
-        ray_t* l = ray_list_new(ns + 1);
-        int trapped = trap == NULL;
-        for (int64_t k = 0; k < ns; k++) {
-            ray_t* r = ray_list_get(g_snap.saved, k);
-            dbg_frame_t f;
-            int64_t n;
-            int above = rec_fields(r, &f, &n) && n > at;
-            if (!trapped && !above) { push(&l, rec_named(trap, trap, at + 1)); trapped = 1; }
-            if (above && !trapped) push(&l, rec_renum(r, n + 1));
-            else { ray_retain(r); push(&l, r); }
-        }
-        if (!trapped) push(&l, rec_named(trap, trap, at + 1));
-        return l;
+    if (g_snap.saved && g_snap.own) {   /* a re-signal of .Q.Ll already contains this stack */
+        ray_retain(g_snap.saved);
+        return g_snap.saved;
     }
     if (g_snap.saved && g_snap.sig - 1 < top) top = g_snap.sig - 1;
-    below -= g_snap.skip;                    /* a trap called beneath the dropped frames sits on the statement */
-    int sunk = below < lo && g_snap.skip;
-    if (below < lo) below = lo;
-    if (below > top) below = top;
-    int64_t total = (g_snap.ptext ? 1 : 0) + ns + (top >= lo ? top - lo + 1 : 0) + (trap != NULL);
+    int64_t total = (g_snap.ptext ? 1 : 0) + ns + (top >= lo ? top - lo + 1 : 0);
     int64_t num = g_snap.num + total - 1 + g_snap.skip;
-    ray_t* l = ray_list_new(total ? total : 1);
+    ray_t* l = ray_list_new(total + 1);
     if (g_snap.ptext) push(&l, rec_live(g_snap.ptext, &snap_stmt, g_snap.poff, num--));
     for (int64_t k = 0; k < ns; k++) push(&l, rec_renum(ray_list_get(g_snap.saved, k), num--));
-    int trapped = trap == NULL, skipped = 0;
-    for (int i = top; i >= lo; i--) {
-        if (i <= below && sunk && !skipped) { num -= g_snap.skip; skipped = 1; }
-        if (!trapped && i <= below) { push(&l, rec_named(trap, trap, num--)); trapped = 1; }
-        if (!i && !skipped) { num -= g_snap.skip; skipped = 1; }
-        push(&l, rec_live(i ? g_snap.lam[i - 1] : NULL, &snap_stmt, i ? g_snap.off[i - 1] : g_snap.stmt_off, num--));
-    }
-    if (!trapped) push(&l, rec_named(trap, trap, num--));
+    for (int i = top; i > 0; i--)
+        push(&l, rec_live(g_snap.lam[i - 1], &snap_stmt, g_snap.off[i - 1], num--));
+    /* The trap builds its trace before popping. Keep every still-active trap below
+     * the 64 retained frames at its original number, even through deep recursion. */
+    int hi = g_frame_base + g_snap.skip;
+    for (int i = hi < g_live_depth ? hi : g_live_depth; i > g_frame_base; i--)
+        if (is_trap(live_lam(i)))
+            push(&l, rec_live(live_lam(i), &snap_stmt, -1, frame_number(&snap_stmt, g_snap.num, i, g_frame_base)));
+    if (top >= lo && !lo) push(&l, rec_live(NULL, &snap_stmt, g_snap.stmt_off, g_snap.num));
     return l;
 }
 
@@ -754,10 +743,10 @@ char* q_dbg_trace(ray_t* err, int frames, size_t* len) {
     if (!buf) return NULL;
     *len = (size_t)snprintf(buf, (size_t)en + 3, "'%.*s\n", en, et);
     size_t n = 0;
-    if (!frames) return buf;
+    if (!frames || (g_snap.err == err && g_snap.os_only)) return buf;
     if (g_snap.err != err && err == g_resig.err) snap_take(err, NULL, NULL, 0);   /* a top-level `'(msg;bt)` */
     if (g_snap.err == err) {
-        ray_t* recs = snap_records(NULL, 0);
+        ray_t* recs = snap_records();
         recs_cat(&buf, len, recs);
         if (recs) ray_release(recs);
     } else if (!stmt_bare(&g_stmt)) {
@@ -832,7 +821,7 @@ static int32_t cursor_view(void) {
  * hands the error back to re-signal (it leaves carrying its OWN payload);
  * otherwise it is reported here and NULL comes back (stay suspended). */
 static ray_t* dbg_value_at(const char* src, int keep_err) {
-    int tok = q_dbg_statement_begin(src, strlen(src), 1);
+    int tok = q_dbg_statement_begin(src, strlen(src), Q_DBG_CONSOLE);
     int32_t prev = q_env_frame_view(cursor_view());
     FILE*   door = q_console_door(stdout);
     ray_t* pos = NULL;
@@ -849,8 +838,7 @@ static ray_t* dbg_value_at(const char* src, int keep_err) {
     if (RAY_IS_ERR(r) && !keep_err) {
         if (!q_dbg_reported(r)) {
             fflush(stdout);
-            dbg_err_line(stderr, r);
-            fflush(stderr);
+            q_dbg_print_trace(stderr, r, 1);
         }
         ray_error_free(r);
         r = NULL;
@@ -974,14 +962,16 @@ static ray_t* dbg_suspend(ray_t* err) {
     return out;
 }
 
-/* "inside a lambda": an apply frame above the prompt's, or a `value`d text (whose door floors the apply frames) run
- * above a lambda frame of the statement's own */
+/* A load floors the evaluator's apply depth even when issued from q)). The debugger's own
+ * statement base already excludes both suspended frames and the transcript runner. */
 static int dbg_in_lambda(void) {
-    if (q_eval_apply_frame_depth() > q_dbg_prompt_frames()) return 1;
     int i = g_live_depth;
     if (i > DBG_LIVE_MAX) return 0;
     while (i > g_frame_base && is_text(live_lam(i))) i--;
-    return i > g_frame_base && (i < g_live_depth || is_view(live_lam(i)));
+    /* A console handler evaluating the input itself still reports a top-level error in full.
+     * A lambda the input called, or an error in the handler's own code, can suspend. */
+    if (g_console_stmt == Q_DBG_INPUT_HANDLER && i == g_frame_base + 1 && i < g_live_depth) return 0;
+    return i > g_frame_base && !is_trap(live_lam(i));
 }
 
 /* Local errors ALWAYS suspend (debug.md — no toggle) except under .pq.timeoutRun, and a deadline's own 'stop never
@@ -999,6 +989,7 @@ static ray_t* dbg_replace(ray_t* r, ray_t* rep) {
         q_err_drop();
         q_dbg_snapshot_clear();
     } else {
+        g_cut_impl = 0;
         g_cut_err = rep;
         g_cut_depth = g_live_depth;
     }
@@ -1010,11 +1001,21 @@ static ray_t* dbg_observe(ray_t* r, ray_t* fv, ray_t** args, int64_t n) {
     if (!r || !RAY_IS_ERR(r) || q_err_is(r, QE_RETURN)) return r;
     if (q_env_secondary()) return r;           /* a secondary task's error is observed where peach returns it */
     if (g_snap.err == r) return r;             /* already seen deeper */
+    if (g_live_depth > g_frame_base && q_splay_caller_error(q_dbg_frame_top(), r)) {
+        g_cut_impl = 1;
+        g_cut_err = r;
+        g_cut_depth = g_live_depth;
+        while (g_cut_depth > g_frame_base + 1 && q_eval_apply_lambda_is_boot(live_lam(g_cut_depth - 1)))
+            g_cut_depth--;
+    }
+    int os_only = 0;
     if (r == g_cut_err) {
         if (g_live_depth >= g_cut_depth) return r;
+        os_only = g_cut_impl && q_err_is(r, QE_OS) && g_live_depth == g_frame_base && !g_stmt.file;
         g_cut_err = NULL;
     }
     snap_take(r, fv, args, n);
+    g_snap.os_only = os_only;
     if (!g_snap.saved && dbg_suspendable(r)) {   /* a re-signal's frames are not live: nothing to suspend in */
         ray_t* rep = dbg_suspend(r);
         if (rep) return dbg_replace(r, rep);
@@ -1051,11 +1052,11 @@ ray_t* q_dbg_lambda_filter(ray_t* r) { return dbg_observe(r, NULL, NULL, 0); }
 
 /* dbg_suspendable minus the lambda-frame requirement: the script statement IS
  * a frame (debug.md#context — "system commands, including \l, correspond to
- * individual debug stack frames").  Flag 2 keeps every non-load door out. */
+ * individual debug stack frames"). Only an interactive load can stop here. */
 ray_t* q_dbg_load_filter(ray_t* r) {
     if (!r || !RAY_IS_ERR(r) || q_err_is(r, QE_RETURN) || q_dbg_reported(r))
         return NULL;
-    if (!(g_reader && g_console_stmt == 2 && g_trap_depth == 0 && !q_eval_deadline_local() &&
+    if (!(g_reader && g_console_stmt == Q_DBG_INTERACTIVE_LOAD && g_trap_depth == 0 && !q_eval_deadline_local() &&
           !q_err_is(r, QE_STOP)))
         return NULL;
     if (g_snap.err != r) snap_take(r, NULL, NULL, 0);
@@ -1079,23 +1080,27 @@ void q_dbg_mark_reported(ray_t* e) {
 
 /* .Q.trp applies f to x; .Q.trpd (= -105!) is its dot form, spreading x as the argument list */
 static ray_t* dbg_trap(ray_t** args, int dot) {
-    int below = g_live_depth - g_frame_base;
+    /* The native binding is stable even if the public alias changes during the call. */
+    ray_t* trap = dot ? q_env_native_get(".Q.c.trpd", 9, 3) : q_env_native_get(".Q.c.trp", 8, 3);
+    if (trap) q_dbg_frame_push(trap);
     int64_t ctx = q_dbg_trap_enter();
     ray_t* r = dot ? q_eval_dot_wrap(args, 2) : q_eval_apply_concrete(q_eval_apply_value(args[0], &args[1], 1));
+    int caught = r && RAY_IS_ERR(r) && !q_err_is(r, QE_RETURN);
+    if (caught && g_snap.err != r) snap_take(r, NULL, NULL, 0);
+    ray_t* bt = caught ? snap_records() : NULL;
+    if (trap) q_dbg_frame_pop();
     q_dbg_trap_exit(ctx, r);
-    if (!r || !RAY_IS_ERR(r) || q_err_is(r, QE_RETURN))
-        return r ? r : q_err(QE_TYPE);
+    if (!caught) return r ? r : q_err(QE_TYPE);
     ray_t* msg = q_err_take();
     if (!msg) {
         int64_t tn = 0;
         const char* tp = q_err_text(r, &tn);
         msg = ray_charv(tp ? tp : "", tn);
     }
-    if (!msg || RAY_IS_ERR(msg)) { ray_error_free(r); return msg ? msg : q_err(QE_OOM); }
-    if (g_snap.err != r) snap_take(r, NULL, NULL, 0);   /* no frame observed it: `.Q.trp[1;2;g]` */
-    ray_t* bt = snap_records(dot ? ".Q.trpd" : ".Q.trp", below);
+
     ray_error_free(r);
     q_dbg_snapshot_clear();
+    if (!msg || RAY_IS_ERR(msg)) { if (bt) ray_release(bt); return msg ? msg : q_err(QE_OOM); }
     if (!bt || RAY_IS_ERR(bt)) { ray_release(msg); return bt ? bt : q_err(QE_OOM); }
     ray_t* av[2] = { msg, bt };
     ray_t* c = q_eval_apply_concrete(q_eval_apply_value(args[2], av, 2));
@@ -1133,16 +1138,22 @@ ray_t* q_dbg_sbt_fn(ray_t* x) {
 
 /* bt holds the frame that signals — a .Q.Ll taken right here — so it is already this stack, numbers and all */
 static int resig_owns(ray_t* bt) {
-    ray_t* top = g_live_depth > g_frame_base && g_live_depth <= DBG_LIVE_MAX ? live_lam(g_live_depth) : NULL;
-    size_t tn = strlen(g_stmt.text);
-    for (int64_t i = 0; i < q_count(bt); i++) {
+    /* A saved trace from a previous invocation of the same lambda can lack
+     * this invocation's traps. Compare the live prefix, including those frames. */
+    int depth = g_live_depth - g_frame_base;
+    if (g_live_depth > DBG_LIVE_MAX || depth < 0 || !q_count(bt) || depth > q_count(bt)) return 0;
+    for (int i = 0; i < (depth ? depth : 1); i++) {
         ray_t* code = ray_list_get(ray_list_get(bt, i), 0);
         ray_t* c = code && code->type == RAY_LIST && q_count(code) ? ray_list_get(code, 0) : NULL;
-        if (!c) continue;
-        if (top ? c == top : c->type == RAY_CHARV && (size_t)q_count(c) == tn && !memcmp(ray_data(c), g_stmt.text, tn))
-            return 1;
+        if (!c) return 0;
+        if (!depth) {
+            size_t tn = strlen(g_stmt.text);
+            return c->type == RAY_CHARV && (size_t)q_count(c) == tn && !memcmp(ray_data(c), g_stmt.text, tn);
+        }
+        ray_t* frame = live_lam(g_live_depth - i);
+        if (c != (is_view(frame) ? ray_list_get(frame, 0) : frame)) return 0;
     }
-    return 0;
+    return 1;
 }
 
 /* `'(msg;bt)`: msg signalled carrying bt, which the snapshot of this error adopts */

@@ -11,6 +11,8 @@
 
 void q_splay_init(void);
 void q_splay_destroy(void);
+/* Whether an error should unwind through a storage implementation to the user's call site. */
+int q_splay_caller_error(ray_t* lam, ray_t* err);
 
 ray_t* q_splay_get(ray_t* x);
 

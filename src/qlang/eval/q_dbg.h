@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2025-2026 TimeStored Ltd
 // SPDX-License-Identifier: BUSL-1.1
 /* q_dbg — backtraces + the q)) debugger (basics/debug.md).  The walker keeps a
- * live per-thread lambda-frame list; the first apply/lambda seam to observe an
- * error SNAPSHOTS it (mode-2 display, .Q.trp/.Q.sbt, .z.ex/.z.ey) and — under
- * `\e 1` on a console statement with a reader installed — suspends right there
+ * live stack of lambdas, evaluated text, views and native traps. The first
+ * observer snapshots it for traces, .Q.trp and .z.ex/.z.ey. A suspendable
+ * statement with a reader and no enclosing trap can stop at that point
  * on the C stack in a nested read-eval loop (`:r` resume / `\` abort). */
 #ifndef QLANG_Q_DBG_H
 #define QLANG_Q_DBG_H
@@ -25,8 +25,8 @@ int  q_dbg_frame_base(int base);
  * flag, pending payload, snapshot.  A NESTED statement (`\l` inside one, a q))
  * line, a remote callback) hands the level beneath back at _end; a top-level
  * one saves nothing.  NULL src clears the text; the token is opaque.
- * console: 0 = never suspend, 1 = console statement, -1 = script-load line
- * (inherits suspendability from the statement that asked for the load). */
+ * A load inherits suspendability. The non-negative modes fit the token's two low bits. */
+enum { Q_DBG_LOAD = -1, Q_DBG_PASSIVE, Q_DBG_CONSOLE, Q_DBG_INTERACTIVE_LOAD, Q_DBG_INPUT_HANDLER };
 int  q_dbg_statement_begin(const char* src, size_t n, int console);
 void q_dbg_statement_end(int tok);
 /* the current statement's file + line while a loaded script's own text parses (the origin its lambdas and

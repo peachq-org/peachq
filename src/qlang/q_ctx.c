@@ -153,8 +153,6 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
      * the per-statement save/restore — the error-payload backstop (q_err.c
      * head) rides it.  Every exit path ends it, so a NESTED statement gives
      * this level its state back. */
-    int dbg_prev = q_dbg_statement_begin(s, n, console);
-
     /* `.z.pi` (ref/dotz.md:703, syscmds.md:937, owner 2026-09-18): a console
      * line is the handler's to evaluate and its result is the display.  Never a
      * load line, and never a `\`-command — both doc transcripts show `\x .z.pi`
@@ -169,6 +167,9 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
     int64_t zpi    = ray_sym_intern_runtime(".z.pi", 5);
     ray_t*  zfn    = print_result && !in_load && !dbg_line && s[0] != '\\' ? q_env_get(zpi) : NULL;
     int     hooked = zfn && q_eval_apply_is_fn(zfn);
+    /* The handler lambda is [0]. A native (e.g. flip) has no frame, so keep the statement. */
+    int handler = hooked && q_eval_apply_carrier_kind(zfn) == Q_EVAL_CAR_LAMBDA;
+    int dbg_prev = q_dbg_statement_begin(handler ? NULL : s, n, handler && console ? Q_DBG_INPUT_HANDLER : console);
     if (hooked) {
         ray_t* txt = ray_charv(s, (int64_t)n);
         r = q_eval_apply_call_sym(zpi, &txt, 1);
@@ -520,14 +521,14 @@ typedef struct { FILE* out; FILE* err; int print_result; char lang; ray_t** esig
  * a `.t` file still reaches `.p.e`.  `q` and `k` keep their own doors. */
 static int ctx_load_stmt(const char* s, size_t n, int64_t line, void* u) {
     ctx_load_t* ld = (ctx_load_t*)u;
-    if (!ld->lang) return ctx_line(s, n, ld->out, ld->err, ld->print_result, 1, -1, 0, ld->esig);
+    if (!ld->lang) return ctx_line(s, n, ld->out, ld->err, ld->print_result, 1, Q_DBG_LOAD, 0, ld->esig);
     char* t = (char*)ray_sys_alloc(n + 3);
     if (!t) return 1 + (int)QE_OOM;
     t[0] = ld->lang;
     t[1] = ')';
     memcpy(t + 2, s, n);
     t[n + 2] = '\0';
-    int rc = ctx_line(t, n + 2, ld->out, ld->err, ld->print_result, 1, -1, 0, ld->esig);
+    int rc = ctx_line(t, n + 2, ld->out, ld->err, ld->print_result, 1, Q_DBG_LOAD, 0, ld->esig);
     ray_sys_free(t);
     return rc;
 }
@@ -636,7 +637,7 @@ ray_t* q_ctx_eval_src(const char* s, size_t n) {
 }
 
 void q_ctx_run_value_src(const char* s, size_t n, FILE* out, FILE* err) {
-    int    dbg_prev = q_dbg_statement_begin(s, n, 0);
+    int    dbg_prev = q_dbg_statement_begin(s, n, Q_DBG_PASSIVE);
     FILE*  door     = q_console_door(out);
     ray_t* r        = q_ctx_eval_src(s, n);
     if (RAY_IS_ERR(r))
@@ -901,7 +902,7 @@ int q_ctx_run_named_src(const char* name, const char* s, size_t n, FILE* out, FI
 }
 
 int q_ctx_run_console_src(const char* s, FILE* out, FILE* err) {
-    int tok = q_dbg_statement_begin(s, strlen(s), 1);   /* the statement the load's lines inherit console-ness from */
+    int tok = q_dbg_statement_begin(s, strlen(s), Q_DBG_CONSOLE);   /* the statement the load's lines inherit console-ness from */
     q_dbg_statement_startup();
     int rc  = ctx_run_script(s, strlen(s), 0, 0, 0, out, err, NULL);   /* argv text: silent, as q_ctx_run_src */
     q_dbg_statement_end(tok);
@@ -910,7 +911,7 @@ int q_ctx_run_console_src(const char* s, FILE* out, FILE* err) {
 
 int q_ctx_run_load(const char* name, FILE* out, FILE* err) {
     size_t n   = strlen(name);
-    int    tok = q_dbg_statement_begin(name, n, 0);
+    int    tok = q_dbg_statement_begin(name, n, Q_DBG_PASSIVE);
     q_dbg_statement_startup();
     ray_t* r   = q_sys_load(name, n);
     int    rc  = r && RAY_IS_ERR(r);

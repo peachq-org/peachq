@@ -24,6 +24,7 @@
 #include "qlang/base/q_err.h"
 #include "qlang/base/q_type.h"  /* q_type_is_char_atom — setenv refuses a char atom */
 #include "qlang/eval/q_profile.h"
+#include "qlang/eval/q_dbg.h"   /* hold the caller while a timed expression runs */
 #include "qlang/eval/q_eval.h" /* q_eval / q_eval_dot_wrap — timing + .Q.ts */
 #include "qlang/q_fmt.h"      /* q_fmt_set_prec/q_fmt_prec (`\P`) */
 #include "qlang/q_console.h"  /* q_console_flush (the exit path) */
@@ -757,9 +758,11 @@ static void ts_end(const tsmeas_t* m, double* ms, int64_t* bytes) {
 typedef struct {
     q_eval_frames_t frames;
     int64_t scope;
+    q_dbg_hold_t hold;
 } expr_scope_t;
 
 static void close_expr_scope(expr_scope_t scope) {
+    q_dbg_release(scope.hold);
     q_env_scope(scope.scope);
     q_eval_frames_resume(scope.frames);
 }
@@ -777,6 +780,7 @@ static ray_t* parse_session_expr(const char* expr, size_t len, expr_scope_t* sco
     memcpy(s, expr, len);
     s[len] = '\0';
 
+    scope->hold = q_dbg_hold();
     scope->frames = q_eval_frames_suspend();
     scope->scope = q_env_scope(Q_ENV_SCOPE_SESSION);
     ray_t* ast = q_parse(s);

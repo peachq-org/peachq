@@ -1146,6 +1146,18 @@ static size_t splay_segment(const char* p, size_t n) {
     return 0;
 }
 
+/* KDB-X partition.md and loading-db.md. Match the bootstrap definition's immutable
+ * provenance: an alias still carries it, a user replacement never does. */
+int q_splay_caller_error(ray_t* lam, ray_t* err) {
+    if (!q_eval_apply_lambda_is_boot(lam)) return 0;
+    ray_t* name = NULL;
+    q_eval_apply_lambda_prov(lam, &name, NULL, NULL);
+    if (!name) return 0;
+    int64_t id = ray_sym_find(ray_data(name), (size_t)q_count(name));
+    return id >= 0 && ((q_err_is(err, QE_SIGNAL) && id == ray_sym_find(".Q.view", 7)) ||
+                       (q_err_is(err, QE_OS) && id == ray_sym_find(".Q.i.part", 9)));
+}
+
 ray_t* q_splay_part_fn(ray_t** args, int64_t n) {
     if (n != 3 || !args[0] || args[0]->type != -RAY_SYM || !args[1] || args[1]->type != RAY_SYM) return q_err(QE_TYPE);
     int64_t rows = 0;
