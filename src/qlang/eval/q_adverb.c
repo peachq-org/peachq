@@ -16,7 +16,7 @@
 #include "qlang/q_ops.h"       /* q_ops_find + manifest columns + the identity-table accessors */
 #include "qlang/q_registry.h"  /* q_registry_row_of, q_registry_row_kernel */
 #include "qlang/q_registry_internal.h" /* q_flip_wrap, q_join_wrap (tables Join Each column-wise); q_lj_wrap (`t,\:kt`);
-                                         * xprev/drop (Each Prior predecessors) */
+                                         * xprev (Each Prior predecessors) */
 #include "qlang/base/q_type.h"
 #include "qlang/ops/q_index.h" /* q_index_elem_at — the one element accessor; q_index_amend_at */
 #include "qlang/io/q_splay.h"  /* q_splay_contained — a result entering the list a map or scan assembles */
@@ -551,10 +551,20 @@ static ray_t* case_apply(ray_t* sel, ray_t** args, int64_t n) {
     return RAY_IS_ERR(l) ? l : q_eval_apply_collapse(l);
 }
 
+/* v with y as its first item: in place on the v the caller alone holds, which it consumes */
+static ray_t* prior_set_first(ray_t* v, ray_t* y) {
+    if (RAY_IS_ERR(v)) return v;
+    ray_t* lead = ray_i64(0);
+    ray_t* a = q_index_amend_at(v, lead, NULL, y);
+    ray_release(lead);
+    if (!a || RAY_IS_ERR(a)) ray_release(v);          /* amend consumes v on success */
+    return a ? a : q_err(QE_TYPE);
+}
+
 /* Each Prior of an atomic dyad over a typed vector IS the dyad applied once to x and its predecessors
- * (prev , -1_x) — one vector op where the item loop boxed every pair.  `~` reads two same-typed atoms as `=`
- * does, so it takes `=`'s kernel; an unseeded lead is a miss whatever it reads (ref/differ.md:19), so its
- * predecessors are xprev's plain shift.  An empty x has no pair, so the dyad applies to x itself and the
+ * (prev , -1_x: xprev's shift, prev set in its vacated lead) — one vector op where the item loop boxed
+ * every pair.  `~` reads two same-typed atoms as `=` does, so it takes `=`'s kernel; an unseeded lead is a miss
+ * whatever it reads (ref/differ.md:19).  An empty x has no pair, so the dyad applies to x itself and the
  * result keeps the type it would have (`deltas `float$()` is 9h).  NULL: not this shape. */
 static ray_t* prior_vector(ray_t* fv, const q_op_t* frow, ray_t* prev, ray_t* x, bool lead_miss) {
     if (x->type < RAY_BOOL || x->type > RAY_TIME || !ray_is_atom(prev) || prev->type != -x->type)
@@ -568,28 +578,19 @@ static ray_t* prior_vector(ray_t* fv, const q_op_t* frow, ray_t* prev, ray_t* x,
         ray_t* av[2] = { x, x };
         return q_eval_apply(fv, frow, av, 2);
     }
-    ray_t* one = ray_i64(lead_miss ? 1 : -1);
-    ray_t* pred = lead_miss ? q_xprev_wrap(one, x) : q_drop_wrap(one, x);
+    ray_t* one = ray_i64(1);
+    ray_t* pred = q_xprev_wrap(one, x);
+    if (!lead_miss) pred = prior_set_first(pred, prev);
     ray_release(one);
-    if (!lead_miss && !RAY_IS_ERR(pred)) {
-        ray_t* head = pred;
-        pred = q_join_wrap(prev, head);
-        ray_release(head);
-    }
     if (RAY_IS_ERR(pred)) return pred;
     ray_t* av[2] = { x, pred };
     ray_t* r = q_eval_apply(fv, frow, av, 2);
     ray_release(pred);
     if (!lead_miss || RAY_IS_ERR(r)) return r;
-    r = q_eval_apply_concrete(r);
-    if (RAY_IS_ERR(r)) return r;
-    ray_t* lead = ray_i64(0);
     ray_t* miss = ray_bool(false);
-    ray_t* a = q_index_amend_at(r, lead, NULL, miss);
-    ray_release(lead);
+    r = prior_set_first(q_eval_apply_concrete(r), miss);
     ray_release(miss);
-    if (!a || RAY_IS_ERR(a)) ray_release(r);          /* amend consumes r on success */
-    return a ? a : q_err(QE_TYPE);
+    return r;
 }
 
 /* Each Prior: fv between each item and the one before it.  Applied as a

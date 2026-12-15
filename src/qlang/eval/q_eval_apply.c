@@ -444,6 +444,8 @@ int q_eval_apply_store_elem(ray_t* vec, int64_t i, ray_t* e) {
         switch (vec->type) {
             case RAY_F64: RAY_TEMPORALF_CASES:
                 ((double*)ray_data(vec))[i] = NULL_F64; break;
+            case RAY_F32:
+                ((float*)ray_data(vec))[i] = NULL_F32; break;
             case RAY_I64: RAY_TEMPORAL64_CASES:
                 ((int64_t*)ray_data(vec))[i] = NULL_I64; break;
             case RAY_I32: case RAY_DATE: case RAY_TIME: case RAY_MONTH:
@@ -466,6 +468,9 @@ int q_eval_apply_store_elem(ray_t* vec, int64_t i, ray_t* e) {
         case RAY_F64:
             ((double*)ray_data(vec))[i] =
                 (e->type == -RAY_F64) ? e->f64 : (double)qe_elem_i64(e); return 0;
+        case RAY_F32:                                /* a real atom holds its value in the f64 slot */
+            ((float*)ray_data(vec))[i] = (float)((e->type == -RAY_F64 || e->type == -RAY_F32)
+                                                     ? e->f64 : (double)qe_elem_i64(e)); return 0;
         case RAY_DATETIME:
             ((double*)ray_data(vec))[i] =
                 (e->type == -RAY_F64 || e->type == -RAY_DATETIME)
@@ -488,7 +493,7 @@ int q_eval_apply_store_elem(ray_t* vec, int64_t i, ray_t* e) {
 }
 
 int q_eval_apply_store_elem_ok(int8_t t) {
-    return t == RAY_I64 || t == RAY_F64 || t == RAY_I32 || t == RAY_I16 ||
+    return t == RAY_I64 || t == RAY_F64 || t == RAY_F32 || t == RAY_I32 || t == RAY_I16 ||
            t == RAY_BOOL || t == RAY_BYTE_ONLY || t == RAY_CHARV ||
            RAY_IS_TEMPORAL32(t) || RAY_IS_TEMPORAL64(t) || RAY_IS_TEMPORALF(t);
 }
