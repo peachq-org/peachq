@@ -49,7 +49,7 @@
 #include "qlang/q_registry_internal.h" /* the compare/min2/max2/fill/null/xbar wrapper roster */
 #include "qlang/base/q_type.h"         /* q_type_common + the numeric/float tag memberships */
 #include "qlang/q_builtins.h"         /* q_string_fn — a byte vector strings whole */
-#include "lang/eval.h"                 /* ray_lt_fn/ray_gt_fn/..., ray_cmp_tol_eq, ray_xbar_fn */
+#include "lang/eval.h"                 /* ray_lt_fn/ray_gt_fn/..., ray_cmp_tol_far, ray_xbar_fn */
 #include "lang/internal.h"             /* as_f64 / as_i64 / arith_int_type — the atom lane reads */
 #include "lang/cal.h"                  /* NS_PER_DAY */
 #include "table/sym.h"
@@ -317,17 +317,6 @@ static ray_t* lane_drive(vctx_t* c, int64_t n) {
  * "take the LEFT operand here".  Branch-free, so the null cases select rather
  * than jump. */
 
-/* NaN's roster (both, x-only, y-only null) as plain boolean algebra: GCC
- * if-converts a double compare's nested selects no further than one level. */
-#define DEC_D(BOTH, ONLYX, ONLYY, EXPR)                                            \
-    SHAPED(double, px, py, xv, yv, n, {                                            \
-        int nx = x != x;                                                           \
-        int ny = y != y;                                                           \
-        int e = (EXPR);                                                            \
-        m[i] = (uint8_t)((nx & ny & (BOTH)) | (nx & (!ny) & (ONLYX)) |             \
-                         ((!nx) & ny & (ONLYY)) | ((!(nx | ny)) & e));             \
-    })
-
 #define NUL_J(v) ((v) == NULL_I64)
 #define NUL_B(v) ((int)(v) == bnul)
 /* The exact lanes order by value alone: NULL_I64 is the least int64, so a null
@@ -345,6 +334,12 @@ static ray_t* lane_drive(vctx_t* c, int64_t n) {
         default: DEC_V(T, ISNUL(y)); break;                                        \
     }
 
+/* The double lane: a NaN is the least value and equals itself; > <= >= are < with its operands swapped or negated. */
+RAY_INLINE int less_d(double x, double y, int tol) {
+    return ((x != x) & (y == y)) | ((x < y) & (!tol || ray_cmp_tol_far(x, y)));
+}
+RAY_INLINE int equal_d(double x, double y) { return ((x != x) == (y != y)) & !ray_cmp_tol_far(x, y); }
+
 /* `tol` is ops/cmp.c's tol_pair for this pair, which only the orderings consult:
  * = and <> tolerate on the double lane whatever the pair.  `bnul` is the null ^
  * fills: 0x20 for a char (kdb-true `null " "`), and a value no byte can hold for
@@ -352,24 +347,12 @@ static ray_t* lane_drive(vctx_t* c, int64_t n) {
 static void decide_d(uint8_t* m, vop_t op, int tol, const double* px, const double* py, int xv, int yv, int64_t n) {
     /* `tol` is hoisted out of the loops: a run-time flag in the body stops GCC vectorizing it */
     switch (op) {
-        case VO_LT:
-            if (tol) DEC_D(0, 1, 0, (x < y) & !ray_cmp_tol_eq(x, y));
-            else DEC_D(0, 1, 0, x < y);
-            break;
-        case VO_LE:
-            if (tol) DEC_D(1, 1, 0, (x <= y) | ray_cmp_tol_eq(x, y));
-            else DEC_D(1, 1, 0, x <= y);
-            break;
-        case VO_GT:
-            if (tol) DEC_D(0, 0, 1, (x > y) & !ray_cmp_tol_eq(x, y));
-            else DEC_D(0, 0, 1, x > y);
-            break;
-        case VO_GE:
-            if (tol) DEC_D(1, 0, 1, (x >= y) | ray_cmp_tol_eq(x, y));
-            else DEC_D(1, 0, 1, x >= y);
-            break;
-        case VO_EQ: DEC_D(1, 0, 0, ray_cmp_tol_eq(x, y)); break;
-        case VO_NE: DEC_D(0, 1, 1, !ray_cmp_tol_eq(x, y)); break;
+        case VO_LT: if (tol) DEC_V(double, less_d(x, y, 1)); else DEC_V(double, less_d(x, y, 0)); break;
+        case VO_GT: if (tol) DEC_V(double, less_d(y, x, 1)); else DEC_V(double, less_d(y, x, 0)); break;
+        case VO_GE: if (tol) DEC_V(double, !less_d(x, y, 1)); else DEC_V(double, !less_d(x, y, 0)); break;
+        case VO_LE: if (tol) DEC_V(double, !less_d(y, x, 1)); else DEC_V(double, !less_d(y, x, 0)); break;
+        case VO_EQ: DEC_V(double, equal_d(x, y)); break;
+        case VO_NE: DEC_V(double, !equal_d(x, y)); break;
         default: break;                    /* & | ^ decide as they pick: sel_dbl_body */
     }
 }
@@ -426,7 +409,7 @@ static int sel_int_body(const vctx_t* c, int64_t i0, int64_t m) {
 /* & | ^ on the double lane are decided and picked in one pass, each a plain select
  * GCC can vectorize.  Nulls are the least value: & is null where either side is,
  * | reads a null y as -0w and is null only where both are, ^ takes x exactly
- * where y is null.  Ties take y, as the decision pass's roster does. */
+ * where y is null.  Ties take y, as the exact lanes' decision does. */
 #define NUL_LEAST(v) ((v) != (v) ? -INFINITY : (v))
 static int sel_dbl_body(const vctx_t* c, int64_t i0, int64_t m) {
     double xbuf[LANE_RUN], ybuf[LANE_RUN];

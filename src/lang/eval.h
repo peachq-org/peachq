@@ -25,6 +25,7 @@
 #define RAY_EVAL_H
 
 #include <rayforce.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -106,12 +107,15 @@ ray_t* ray_mod_fn(ray_t* a, ray_t* b);
  * it cannot be swapped in without re-checking the pinned band grid in
  * .aiCompareTest.  Forced inline and branch-free (no early
  * return, no fmax): the vector lanes call it inside loops that must vectorize, and GCC's
- * early inliner otherwise leaves the call in place until after the vectorizer has run. */
-RAY_INLINE int ray_cmp_tol_eq(double x, double y) {
-    double ax = fabs(x), ay = fabs(y);
-    int finite = (!isinf(x)) & (!isinf(y));
-    return (x == y) | (finite & (fabs(x - y) <= 0x1p-43 * (ax > ay ? ax : ay)));
+ * early inliner otherwise leaves the call in place until after the vectorizer has run.
+ * ray_cmp_tol_far is its complement on non-NaN pairs and false on a NaN, which a lane's own
+ * NaN roster then decides.  An infinite side caps the bound at DBL_MAX, so of the infinities
+ * only an equal pair, whose difference is NaN, is not far. */
+RAY_INLINE int ray_cmp_tol_far(double x, double y) {
+    double ax = fabs(x), ay = fabs(y), t = 0x1p-43 * (ax > ay ? ax : ay);
+    return fabs(x - y) > (t < DBL_MAX ? t : DBL_MAX);
 }
+RAY_INLINE int ray_cmp_tol_eq(double x, double y) { return (x == x) & (y == y) & !ray_cmp_tol_far(x, y); }
 ray_t* ray_gt_fn(ray_t* a, ray_t* b);
 ray_t* ray_lt_fn(ray_t* a, ray_t* b);
 ray_t* ray_gte_fn(ray_t* a, ray_t* b);
