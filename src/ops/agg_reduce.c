@@ -318,8 +318,8 @@ static bool may_hold_nulls(const ray_t* x) {
         acc->sum_i = (int64_t)(all - nulls * (uint64_t)(int64_t)(T)(SENT)); \
     } while (0)
 
-/* What one aggregate needs of reduce_range's scan and no more, each accumulator written as that scan writes it: the
- * scan of everything costs a sum, an average or an extreme two to three times its own loop. */
+/* What one aggregate needs of reduce_range's scan and no more: the scan of everything costs a sum, an average or an
+ * extreme two to three times its own loop. */
 #define AVG_I(T, SENT, HAS_NULLS) \
     do { \
         const T* d = (const T*)ray_data(x); \
@@ -334,48 +334,65 @@ static bool may_hold_nulls(const ray_t* x) {
         acc->sum_d = sum_d; acc->cnt = live_n; \
     } while (0)
 
-#define LIVE_ALL(v) 1
-#define LIVE_I16(v) ((v) != NULL_I16)
-#define LIVE_I32(v) ((v) != NULL_I32)
-#define LIVE_I64(v) ((v) != NULL_I64)
-
-/* The best so far stands still while a block of 8 is tested against it, so the test carries nothing from one item to
- * the next (the plain compare-and-keep loop waits on its own last answer at every item).  Only a block holding a
- * better item is walked, in order, so of equal items the first still wins: a zero keeps its sign. */
-#define EXTREME(T, WIDE, LIVE, FAR, CMP, FIELD) \
+/* An integer extreme is exact in any order, so from 16 items up 16 running bests stand side by side for the vectoriser
+ * to take as lanes.  A null is selected to the far end, never branched round, and cnt says only whether anything won:
+ * a min whose one live value is the far end answers that value as the empty min's 0W. */
+#define EXTREME_I(T, SENT, HAS_NULLS, FAR, CMP, FIELD) \
     do { \
         const T* d = (const T*)ray_data(x); \
-        WIDE best = FAR; \
-        int64_t live_n = 0, i = start; \
-        for (; i + 8 <= end; i += 8) { \
-            int beats = 0; \
-            for (int k = 0; k < 8; k++) { live_n += LIVE(d[i + k]); beats |= LIVE(d[i + k]) && (WIDE)d[i + k] CMP best; } \
-            if (!beats) continue; \
-            for (int k = 0; k < 8; k++) if (LIVE(d[i + k]) && (WIDE)d[i + k] CMP best) best = (WIDE)d[i + k]; \
+        T best = FAR; \
+        int64_t i = start; \
+        if (end - start >= 16) { \
+            T lane[16]; \
+            for (int k = 0; k < 16; k++) lane[k] = FAR; \
+            for (; i + 16 <= end; i += 16) \
+                for (int k = 0; k < 16; k++) { \
+                    T v = !(HAS_NULLS) || d[i + k] != (T)(SENT) ? d[i + k] : (T)(FAR); \
+                    lane[k] = v CMP lane[k] ? v : lane[k]; \
+                } \
+            for (int k = 0; k < 16; k++) best = lane[k] CMP best ? lane[k] : best; \
         } \
         for (; i < end; i++) { \
-            live_n += LIVE(d[i]); \
-            if (LIVE(d[i]) && (WIDE)d[i] CMP best) best = (WIDE)d[i]; \
+            T v = !(HAS_NULLS) || d[i] != (T)(SENT) ? d[i] : (T)(FAR); \
+            best = v CMP best ? v : best; \
         } \
-        acc->FIELD = best; acc->cnt = live_n; \
+        acc->FIELD = best; acc->cnt = (HAS_NULLS) ? best != (T)(FAR) : end - start; \
     } while (0)
 
-#define FOLD_I(T, SENT, NULLS, LIVE) \
+/* A min starts from T's greatest value, ~SENT, and a max from its least, SENT: a null for a signed T, 0 for a byte. */
+#define FOLD_I(T, SENT, NULLS) \
     do { \
         if (op == OP_SUM)      { if (NULLS) SUM_LIVE(T, SENT, 1); else SUM_LIVE(T, SENT, 0); } \
         else if (op == OP_AVG) { if (NULLS) AVG_I(T, SENT, 1);    else AVG_I(T, SENT, 0); } \
-        else if (op == OP_MIN) { if (NULLS) EXTREME(T, int64_t, LIVE, INT64_MAX, <, min_i); \
-                                 else       EXTREME(T, int64_t, LIVE_ALL, INT64_MAX, <, min_i); } \
-        else                   { if (NULLS) EXTREME(T, int64_t, LIVE, INT64_MIN, >, max_i); \
-                                 else       EXTREME(T, int64_t, LIVE_ALL, INT64_MIN, >, max_i); } \
+        else if (op == OP_MIN) { if (NULLS) EXTREME_I(T, SENT, 1, (T)~(T)(SENT), <, min_i); \
+                                 else       EXTREME_I(T, SENT, 0, (T)~(T)(SENT), <, min_i); } \
+        else                   { if (NULLS) EXTREME_I(T, SENT, 1, (T)(SENT), >, max_i); \
+                                 else       EXTREME_I(T, SENT, 0, (T)(SENT), >, max_i); } \
     } while (0)
 
-/* A NaN loses every compare by itself, and a float extreme needs no live count: all cnt decides is the identity
- * against the value, and with nothing live the value is still the identity it started from. */
+/* Of equal floats the first must win (a zero keeps its sign), so the best so far stands still while a block of 8 is
+ * tested against it, and only a block holding a better item is walked, in order.  A NaN loses every compare by itself,
+ * and a float extreme needs no live count: all cnt decides is the identity against the value, and with nothing live
+ * the value is still the identity it started from. */
+#define EXTREME_F(T, FAR, CMP, FIELD) \
+    do { \
+        const T* d = (const T*)ray_data(x); \
+        double best = FAR; \
+        int64_t i = start; \
+        for (; i + 8 <= end; i += 8) { \
+            int beats = 0; \
+            for (int k = 0; k < 8; k++) beats |= (double)d[i + k] CMP best; \
+            if (!beats) continue; \
+            for (int k = 0; k < 8; k++) if ((double)d[i + k] CMP best) best = (double)d[i + k]; \
+        } \
+        for (; i < end; i++) if ((double)d[i] CMP best) best = (double)d[i]; \
+        acc->FIELD = best; acc->cnt = best != FAR; \
+    } while (0)
+
 #define FOLD_F(T) \
     do { \
-        if (op == OP_MIN)      { EXTREME(T, double, LIVE_ALL, INFINITY, <, min_f);  acc->cnt = acc->min_f != INFINITY; } \
-        else if (op == OP_MAX) { EXTREME(T, double, LIVE_ALL, -INFINITY, >, max_f); acc->cnt = acc->max_f != -INFINITY; } \
+        if (op == OP_MIN)      EXTREME_F(T, INFINITY, <, min_f); \
+        else if (op == OP_MAX) EXTREME_F(T, -INFINITY, >, max_f); \
         else { \
             const T* d = (const T*)ray_data(x); \
             double sum = 0; \
@@ -401,10 +418,10 @@ void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_a
         return;
     }
     if (op == OP_SUM || op == OP_AVG || op == OP_MIN || op == OP_MAX) switch (x->type) {
-        case RAY_BOOL: RAY_BYTE_CASES:      FOLD_I(uint8_t, 0, 0, LIVE_ALL); return;
-        case RAY_I16:                       FOLD_I(int16_t, NULL_I16, has_nulls, LIVE_I16); return;
-        case RAY_I32: RAY_TEMPORAL32_CASES: FOLD_I(int32_t, NULL_I32, has_nulls, LIVE_I32); return;
-        case RAY_I64: RAY_TEMPORAL64_CASES: FOLD_I(int64_t, NULL_I64, has_nulls, LIVE_I64); return;
+        case RAY_BOOL: RAY_BYTE_CASES:      FOLD_I(uint8_t, 0, 0); return;
+        case RAY_I16:                       FOLD_I(int16_t, NULL_I16, has_nulls); return;
+        case RAY_I32: RAY_TEMPORAL32_CASES: FOLD_I(int32_t, NULL_I32, has_nulls); return;
+        case RAY_I64: RAY_TEMPORAL64_CASES: FOLD_I(int64_t, NULL_I64, has_nulls); return;
         case RAY_F32:                       FOLD_F(float); return;
         case RAY_F64: RAY_TEMPORALF_CASES:  FOLD_F(double); return;
         default: break;
