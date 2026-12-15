@@ -137,6 +137,21 @@ ray_t* q_wire_uncompress_payload(const uint8_t* pl, size_t plen, int frame_be);
  * handler decodes kxzipped algorithm-1 blocks with it).  The uncompressed length, or -1 for a corrupt stream. */
 int64_t q_wire_uncompress_into(const uint8_t* pl, size_t plen, int frame_be, uint8_t* out, size_t cap);
 
+/* The same payload decoded on demand: only a `window`-byte history (514 bytes to 256 KiB) and a 257-byte snapshot per
+ * back-reference slot exist at once.  open: NULL for a refused header or no memory.  read: the next n bytes, -1 once
+ * the stream is corrupt or short.  close: decodes the rest, frees, and answers whether the whole stream was valid. */
+typedef struct q_wire_lz q_wire_lz_t;
+q_wire_lz_t* q_wire_lz_open(const uint8_t* pl, size_t plen, int frame_be, size_t window);
+int  q_wire_lz_read(q_wire_lz_t* z, uint8_t* dst, size_t n);
+bool q_wire_lz_close(q_wire_lz_t* z);
+
+/* A compressed payload's one object, as the IPC receive path needs it.  NULL: a malformed structure, or with
+ * *corrupt a corrupt compressed stream (checked to its end, so it wins over a structure fault before it).
+ * *value_err: the error is the value's own; *sent_err: it is a top-level -128h error.  disposable: as for
+ * q_wire_read_obj_ex, the compressed bytes a streamed decode has passed are released. */
+ray_t* q_wire_read_compressed(const uint8_t* pl, size_t plen, int frame_be, bool disposable,
+                              int* sent_err, int* value_err, bool* corrupt);
+
 /* Payload-only entry points. */
 
 /* Growable output buffer.  Zero-init, append via q_wire_write_obj, free

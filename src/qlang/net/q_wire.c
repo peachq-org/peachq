@@ -654,7 +654,10 @@ typedef struct {
     int     fd;         /* a file source: p/rem is a window onto it, frem bytes lie beyond at foff */
     int64_t foff;
     size_t  frem;
-    q_io_zipfd_t* zip;  /* borrowed for compressed files */
+    union {
+        q_io_zipfd_t* zip;  /* borrowed for compressed files */
+        q_wire_lz_t* lz;    /* WIRE_STREAM: a compressed IPC payload, frem bytes still to decode */
+    };
     ray_t* zip_error;   /* owned block failure takes priority over decoder truncation */
     union {
         uint8_t* buf;   /* a file source's window */
@@ -664,13 +667,17 @@ typedef struct {
 } rcur_t;
 
 #define Q_WIRE_FILE_WINDOW ((size_t)1 << 20)
+/* A live read whose bytes are decompressed on demand from c->lz. */
+#define WIRE_STREAM ((q_wire_mode_t)(Q_WIRE_DISPOSABLE + 1))
 /* a multiple of every base page size, and x86-64's huge page, so a release splits none there */
 #define Q_WIRE_RELEASE_GRAIN ((uintptr_t)2 << 20)
 
 static size_t r_left(const rcur_t* c) { return c->rem + c->frem; }
 
 static int r_pread(rcur_t* c, uint8_t* dst, size_t n) {
-    if (c->zip) {
+    if (c->mode == WIRE_STREAM) {
+        if (q_wire_lz_read(c->lz, dst, n)) return -1;
+    } else if (c->zip) {
         c->zip_error = q_io_zipfd_read_all(c->zip, c->fd, dst, n, c->foff);
         if (c->zip_error) return -1;
     } else if (q_io_pread_all(c->fd, dst, n, c->foff)) return -1;
@@ -702,17 +709,24 @@ RAY_INLINE int r_need(rcur_t* c, size_t n) {
     return r_fill(c, n);
 }
 
-/* Hands the grains wholly behind the cursor back to the OS. Called only where no reader holds a pointer behind the
- * cursor, and once a decode succeeds nothing behind it is read again. */
-static __attribute__((noinline, cold)) void r_release(rcur_t* c) {
-    uintptr_t e = (uintptr_t)c->p & ~(Q_WIRE_RELEASE_GRAIN - 1);
-    ray_vm_release((void*)c->rel, e - c->rel);
-    c->rel = e;
+/* The first grain of a disposable input: the release mark before anything is consumed. */
+static uintptr_t wire_rel_start(const uint8_t* buf) {
+    return ((uintptr_t)buf + Q_WIRE_RELEASE_GRAIN - 1) & ~(Q_WIRE_RELEASE_GRAIN - 1);
 }
 
-RAY_INLINE void r_drop(rcur_t* c) {
-    if ((uintptr_t)c->p >= c->rel + Q_WIRE_RELEASE_CHUNK) r_release(c);
+/* Hands the grains wholly behind `at` back to the OS. Called only where no reader holds a pointer behind it, and once
+ * a decode succeeds nothing behind it is read again. */
+static __attribute__((noinline, cold)) void wire_release(uintptr_t* rel, const uint8_t* at) {
+    uintptr_t e = (uintptr_t)at & ~(Q_WIRE_RELEASE_GRAIN - 1);
+    ray_vm_release((void*)*rel, e - *rel);
+    *rel = e;
 }
+
+RAY_INLINE void wire_drop(uintptr_t* rel, const uint8_t* at) {
+    if ((uintptr_t)at >= *rel + Q_WIRE_RELEASE_CHUNK) wire_release(rel, at);
+}
+
+RAY_INLINE void r_drop(rcur_t* c) { wire_drop(&c->rel, c->p); }
 
 /* Disposable input copied a chunk at a time, so one large vector never holds all its source and destination together;
  * out of line, so a small message's r_take pays one test */
@@ -1314,7 +1328,7 @@ static ray_t* rd_obj(rcur_t* c) {
 }
 
 /* public contract: `swap` = frame is big-endian (see q_wire.h) */
-static ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, q_wire_mode_t mode, int* value_err) {
+RAY_INLINE ray_t* rd_top(rcur_t* c, size_t len, size_t* consumed, int swap, q_wire_mode_t mode, int* value_err) {
     c->frame_be = (swap != 0);
     c->swap = (swap != 0) != (Q_WIRE_HOST_BE != 0);
     c->depth0 = g_wire_depth;
@@ -1330,7 +1344,7 @@ ray_t* q_wire_read_obj_ex(const uint8_t* buf, size_t len, size_t* consumed,
     rcur_t c = {0};
     c.p = buf;
     c.rem = len;
-    if (mode == Q_WIRE_DISPOSABLE) c.rel = ((uintptr_t)buf + Q_WIRE_RELEASE_GRAIN - 1) & ~(Q_WIRE_RELEASE_GRAIN - 1);
+    if (mode == Q_WIRE_DISPOSABLE) c.rel = wire_rel_start(buf);
     return rd_top(&c, len, consumed, swap, mode, value_err);
 }
 
@@ -1433,20 +1447,23 @@ ray_t* q_wire_compress(ray_t* frame) {
     return out;
 }
 
-static uint32_t wire_usz(const uint8_t* pl, int frame_be) {
-    return frame_be ? ((uint32_t)pl[0] << 24 | (uint32_t)pl[1] << 16 | (uint32_t)pl[2] << 8 | pl[3])
-                    : ((uint32_t)pl[3] << 24 | (uint32_t)pl[2] << 16 | (uint32_t)pl[1] << 8 | pl[0]);
+/* The uncompressed total a payload claims, header included, or 0 when it is refused. */
+static uint32_t wire_usz_checked(const uint8_t* pl, size_t plen, int frame_be) {
+    if (plen < 6) return 0;
+    uint32_t usz = frame_be ? ((uint32_t)pl[0] << 24 | (uint32_t)pl[1] << 16 | (uint32_t)pl[2] << 8 | pl[3])
+                            : ((uint32_t)pl[3] << 24 | (uint32_t)pl[2] << 16 | (uint32_t)pl[1] << 8 | pl[0]);
+    if (usz < 9 || usz > Q_WIRE_MSG_MAX) return 0;
+    /* bomb guard: a back-reference token is 2 stream bytes writing at most 257 (c.java u()) */
+    if ((uint64_t)usz - 8 > (uint64_t)((plen - 4) / 2) * 257) return 0;
+    return usz;
 }
 
 /* c.java indexes one whole-frame buffer whose [0..8) header is never written: position x of it is out[x - 8], and a
  * back-reference an unset table entry sends below 8 reads zero.  Inbound bytes are attacker-controlled: every stream
  * read and output write is bounds-checked. */
 int64_t q_wire_uncompress_into(const uint8_t* pl, size_t plen, int frame_be, uint8_t* out, size_t cap) {
-    if (plen < 6) return -1;
-    uint32_t usz = wire_usz(pl, frame_be);
-    if (usz < 9 || usz > Q_WIRE_MSG_MAX || (size_t)usz - 8 > cap) return -1;
-    /* bomb guard: a back-reference token is 2 stream bytes writing at most 257 (c.java u()) */
-    if ((uint64_t)usz - 8 > (uint64_t)((plen - 4) / 2) * 257) return -1;
+    uint32_t usz = wire_usz_checked(pl, plen, frame_be);
+    if (!usz || (size_t)usz - 8 > cap) return -1;
     size_t n = 0, r = 0, f = 0, s = 8, p = 8, d = 4;
     uint32_t i = 0;
     size_t aa[256] = {0};
@@ -1479,12 +1496,8 @@ int64_t q_wire_uncompress_into(const uint8_t* pl, size_t plen, int frame_be, uin
 /* Decompress a compressed frame's PAYLOAD (bytes after the 8-byte header: uint32 uncompressed total, then tokens).
  * The claimed size is capped; a corrupt frame returns 'domain, never scribbles. */
 ray_t* q_wire_uncompress_payload(const uint8_t* pl, size_t plen, int frame_be) {
-    if (plen < 6)
-        return q_err(QE_DOMAIN);
-    uint32_t usz = wire_usz(pl, frame_be);
-    if (usz < 9 || usz > Q_WIRE_MSG_MAX)
-        return q_err(QE_DOMAIN);
-    if ((uint64_t)usz - 8 > (uint64_t)((plen - 4) / 2) * 257)
+    uint32_t usz = wire_usz_checked(pl, plen, frame_be);
+    if (!usz)
         return q_err(QE_DOMAIN);
     uint8_t* dst = (uint8_t*)ray_alloc_raw(usz - 8);
     if (!dst) return q_err(QE_WSFULL);
@@ -1493,6 +1506,117 @@ ray_t* q_wire_uncompress_payload(const uint8_t* pl, size_t plen, int frame_be) {
         return q_err(QE_DOMAIN);
     }
     return ray_raw_take(dst, usz - 8);
+}
+
+/* The longest back-reference copy: 2 + n bytes, n a byte. */
+#define LZ_REF_MAX 257
+/* A history this size, and a decode window as large as a file read's, keep the streamed path's scratch fixed. */
+#define LZ_WINDOW ((size_t)256 << 10)
+
+/* q_wire_uncompress_into's tokens over a sliding window of output.  A back-reference copies from the position its
+ * slot last recorded, however old: a slot whose position slides out of the window first keeps a snapshot of the
+ * LZ_REF_MAX bytes there.  The window starts with the 8 header bytes, which read as zero. */
+struct q_wire_lz {
+    const uint8_t* pl;
+    size_t plen, d;
+    size_t usz, s, p;          /* positions count from the frame start, header included */
+    size_t base, cons, wcap;   /* win[0] is position base; cons is the next position read */
+    uint32_t f, i;
+    bool bad;
+    uintptr_t rel;             /* a disposable stream: tokens below here are released; 0 = the caller keeps them */
+    size_t aa[256];
+    uint8_t snap[256][LZ_REF_MAX];
+    uint8_t win[];
+};
+
+/* Tokens until the stream ends or the window has no room for the longest copy. */
+static void lz_produce(q_wire_lz_t* z) {
+    const uint8_t* pl = z->pl;
+    uint8_t* w = z->win;
+    size_t plen = z->plen, d = z->d, usz = z->usz, s = z->s, p = z->p, b = z->base;
+    size_t lim = b + z->wcap - LZ_REF_MAX;
+    uint32_t f = z->f, i = z->i;
+    while (s < usz && s <= lim) {
+        if (i == 0) {
+            if (d >= plen) goto bad;
+            f = pl[d++];
+            i = 1;
+        }
+        size_t n = 0;
+        if (f & i) {
+            if (d + 1 >= plen || s + 2 > usz) goto bad;
+            uint8_t h = pl[d++];
+            size_t r = z->aa[h];
+            n = pl[d++];
+            if (s + 2 + n > usz) goto bad;
+            const uint8_t* src = r >= b ? w + (r - b) : z->snap[h];
+            uint8_t* o = w + (s - b);
+            for (size_t m = 0; m < 2 + n; m++) o[m] = src[m];   /* forward: an overlapping copy repeats */
+            s += 2;
+        } else {
+            if (d >= plen) goto bad;
+            w[s++ - b] = pl[d++];
+        }
+        while (p < s - 1) { z->aa[w[p - b] ^ w[p + 1 - b]] = p; p++; }
+        if (f & i) p = s += n;
+        i *= 2;
+        if (i == 256) i = 0;
+    }
+    z->d = d; z->s = s; z->p = p; z->f = f; z->i = i;
+    return;
+bad:
+    z->bad = true;
+}
+
+/* Once every produced byte is read and the window is full: keep the last LZ_REF_MAX, snapshotting each slot that
+ * leaves (all LZ_REF_MAX of its bytes are already decoded), then decode on. */
+static void lz_advance(q_wire_lz_t* z) {
+    size_t nb = z->s - LZ_REF_MAX;
+    for (int h = 0; h < 256; h++)
+        if (z->aa[h] >= z->base && z->aa[h] < nb) memcpy(z->snap[h], z->win + (z->aa[h] - z->base), LZ_REF_MAX);
+    memmove(z->win, z->win + (nb - z->base), LZ_REF_MAX);
+    z->base = nb;
+    if (z->rel) wire_drop(&z->rel, z->pl + z->d);
+    lz_produce(z);
+}
+
+q_wire_lz_t* q_wire_lz_open(const uint8_t* pl, size_t plen, int frame_be, size_t window) {
+    uint32_t usz = wire_usz_checked(pl, plen, frame_be);
+    if (!usz) return NULL;
+    window = window < 2 * LZ_REF_MAX ? 2 * LZ_REF_MAX : window > LZ_WINDOW ? LZ_WINDOW : window;
+    q_wire_lz_t* z = (q_wire_lz_t*)calloc(1, sizeof *z + window);
+    if (!z) return NULL;
+    z->pl = pl;
+    z->plen = plen;
+    z->d = 4;
+    z->usz = usz;
+    z->s = z->p = z->cons = 8;
+    z->wcap = window;
+    lz_produce(z);
+    return z;
+}
+
+int q_wire_lz_read(q_wire_lz_t* z, uint8_t* dst, size_t n) {
+    for (;;) {
+        size_t k = z->s - z->cons < n ? z->s - z->cons : n;
+        memcpy(dst, z->win + (z->cons - z->base), k);
+        z->cons += k;
+        dst += k;
+        n -= k;
+        if (!n) return 0;
+        if (z->bad || z->s == z->usz) return -1;
+        lz_advance(z);
+    }
+}
+
+bool q_wire_lz_close(q_wire_lz_t* z) {
+    while (!z->bad && z->s < z->usz) {
+        z->cons = z->s;
+        lz_advance(z);
+    }
+    bool ok = !z->bad && z->d == z->plen;
+    free(z);
+    return ok;
 }
 
 ray_t* q_wire_deserialize(ray_t* bytes) { return q_wire_deserialize_ex(bytes, NULL); }
@@ -1533,4 +1657,50 @@ ray_t* q_wire_deserialize_ex(ray_t* bytes, int* sent_err) {
     if (sent_err && r && RAY_IS_ERR(r) && c.top_err_ok && c.rem == 0) *sent_err = 1;
     if (ub) ray_release(ub);
     return rd_finish(&c, r);
+}
+
+ray_t* q_wire_read_compressed(const uint8_t* pl, size_t plen, int frame_be, bool disposable,
+                              int* sent_err, int* value_err, bool* corrupt) {
+    *sent_err = *value_err = 0;
+    *corrupt = true;
+    uint32_t usz = wire_usz_checked(pl, plen, frame_be);
+    if (!usz) return NULL;
+    size_t len = usz - 8;
+    rcur_t c = {0};
+    ray_t* ub = NULL;
+    q_wire_lz_t* lz = NULL;
+    /* Streaming pays once the payload outgrows the scratch it needs: the history and a file read's window. */
+    if (len <= LZ_WINDOW + Q_WIRE_FILE_WINDOW) {
+        ub = q_wire_uncompress_payload(pl, plen, frame_be);
+        if (RAY_IS_ERR(ub)) { ray_error_free(ub); return NULL; }
+        c.p = (const uint8_t*)ray_data(ub);
+        c.rem = len;
+    } else {
+        c.lz = lz = q_wire_lz_open(pl, plen, frame_be, LZ_WINDOW);
+        c.cap = Q_WIRE_FILE_WINDOW;
+        c.buf = (uint8_t*)malloc(c.cap);
+        if (!lz || !c.buf) {
+            if (lz) q_wire_lz_close(lz);
+            free(c.buf);
+            return NULL;
+        }
+        c.p = c.buf;
+        c.frem = len;
+        if (disposable) lz->rel = wire_rel_start(pl);
+    }
+    size_t consumed = 0;
+    int verr = 0;
+    ray_t* r = rd_top(&c, len, &consumed, frame_be, lz ? WIRE_STREAM : Q_WIRE_LIVE, &verr);
+    *corrupt = lz && !q_wire_lz_close(lz);
+    free(c.buf);
+    if (ub) ray_release(ub);
+    bool whole = consumed == len && !*corrupt;
+    if (r && whole && (!RAY_IS_ERR(r) || verr || c.top_err_ok)) {
+        *value_err = verr;
+        *sent_err = c.top_err_ok;
+        return r;
+    }
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); q_err_drop(); }   /* a rejected -128h text must not caption 'badmsg */
+    else if (r) ray_release(r);
+    return NULL;
 }

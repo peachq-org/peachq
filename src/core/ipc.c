@@ -34,8 +34,8 @@
  *              length INCLUDES the header; byte 3 is its high byte at
  *              capability 5); both endiannesses are read, little-endian is
  *              emitted.  The frame limit is the negotiated one.  Compressed inbound
- *              frames (byte 2 == 1) decompress via
- *              q_wire_uncompress_payload before routing — Phase F.  EMIT
+ *              frames (byte 2 == 1) decode through
+ *              q_wire_read_compressed — Phase F.  EMIT
  *              mirrors it: a frame is compressed on send (q_wire_compress)
  *              only when the peer negotiated compression (handshake
  *              capability >= 1) AND the peer is not this host — the
@@ -386,18 +386,21 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle, int64
 
 /* dotz.md `.z.bm`: on a malformed inbound data structure, fire the msg
  * validator with the 2-list (handle;msgBytes) BEFORE the close/.z.pc that
- * follows.  msgBytes = the (already-decompressed) payload bytes as a byte
- * vector, built only when a handler is installed.  Errors are logged and
- * swallowed like the lifecycle hooks. */
+ * follows.  msgBytes = the payload bytes as a byte vector, decompressed again
+ * when the structure, not the compression, was bad (`unzip`), built only when
+ * a handler is installed.  Errors are logged and swallowed like the lifecycle
+ * hooks. */
 static void hook_call_badmsg(ray_poll_t* poll, int64_t handle, int64_t fd, int64_t stamp,
-                             const uint8_t* bytes, size_t len)
+                             const uint8_t* bytes, size_t len, bool unzip, int swap)
 {
     ray_t* fn = hook_lookup(IPC_HOOK_BADMSG);
     if (!fn) return;
-    ray_t* mb = ray_vec_new(RAY_BYTE_ONLY, (int64_t)len);
+    ray_t* mb = unzip ? q_wire_uncompress_payload(bytes, len, swap) : ray_vec_new(RAY_BYTE_ONLY, (int64_t)len);
     if (!mb || RAY_IS_ERR(mb)) { if (mb) ray_error_free(mb); return; }
-    memcpy(ray_data(mb), bytes, len);
-    mb->len = (int64_t)len;
+    if (!unzip) {
+        memcpy(ray_data(mb), bytes, len);
+        mb->len = (int64_t)len;
+    }
     int32_t hv = hook_handle(fd, stamp);
     ray_t* h = make_i32(hv);
     if (!h || RAY_IS_ERR(h)) {
@@ -573,13 +576,24 @@ static void queue_response(ray_poll_t* poll, ray_selector_t* sel, ray_t* result,
  * the frame length already delimits the message, so the error is returned
  * and the stream stays in sync.  Any other decode failure, or trailing
  * bytes, returns NULL: a malformed structure, the caller closes the
- * connection (dotz.md `.z.bm`).  p is a detached payload only .z.bm reads
+ * connection (dotz.md `.z.bm`).  A compressed payload sets *corrupt when the
+ * compression itself is bad.  p is a detached payload only .z.bm reads
  * again, so without the hook a large one is released as it decodes. */
-static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
-                                 int* is_wire_err, int* value_err)
+static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, bool zip, int swap,
+                                 int* is_wire_err, int* value_err, bool* corrupt)
 {
+    int wire_err = 0, verr = 0;
     if (is_wire_err) *is_wire_err = 0;
     if (value_err) *value_err = 0;
+    *corrupt = false;
+    /* .z.bm is handed every byte of a malformed payload, so while it is set the payload is kept whole */
+    bool disposable = plen >= Q_WIRE_RELEASE_CHUNK && !hook_lookup(IPC_HOOK_BADMSG);
+    if (zip) {
+        ray_t* v = q_wire_read_compressed(p, plen, swap, disposable, &wire_err, &verr, corrupt);
+        if (is_wire_err) *is_wire_err = wire_err;
+        if (value_err) *value_err = verr;
+        return v;
+    }
     if (plen == 0) return NULL;
     if (p[0] == 0x80) {                     /* wire error -128h: 0x80 + text cstr */
         const uint8_t* nul = memchr(p + 1, 0, plen - 1);
@@ -588,10 +602,7 @@ static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
         return q_err_from_text((const char*)(p + 1), (size_t)(nul - (p + 1)));
     }
     size_t consumed = 0;
-    int verr = 0;
-    /* .z.bm is handed every byte of a malformed payload, so while it is set the payload is kept whole */
-    q_wire_mode_t mode = plen >= Q_WIRE_RELEASE_CHUNK && !hook_lookup(IPC_HOOK_BADMSG) ? Q_WIRE_DISPOSABLE : Q_WIRE_LIVE;
-    ray_t* v = q_wire_read_obj_ex(p, plen, &consumed, swap, mode, &verr);
+    ray_t* v = q_wire_read_obj_ex(p, plen, &consumed, swap, disposable ? Q_WIRE_DISPOSABLE : Q_WIRE_LIVE, &verr);
     if (!v) return NULL;
     if (RAY_IS_ERR(v) && !(verr && consumed == plen)) { ray_error_free(v); return NULL; }
     if (consumed != plen) { ray_release(v); return NULL; }
@@ -601,15 +612,15 @@ static ray_t* ipc_decode_payload(const uint8_t* p, size_t plen, int swap,
 
 /* Dispatch one inbound request (msgtype 0/1) with the connection context set.
  * On success the caller owns *out_result. On corruption return -1 for .z.bm. */
-static int ipc_dispatch(uint8_t msgtype, uint8_t* payload, size_t plen,
-                        int swap, ray_t** out_result)
+static int ipc_dispatch(uint8_t msgtype, uint8_t* payload, size_t plen, bool zip,
+                        int swap, ray_t** out_result, bool* corrupt)
 {
     *out_result = NULL;
     q_err_drop();   /* request-entry error-payload backstop (q_repl's twin) —
                        a prior request's uncaught 'name text must not caption
                        this request's unrelated error */
     int value_err;
-    ray_t* msg = ipc_decode_payload(payload, plen, swap, NULL, &value_err);
+    ray_t* msg = ipc_decode_payload(payload, plen, zip, swap, NULL, &value_err, corrupt);
     if (!msg) return -1;
     if (value_err) {                        /* answered like an evaluation error; async drops it */
         *out_result = msg;
@@ -1099,23 +1110,8 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     sel->rx.read_fn = ipc_read_header;
     ipc_next_read(poll, sel, KDB_HDR_LEN);
 
-    /* A corrupt compressed frame keeps its raw bytes: .z.bm reports what arrived. */
     uint8_t* pdata = payload->data;
-    ray_t*   uz    = NULL;
     bool     zbad  = false;
-    if (zip) {
-        uz = q_wire_uncompress_payload(payload->data, (size_t)plen, swap);
-        if (!uz || RAY_IS_ERR(uz)) {
-            if (uz) ray_error_free(uz);
-            uz = NULL;
-            zbad = true;
-        } else {
-            ray_poll_rx_release(poll, payload);
-            payload = NULL;
-            pdata = (uint8_t*)ray_data(uz);
-            plen  = (size_t)uz->len;
-        }
-    }
 
     /* Response frame (or the ASYNC frame an `h[]` waits for): deposit it
      * for the waiter on this conn instead of evaluating it.  A response nobody waits for has
@@ -1126,12 +1122,10 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     bool async_taken = msgtype == RAY_IPC_MSG_ASYNC && cd->sync_async && !cd->sync_ready;
     if (msgtype == RAY_IPC_MSG_RESP || async_taken) {
         int is_wire_err = 0;
-        ray_t* obj = zbad ? NULL : ipc_decode_payload(pdata, (size_t)plen, swap,
-                                                      &is_wire_err, NULL);
+        ray_t* obj = ipc_decode_payload(pdata, (size_t)plen, zip, swap, &is_wire_err, NULL, &zbad);
         if (!obj) {              /* malformed data structure — .z.bm (dotz.md) */
-            hook_call_badmsg(poll, id, sel->fd, cd->open_ns, pdata, (size_t)plen);  /* (1) */
+            hook_call_badmsg(poll, id, sel->fd, cd->open_ns, pdata, (size_t)plen, zip && !zbad, swap);  /* (1) */
             ray_poll_rx_release(poll, payload);
-            if (uz) ray_release(uz);
             /* the hook may itself have closed this handle — revalidate
              * before touching cd */
             ray_selector_t* cur = ray_poll_get(poll, id);
@@ -1147,7 +1141,6 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             return NULL;
         }
         ray_poll_rx_release(poll, payload);
-        if (uz) ray_release(uz);
         if (async_taken) {
             cd->sync_resp  = obj;
             cd->sync_ready = true;
@@ -1184,7 +1177,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     cd->cur_sync_seq = seq;
 
     ray_t* result = NULL;
-    int rc = zbad ? -1 : ipc_dispatch(msgtype, pdata, (size_t)plen, swap, &result);
+    int rc = ipc_dispatch(msgtype, pdata, (size_t)plen, zip, swap, &result, &zbad);
 
     ipc_ctx_set(prev_handle, prev_poll);
     ray_eval_set_restricted(prev_restricted);
@@ -1196,7 +1189,7 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     if (live) cd->cur_sync_seq = prev_seq;
 
     if (rc != 0) {           /* malformed data structure — .z.bm (dotz.md) */
-        hook_call_badmsg(poll, id, sel->fd, cd->open_ns, pdata, (size_t)plen);      /* (1) */
+        hook_call_badmsg(poll, id, sel->fd, cd->open_ns, pdata, (size_t)plen, zip && !zbad, swap);  /* (1) */
         if (msgtype == RAY_IPC_MSG_SYNC) {
             /* bare 'badmsg to the requester (3) — the hook may have closed
              * this handle, so revalidate before writing to its fd */
@@ -1208,12 +1201,10 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
             }
         }
         ray_poll_rx_release(poll, payload);
-        if (uz) ray_release(uz);
         ray_poll_deregister(poll, id);        /* close + .z.pc (2) */
         return NULL;
     }
     ray_poll_rx_release(poll, payload);
-    if (uz) ray_release(uz);
 
     /* Send response for sync messages — unless the callback deferred THIS
      * frame's (`-30!(::)`): its reply is owed later by handle, or already went
