@@ -1453,10 +1453,11 @@ ray_t* q_wire_uncompress_payload(const uint8_t* pl, size_t plen, int frame_be) {
         return q_err(QE_DOMAIN);
     uint8_t* dst = (uint8_t*)ray_alloc_raw(usz - 8);
     if (!dst) return q_err(QE_WSFULL);
-    ray_t* out = q_wire_uncompress_into(pl, plen, frame_be, dst, usz - 8) < 0
-                     ? q_err(QE_DOMAIN) : ray_vec_from_raw(RAY_BYTE_ONLY, dst, (int64_t)(usz - 8));
-    ray_free_raw(dst);
-    return out;
+    if (q_wire_uncompress_into(pl, plen, frame_be, dst, usz - 8) < 0) {
+        ray_free_raw(dst);
+        return q_err(QE_DOMAIN);
+    }
+    return ray_raw_take(dst, usz - 8);
 }
 
 ray_t* q_wire_deserialize(ray_t* bytes) { return q_wire_deserialize_ex(bytes, NULL); }
