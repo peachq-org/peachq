@@ -96,8 +96,9 @@ static ray_t* uniques_at(ray_t* x, ray_t* ix) {
     ray_release(ix);
     if (!r || RAY_IS_ERR(r)) return r ? r : q_err(QE_TYPE);
     void* d = ray_data(r);
+    bool nulls = (r->attrs & RAY_ATTR_HAS_NULLS) != 0;
     for (int64_t g = 0; g < m; g++) {
-        int nul = ray_vec_is_null(r, g);
+        int nul = nulls && ray_vec_is_null(r, g);
         switch (r->type) {
             case RAY_I64: RAY_TEMPORAL64_CASES: if (nul) ((int64_t*)d)[g] = NULL_I64; break;
             case RAY_I32: RAY_TEMPORAL32_CASES: if (nul) ((int32_t*)d)[g] = NULL_I32; break;
@@ -134,7 +135,8 @@ static ray_t* sorted_distinct(ray_t* x) {
 }
 
 /* A typed vector's uniques are its groups' first rows: the group core's direct index where it takes the list, else
- * the items self-Find answers with their own row.  A non-null NaN misses itself (Find's count) and is kept. */
+ * the rows the hash build opens a key at (ray_distinct_rows_fn), which are the items self-Find answers with their
+ * own row.  A non-null NaN misses itself (Find's count) and is kept. */
 static ray_t* vec_distinct(ray_t* x) {
     agg_groups_t groups = { 0 };
     int direct = agg_group_keys_direct(&x, 1, q_count(x), &groups);
@@ -145,6 +147,11 @@ static ray_t* vec_distinct(ray_t* x) {
         if (!ix || RAY_IS_ERR(ix)) return ix ? ix : q_err(QE_WSFULL);
         return uniques_at(x, ix);
     }
+    if (ray_is_vec(x) && x->type != RAY_SYM) {
+        ray_t* ix = ray_distinct_rows_fn(x);
+        return RAY_IS_ERR(ix) ? ix : uniques_at(x, ix);
+    }
+    /* Find meets an enumeration with its symbols, and reads a symbol list's first rows off its ids */
     ray_t* f = q_search_find(x, x);
     if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_TYPE);
     f = ray_cow(f);

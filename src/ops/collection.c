@@ -975,6 +975,32 @@ int atom_eq(ray_t* a, ray_t* b) {
 /* Forward declaration */
 ray_t* list_to_typed_vec(ray_t* list, int8_t orig_vec_type);
 
+/* The rows of typed vector x that open a key, ascending, into p (room for every row): the first of each, and every
+ * non-null NaN (it equals nothing) — the self-Find's build pass, kept to the rows that answer themselves.  Their
+ * count; *err is the owned error. */
+static int64_t distinct_rows(ray_t* x, int64_t* p, ray_t** err) {
+    int64_t n = x->len, m = 0;
+    hashset_t hs;
+    *err = hashset_build(&hs, x, NULL, p);
+    if (*err) return 0;
+    ray_release(hs.block);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t first = p[i] == i || p[i] == HS_EMPTY;
+        p[m] = i;
+        m += first;
+    }
+    return m;
+}
+
+ray_t* ray_distinct_rows_fn(ray_t* x) {
+    ray_t* rows = ray_vec_new(RAY_I64, x->len > 0 ? x->len : 1);
+    ray_t* err = NULL;
+    if (RAY_IS_ERR(rows)) return rows;
+    rows->len = distinct_rows(x, (int64_t*)ray_data(rows), &err);
+    if (err) ray_release(rows);
+    return err ? err : rows;
+}
+
 /* Eager vector dedup — called by the DAG executor's OP_DISTINCT case.
  * Factored out so the executor doesn't go through ray_distinct_fn, which
  * is now a lazy producer for vectors and would re-wrap into a chain. */
@@ -1056,16 +1082,12 @@ ray_t* distinct_vec_eager(ray_t* x) {
         }
     }
 
-    hashset_t hs;
-    ray_t* err = hashset_build(&hs, x, NULL, idx);
+    ray_t* err = NULL;
+    int64_t count = distinct_rows(x, idx, &err);
     if (err) {
         if (idx != idx_stack) ray_sys_free(idx);
         return err;
     }
-    ray_release(hs.block);
-    int64_t count = 0;
-    for (int64_t i = 0; i < len; i++)
-        if (idx[i] == i || idx[i] == HS_EMPTY) idx[count++] = i;
 
     /* Sort unique indices by value for numeric/temporal types — preserves
      * pre-existing distinct semantics.  qsort-based; was O(count^2). */
