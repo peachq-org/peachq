@@ -5,7 +5,7 @@
  * Three lanes carry every numeric pair this file admits: BYTE (the 1-byte tags, whose
  * only null is the char blank, and no tolerance), INT (int64, nulls as NULL_I64)
  * and DBL (double, nulls as NaN).  A same-type temporal rides INT on its own
- * PAYLOAD — a common unit would buy nothing and overflow i64 past year 2292.
+ * PAYLOAD — a common unit would buy nothing and overflow i64 past year 2292.  % alone reads it on DBL, below.
  * A symbol rides INT for = and <> alone, as its interned id.  A guid pair rides a fourth, GUID, for = <> & | ^,
  * as its sixteen bytes, the scalar kernel's memcmp: a null is all zero bytes, so a null equals a null
  * (basics/comparison.md:187).  Each operand is brought to its lane's width a run at a time — an already-wide
@@ -36,12 +36,12 @@
  * Overflow is left alone: two's-complement wrap in unsigned space, whose
  * landing on a sentinel (`0W+1` is 0N) is incidental and stays so.
  *
- * + - * div mod beside a float or real, and % xexp xlog on every plain number,
+ * + - * div mod beside a float or real, % on every plain number or temporal, and xexp xlog on every plain number,
  * ride DBL instead: ops/arith.c answers a null for either null operand, else
  * reads each through as_f64 (`0W` a large finite), applies one IEEE op and
  * answers promote_float_type's tag (mod its grid's, div x's, % xexp xlog a float).  The
  * lane reads nulls as NaN, which every op propagates, narrows a real through
- * `float` and writes every NaN as the null.  A char and a temporal stay out.
+ * `float` and writes every NaN as the null.  A char stays out, and so does a temporal but under %.
  */
 #include "qlang/q_count.h"
 #include "qlang/ops/q_vecop.h"
@@ -96,7 +96,7 @@ static int byte_tag(int8_t t) { return t == RAY_BOOL || ray_is_bytelike(t); }
 static int int_tag(int8_t t) {
     return t == RAY_I64 || t == RAY_I32 || t == RAY_I16 || ray_is_bytelike(t) || RAY_IS_TEMPORAL(t);
 }
-/* Every tag the lanes read; the datetime stays out, its tolerance band being
+/* Every tag the compare and pick lanes read; the datetime stays out, its tolerance band being
  * one q_type_is_float_tag does not name. */
 static int lane_tag(int8_t t) { return q_type_is_num_tag(t) || t == RAY_CHARV || RAY_IS_TEMPORAL(t); }
 /* = <> and ^ read a symbol as its interned id, which a vector holds only on the runtime domain: a loaded file's ids
@@ -134,12 +134,14 @@ static void widen_f(double* o, const void* s, int8_t t, int64_t n) {
             for (int64_t i = 0; i < n; i++) o[i] = p[i] == NULL_I16 ? NULL_F64 : (double)p[i];
             break;
         }
-        case RAY_I32: {
+        case RAY_I32:
+        RAY_TEMPORAL32_CASES: {
             const int32_t* p = s;
             for (int64_t i = 0; i < n; i++) o[i] = p[i] == NULL_I32 ? NULL_F64 : (double)p[i];
             break;
         }
-        case RAY_I64: {
+        case RAY_I64:
+        RAY_TEMPORAL64_CASES: {
             const int64_t* p = s;
             for (int64_t i = 0; i < n; i++) o[i] = p[i] == NULL_I64 ? NULL_F64 : (double)p[i];
             break;
@@ -208,7 +210,7 @@ enum { LANE_RUN = 1024 };
 
 static const double* flt_run(double* buf, const arg_t* a, int64_t i, int64_t m) {
     if (!a->p) return &a->a.d;
-    if (a->t == RAY_F64) return (const double*)a->p + i;
+    if (a->t == RAY_F64 || RAY_IS_TEMPORALF(a->t)) return (const double*)a->p + i;
     widen_f(buf, (const char*)a->p + i * ray_type_sizes[a->t], a->t, m);
     return buf;
 }
@@ -606,8 +608,11 @@ static int ns_body(const vctx_t* c, int64_t i0, int64_t m) {
 
 /* The double lane's tag: % xexp xlog answer make_f64 for every pair, + - * div mod need a float side, mod answers
  * its grid and div x's (div_type: an int x floors to its int).  0 = not this lane's. */
+/* % reads a temporal as its payload, as ray_div_fn's as_f64 does */
+static int float_operand(vop_t op, int8_t t) { return q_type_is_num_tag(t) || (op == VO_DIV && temporal_tag(t)); }
+
 static int8_t float_rt(vop_t op, int8_t xt, int8_t yt) {
-    if (!q_type_is_num_tag(xt) || !q_type_is_num_tag(yt)) return 0;
+    if (!float_operand(op, xt) || !float_operand(op, yt)) return 0;
     if (op >= VO_DIV) return RAY_F64;
     if (!q_type_is_float_tag(xt) && !q_type_is_float_tag(yt)) return 0;
     if (op == VO_MOD) return mod_type(xt, yt);
