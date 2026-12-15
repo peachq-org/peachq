@@ -35,12 +35,13 @@ int q_dollar_names_field(ray_t* t);
  * ("j"$-2.5 is -3, IsItQ on q 5.0.20260723; ref/div.md:24), and past tag's
  * range, ±inf included, its ±0W (`long$0w is 0W, ref/cast.md; qcheck
  * t/review.q:3 needs "j"$1e300 -> 0W).  Not for a NaN.  Inline: compute
- * lanes read it per element. */
+ * lanes read it per element, and with tag constant a 32-bit target converts as
+ * an int32, which x86-64-v2 vectorises. */
 static inline int64_t q_dollar_float_lane(int8_t tag, double v) {
     int64_t w = 0;
-    ray_type_inf(tag, v > 0, &w);
+    ray_type_inf(tag, true, &w);
     double r = round(v);
-    return (v > 0 ? r >= (double)w : r <= (double)w) ? w : (int64_t)r;
+    return r >= (double)w ? w : r <= -(double)w ? -w : w <= INT32_MAX ? (int32_t)r : (int64_t)r;
 }
 
 /* Convert x to the tag type with q semantics: a boxed list distributes per

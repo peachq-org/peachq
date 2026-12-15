@@ -242,15 +242,26 @@ static void put_int(void* d, int8_t tag, int64_t i, int64_t v, int null) {
     else ((int16_t*)d)[i] = null ? NULL_I16 : (int16_t)v;
 }
 
+/* One loop per (source, target width): the hoisted width leaves a plain typed loop the compiler can tighten. */
+#define FLOAT_INT(TS, LANE)                                                        \
+    for (int64_t i = i0; i < i1; i++) {                                            \
+        double v = ((const TS*)c->src)[i];                                         \
+        int null = isnan(v);                                                       \
+        put_int(c->dst, LANE, i, null ? 0 : q_dollar_float_lane(LANE, v), null);   \
+        any |= null;                                                               \
+    }
+#define FLOAT_INT_BY_WIDTH(TS)                                                     \
+    do {                                                                           \
+        if (c->tag == RAY_I64) FLOAT_INT(TS, RAY_I64)                              \
+        else if (c->tag == RAY_I32) FLOAT_INT(TS, RAY_I32)                         \
+        else FLOAT_INT(TS, RAY_I16)                                                \
+    } while (0)
+
 static int float_int_rows(void* ctx, int64_t i0, int64_t i1) {
     const cast_rows_t* c = ctx;
     int any = 0;
-    for (int64_t i = i0; i < i1; i++) {
-        double v = c->st == RAY_F64 ? ((const double*)c->src)[i] : (double)((const float*)c->src)[i];
-        int null = isnan(v);
-        put_int(c->dst, c->tag, i, null ? 0 : q_dollar_float_lane(c->tag, v), null);
-        any |= null;
-    }
+    if (c->st == RAY_F64) FLOAT_INT_BY_WIDTH(double);
+    else FLOAT_INT_BY_WIDTH(float);
     return any;
 }
 

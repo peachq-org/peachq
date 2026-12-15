@@ -235,8 +235,8 @@ $(BUILD_DIR)/src/qlang/%.win.o: WIN_CFLAGS += -Wmissing-prototypes
 # `#pragma GCC optimize` drops -fno-signed-zeros, and the lanes must fold as the kernels do.
 # Clang vectorizes at -O2 already and rejects the cost-model flag.
 VEC_CFLAGS = $(if $(shell $(CC) -dM -E -x c /dev/null 2>/dev/null | grep __clang__),,-ftree-vectorize -fvect-cost-model=dynamic)
-$(BUILD_DIR)/src/qlang/ops/q_vecop.o $(BUILD_DIR)/src/ops/agg_reduce.o: CFLAGS += $(VEC_CFLAGS)
-$(BUILD_DIR)/src/qlang/ops/q_vecop.win.o $(BUILD_DIR)/src/ops/agg_reduce.win.o: WIN_CFLAGS += -ftree-vectorize -fvect-cost-model=dynamic
+$(BUILD_DIR)/src/qlang/ops/q_vecop.o $(BUILD_DIR)/src/ops/agg_reduce.o $(BUILD_DIR)/src/qlang/ops/q_dollar.o: CFLAGS += $(VEC_CFLAGS)
+$(BUILD_DIR)/src/qlang/ops/q_vecop.win.o $(BUILD_DIR)/src/ops/agg_reduce.win.o $(BUILD_DIR)/src/qlang/ops/q_dollar.win.o: WIN_CFLAGS += -ftree-vectorize -fvect-cost-model=dynamic
 # Without -fsigned-zeros the vectoriser drops a float fold's leading 0+, so a sum of -0f items answered -0f or 0f by its length.
 $(BUILD_DIR)/src/ops/agg_reduce.o: CFLAGS += -fsigned-zeros
 $(BUILD_DIR)/src/ops/agg_reduce.win.o: WIN_CFLAGS += -fsigned-zeros
