@@ -319,19 +319,35 @@ static bool may_hold_nulls(const ray_t* x) {
     } while (0)
 
 /* What one aggregate needs of reduce_range's scan and no more: the scan of everything costs a sum, an average or an
- * extreme two to three times its own loop. */
+ * extreme two to three times its own loop.  The double sum in item order is the exact integer sum while every partial
+ * is exact, as it is while every live item lies in [-edge, edge), a power of two with n*edge <= 2^53.  Biased by edge
+ * such an item is below 2*edge, so the OR of a block shows whether all of it is.  The blocks that are have their sum
+ * taken as SUM_LIVE takes it and converted once; from the first that is not, the items are added in order. */
 #define AVG_I(T, SENT, HAS_NULLS) \
     do { \
         const T* d = (const T*)ray_data(x); \
-        double sum_d = 0; \
-        int64_t live_n = 0; \
-        for (int64_t i = start; i < end; i++) { \
-            T raw = d[i]; \
-            bool live = !(HAS_NULLS) || raw != (T)(SENT); \
-            sum_d += (double)(live ? (int64_t)raw : 0); \
-            live_n += live; \
+        uint64_t room = ((uint64_t)1 << 53) / (uint64_t)(end > start ? end - start : 1); \
+        uint64_t edge = (uint64_t)1 << (63 - __builtin_clzll(room)), all = 0, nulls = 0; \
+        int64_t i = start; \
+        while (i < end) { \
+            int64_t stop = end - i < 1024 ? end : i + 1024; \
+            uint64_t seen = 0, block = 0, block_nulls = 0; \
+            for (int64_t j = i; j < stop; j++) { \
+                bool null = (HAS_NULLS) && d[j] == (T)(SENT); \
+                seen |= null ? edge : (uint64_t)(int64_t)d[j] + edge; \
+                block += (uint64_t)(int64_t)d[j]; \
+                block_nulls += null; \
+            } \
+            if (seen >= 2 * edge) break; \
+            all += block; nulls += block_nulls; i = stop; \
         } \
-        acc->sum_d = sum_d; acc->cnt = live_n; \
+        double sum_d = (double)(int64_t)(all - nulls * (uint64_t)(int64_t)(T)(SENT)); \
+        for (; i < end; i++) { \
+            bool live = !(HAS_NULLS) || d[i] != (T)(SENT); \
+            sum_d += (double)(live ? (int64_t)d[i] : 0); \
+            nulls += !live; \
+        } \
+        acc->sum_d = sum_d; acc->cnt = (end - start) - (int64_t)nulls; \
     } while (0)
 
 /* An integer extreme is exact in any order, so from 16 items up 16 running bests stand side by side for the vectoriser
@@ -359,15 +375,31 @@ static bool may_hold_nulls(const ray_t* x) {
         acc->FIELD = best; acc->cnt = (HAS_NULLS) ? best != (T)(FAR) : end - start; \
     } while (0)
 
+/* An integer product wraps, so it is exact in any order: 8 running products cut the multiply's chain from item to
+ * item.  A null multiplies by 1. */
+#define PROD_I(T, SENT, HAS_NULLS) \
+    do { \
+        const T* d = (const T*)ray_data(x); \
+        uint64_t lane[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }, prod = 1; \
+        int64_t i = start; \
+        for (; i + 8 <= end; i += 8) \
+            for (int k = 0; k < 8; k++) \
+                lane[k] *= !(HAS_NULLS) || d[i + k] != (T)(SENT) ? (uint64_t)(int64_t)d[i + k] : 1; \
+        for (; i < end; i++) prod *= !(HAS_NULLS) || d[i] != (T)(SENT) ? (uint64_t)(int64_t)d[i] : 1; \
+        for (int k = 0; k < 8; k++) prod *= lane[k]; \
+        acc->prod_i = (int64_t)prod; \
+    } while (0)
+
 /* A min starts from T's greatest value, ~SENT, and a max from its least, SENT: a null for a signed T, 0 for a byte. */
 #define FOLD_I(T, SENT, NULLS) \
     do { \
-        if (op == OP_SUM)      { if (NULLS) SUM_LIVE(T, SENT, 1); else SUM_LIVE(T, SENT, 0); } \
-        else if (op == OP_AVG) { if (NULLS) AVG_I(T, SENT, 1);    else AVG_I(T, SENT, 0); } \
-        else if (op == OP_MIN) { if (NULLS) EXTREME_I(T, SENT, 1, (T)~(T)(SENT), <, min_i); \
-                                 else       EXTREME_I(T, SENT, 0, (T)~(T)(SENT), <, min_i); } \
-        else                   { if (NULLS) EXTREME_I(T, SENT, 1, (T)(SENT), >, max_i); \
-                                 else       EXTREME_I(T, SENT, 0, (T)(SENT), >, max_i); } \
+        if (op == OP_SUM)       { if (NULLS) SUM_LIVE(T, SENT, 1); else SUM_LIVE(T, SENT, 0); } \
+        else if (op == OP_AVG)  { if (NULLS) AVG_I(T, SENT, 1);    else AVG_I(T, SENT, 0); } \
+        else if (op == OP_PROD) { if (NULLS) PROD_I(T, SENT, 1);   else PROD_I(T, SENT, 0); } \
+        else if (op == OP_MIN)  { if (NULLS) EXTREME_I(T, SENT, 1, (T)~(T)(SENT), <, min_i); \
+                                  else       EXTREME_I(T, SENT, 0, (T)~(T)(SENT), <, min_i); } \
+        else                    { if (NULLS) EXTREME_I(T, SENT, 1, (T)(SENT), >, max_i); \
+                                  else       EXTREME_I(T, SENT, 0, (T)(SENT), >, max_i); } \
     } while (0)
 
 /* Of equal floats the first must win (a zero keeps its sign), so the best so far stands still while a block of 8 is
@@ -417,15 +449,17 @@ void ray_reduce_fold(uint16_t op, ray_t* x, int64_t start, int64_t end, reduce_a
         acc->sum_i = sum;
         return;
     }
-    if (op == OP_SUM || op == OP_AVG || op == OP_MIN || op == OP_MAX) switch (x->type) {
-        case RAY_BOOL: RAY_BYTE_CASES:      FOLD_I(uint8_t, 0, 0); return;
-        case RAY_I16:                       FOLD_I(int16_t, NULL_I16, has_nulls); return;
-        case RAY_I32: RAY_TEMPORAL32_CASES: FOLD_I(int32_t, NULL_I32, has_nulls); return;
-        case RAY_I64: RAY_TEMPORAL64_CASES: FOLD_I(int64_t, NULL_I64, has_nulls); return;
-        case RAY_F32:                       FOLD_F(float); return;
-        case RAY_F64: RAY_TEMPORALF_CASES:  FOLD_F(double); return;
-        default: break;
-    }
+    /* FOLD_F would take a float product for a sum: it stays in reduce_range, in item order */
+    if (op == OP_SUM || op == OP_AVG || op == OP_MIN || op == OP_MAX || (op == OP_PROD && !float_family(x->type)))
+        switch (x->type) {
+            case RAY_BOOL: RAY_BYTE_CASES:      FOLD_I(uint8_t, 0, 0); return;
+            case RAY_I16:                       FOLD_I(int16_t, NULL_I16, has_nulls); return;
+            case RAY_I32: RAY_TEMPORAL32_CASES: FOLD_I(int32_t, NULL_I32, has_nulls); return;
+            case RAY_I64: RAY_TEMPORAL64_CASES: FOLD_I(int64_t, NULL_I64, has_nulls); return;
+            case RAY_F32:                       FOLD_F(float); return;
+            case RAY_F64: RAY_TEMPORALF_CASES:  FOLD_F(double); return;
+            default: break;
+        }
     reduce_range(x, start, end, acc, has_nulls, NULL);
 }
 
