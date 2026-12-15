@@ -91,6 +91,7 @@ typedef struct csv_st {
     int64_t* knames;
     char*    kchars;
     int64_t  nkept;
+    ray_sym_batch_t** symbols;    /* per kept column, optional */
     ray_t**  acc;                 /* per kept column: RAY_LIST of parsed atoms */
     int64_t  pend, rows_total, batches;
     q_loader_sink sink;           /* the target: schema oracle + batch sink */
@@ -590,8 +591,11 @@ static ray_t* csv_instant_atom(char c, int64_t ns) {
  * columns accept their own class and every NARROWER one (the promote lattice
  * widened to the frozen char during the sample); a WIDER cell after the sample
  * is the frozen-type-miss law — 'csv, never a truncation. */
-ray_t* q_csv_cell_atom(const q_csv_fmt_t* fmt, char c, const char* f, size_t n) {
-    if (c == 's') return ray_sym(ray_sym_intern_runtime(f, n));
+static ray_t* csv_cell_atom(const q_csv_fmt_t* fmt, char c, const char* f, size_t n, ray_sym_batch_t* batch) {
+    if (c == 's') {
+        int64_t id = ray_sym_batch_intern(batch, f, n);
+        return id < 0 ? NULL : ray_sym(id);
+    }
     if (c == '*') return ray_charv(f, (int64_t)n);
     if (csv_null_tok(f, n)) {
         if (c == 'b') return ray_bool(0);          /* q booleans have no null — "B"$"" is 0b */
@@ -693,6 +697,10 @@ ray_t* q_csv_cell_atom(const q_csv_fmt_t* fmt, char c, const char* f, size_t n) 
         }
         default: return q_err(QE_CSV);
     }
+}
+
+ray_t* q_csv_cell_atom(const q_csv_fmt_t* fmt, char c, const char* f, size_t n) {
+    return csv_cell_atom(fmt, c, f, n, NULL);
 }
 
 /* ---- one row -> fields ----------------------------------------------------- */
@@ -929,7 +937,7 @@ static ray_t* csv_parse_row(csv_st* st, const char* p, size_t n) {
             size_t fn = 0;
             if (j < cnt && st->kchars[k] == 'c') fp = st->fields[j].p, fn = st->fields[j].n;   /* byte-literal */
             else if (j < cnt) csv_fld_text(st, &st->fields[j], &fp, &fn);   /* else the pad: the empty-field null */
-            ray_t* a = q_csv_cell_atom(&st->fmt, st->kchars[k], fp, fn);
+            ray_t* a = csv_cell_atom(&st->fmt, st->kchars[k], fp, fn, st->symbols ? st->symbols[k] : NULL);
             if (!a) bad = q_err(QE_OOM);
             else if (RAY_IS_ERR(a)) {
                 st->rej_class = CSV_RJ_CAST;
@@ -1308,7 +1316,11 @@ static ray_t* csv_freeze(csv_st* st) {
     st->acc = (ray_t**)calloc((size_t)st->nkept, sizeof(ray_t*));
     st->rowvals = (ray_t**)calloc((size_t)st->nkept, sizeof(ray_t*));
     if (!st->acc || !st->rowvals) return q_err(QE_WSFULL);
+    if (!st->info_only) st->symbols = calloc((size_t)st->nkept, sizeof *st->symbols);
     for (int64_t k = 0; k < st->nkept; k++) {
+        /* Reaching the sniff limit gives no upper bound on rows still to come. */
+        if (st->symbols && st->kchars[k] == 's')
+            st->symbols[k] = ray_sym_batch_new(m >= st->sample && m < CSV_DEF_SAMPLE ? 0 : m);
         st->acc[k] = ray_list_new(64);
         if (RAY_IS_ERR(st->acc[k])) {
             ray_t* e = st->acc[k];
@@ -1680,6 +1692,10 @@ static void csv_free(csv_st* st) {
     free(st->kidx);
     free(st->knames);
     free(st->kchars);
+    if (st->symbols) {
+        for (int64_t k = 0; k < st->nkept; k++) ray_sym_batch_free(st->symbols[k]);
+        free(st->symbols);
+    }
     free(st->f_ct);
     free(st->f_card);
     free(st->sniff_lines);

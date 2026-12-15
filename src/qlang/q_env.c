@@ -122,7 +122,7 @@ static int env_segs(const char* p, size_t n, size_t start, int64_t* segs, int ma
         size_t e = i;
         while (e < n && p[e] != '.') e++;
         if (k == max) return -1;
-        segs[k++] = ray_sym_intern_runtime(p + i, e - i);
+        if ((segs[k++] = ray_sym_intern_runtime(p + i, e - i)) < 0) return -1;
         i = e + 1;
     }
     return k;
@@ -206,7 +206,7 @@ static const env_name_t* env_name(int64_t sym, env_name_t* out) {
         if (k > UINT16_MAX) { k = 0; kind = EN_BAD; }
         else kind = start == 2 ? EN_ROOTQ : start == 1 ? EN_ABS : EN_PLAIN;
         if (k && !segs_reserve((uint32_t)k)) { ray_release(s); return NULL; }
-        if (k) env_segs(p, n, start, g_segs + g_segs_n, k);
+        if (k && env_segs(p, n, start, g_segs + g_segs_n, k) < 0) { ray_release(s); return NULL; }
     }
     ray_release(s);
     int64_t* ord = g_names_n < g_names_cap || names_grow() ? q_symmap_put(&g_name_ix, sym) : NULL;

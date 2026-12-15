@@ -3648,8 +3648,6 @@ typedef struct {
     uint32_t       n_slots;
     const int64_t* match_idx;    /* NULL = no selection */
     ray_t*         rowsel;
-    ray_t**        sym_strings;  /* borrowed sym snapshot for strlen-on-SYM aggs */
-    uint32_t       sym_count;
 } da_ctx_t;
 
 typedef struct {
@@ -3921,36 +3919,8 @@ static inline int64_t group_strlen_at(const ray_t* col, int64_t row) {
         str_resolve(col, &elems, &pool);
         return (int64_t)elems[row].len;
     }
-    /* SYM cell: resolve through the COLUMN's domain (sym-domain Phase 2)
-     * — sym_elem resolves via the global table, wrong for FILE-domain
-     * columns. */
     ray_t* s = ray_sym_vec_cell((ray_t*)col, row);
     return s ? (int64_t)ray_str_len(s) : 0;
-}
-
-static inline int64_t group_strlen_at_cached(const ray_t* col, int64_t row,
-                                             ray_t** sym_strings,
-                                             uint32_t sym_count) {
-    if (!col || ray_vec_is_null((ray_t*)col, row)) return 0;
-    if (col->type == RAY_STR) {
-        const ray_str_t* elems;
-        const char* pool;
-        (void)pool;
-        str_resolve(col, &elems, &pool);
-        return (int64_t)elems[row].len;
-    }
-    /* The lock-free cache is a borrow of the GLOBAL sym table — only
-     * valid when this column's cell ids ARE global ids (runtime domain).
-     * FILE-domain columns fall through to the domain-aware resolver. */
-    if (col->type == RAY_SYM && sym_strings &&
-        ray_sym_vec_domain((ray_t*)col) == ray_sym_runtime_domain()) {
-        int64_t sym_id = ray_read_sym(ray_data((ray_t*)col), row,
-                                      col->type, col->attrs);
-        if (sym_id < 0 || (uint64_t)sym_id >= sym_count) return 0;
-        ray_t* atom = sym_strings[sym_id];
-        return atom ? (int64_t)ray_str_len(atom) : 0;
-    }
-    return group_strlen_at(col, row);
 }
 
 static bool try_strlen_sumavg_input(ray_graph_t* g, ray_t* tbl,
@@ -4247,8 +4217,7 @@ static inline void da_accum_row(da_ctx_t* c, da_accum_t* acc, int32_t gid, int64
             if (!c->agg_ptrs[a]) continue;
             size_t idx = base + a;
             if (c->agg_strlen && c->agg_strlen[a]) {
-                acc->sum[idx].i += group_strlen_at_cached(
-                    c->agg_cols[a], r, c->sym_strings, c->sym_count);
+                acc->sum[idx].i += group_strlen_at(c->agg_cols[a], r);
                 if (nn) nn[idx]++;
             } else if (f64m & (1u << a)) {
                 /* NaN payload = null, skip from sum. */
@@ -4285,8 +4254,7 @@ static inline void da_accum_row(da_ctx_t* c, da_accum_t* acc, int32_t gid, int64
         size_t idx = base + a;
         double fv; int64_t iv;
         if (c->agg_strlen && c->agg_strlen[a]) {
-            iv = group_strlen_at_cached(c->agg_cols[a], r,
-                                        c->sym_strings, c->sym_count);
+            iv = group_strlen_at(c->agg_cols[a], r);
             fv = (double)iv;
         } else {
             uint8_t attrs = c->agg_cols[a] ? c->agg_cols[a]->attrs : 0;
@@ -6196,23 +6164,8 @@ da_path:;
             for (uint8_t k = 0; k < n_keys; k++)
                 da_key_esz[k] = ray_sym_elem_size(key_types[k], key_attrs[k]);
 
-            /* strlen-on-SYM aggs (e.g. avg(strlen URL)) read the sym
-             * string per row.  ray_sym_str takes a lock per call — 10M
-             * rows = 10M locked dict lookups.  Borrow the sym snapshot
-             * once and let da_accum_row index it lock-free. */
-            ray_t** da_sym_strings = NULL;
-            uint32_t da_sym_count = 0;
-            for (uint8_t a = 0; a < n_aggs; a++) {
-                if (agg_strlen[a] && agg_vecs[a] &&
-                    agg_vecs[a]->type == RAY_SYM) {
-                    ray_sym_strings_borrow(&da_sym_strings, &da_sym_count);
-                    break;
-                }
-            }
             da_ctx_t da_ctx = {
                 .accums      = accums,
-                .sym_strings = da_sym_strings,
-                .sym_count   = da_sym_count,
                 .n_accums    = da_n_workers,
                 .key_ptrs    = key_data,
                 .key_types   = key_types,
@@ -6605,17 +6558,6 @@ da_path:;
                     agg_types[a] = 0;
                 }
             }
-            ray_t** strlen_sym_strings = NULL;
-            uint32_t strlen_sym_count = 0;
-            for (uint8_t a = 0; a < n_aggs; a++) {
-                if (agg_strlen[a] && agg_vecs[a] &&
-                    agg_vecs[a]->type == RAY_SYM) {
-                    ray_sym_strings_borrow(&strlen_sym_strings,
-                                           &strlen_sym_count);
-                    break;
-                }
-            }
-
             uint8_t key_esz = ray_sym_elem_size(key_types[0], key_attrs[0]);
 
             if (use_emit_filter &&
@@ -6685,8 +6627,7 @@ da_path:;
             for (uint8_t a = 0; a < n_aggs; a++) {                               \
                 if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a]) continue;       \
                 if (agg_strlen[a])                                               \
-                    sums[a].i += group_strlen_at_cached(                         \
-                        agg_vecs[a], dyn_row, strlen_sym_strings, strlen_sym_count); \
+                    sums[a].i += group_strlen_at(agg_vecs[a], dyn_row);          \
                 else if (agg_f64_mask & (1u << a))                               \
                     sums[a].f += ((const double*)agg_ptrs[a])[dyn_row];          \
                 else                                                             \
@@ -6818,8 +6759,7 @@ dyn_dense_done:
         for (uint8_t a = 0; a < n_aggs; a++) {                                   \
             if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a]) continue;           \
             if (agg_strlen[a])                                                   \
-                sums[a].i += group_strlen_at_cached(                             \
-                    agg_vecs[a], dyn_row, strlen_sym_strings, strlen_sym_count); \
+                sums[a].i += group_strlen_at(agg_vecs[a], dyn_row);              \
             else if (agg_f64_mask & (1u << a))                                   \
                 sums[a].f += ((const double*)agg_ptrs[a])[dyn_row];              \
             else                                                                 \
@@ -6938,9 +6878,7 @@ dyn_dense_done:
                                 if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a])
                                     continue;
                                 if (agg_strlen[a])
-                                    sums[a].i += group_strlen_at_cached(
-                                        agg_vecs[a], r, strlen_sym_strings,
-                                        strlen_sym_count);
+                                    sums[a].i += group_strlen_at(agg_vecs[a], r);
                                 else if (agg_f64_mask & (1u << a))
                                     sums[a].f += ((const double*)agg_ptrs[a])[r];
                                 else
@@ -7046,9 +6984,7 @@ dyn_dense_done:
                                 if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a])
                                     continue;
                                 if (agg_strlen[a])
-                                    sums[a].i += group_strlen_at_cached(
-                                        agg_vecs[a], r, strlen_sym_strings,
-                                        strlen_sym_count);
+                                    sums[a].i += group_strlen_at(agg_vecs[a], r);
                                 else if (agg_f64_mask & (1u << a))
                                     sums[a].f += ((const double*)agg_ptrs[a])[r];
                                 else
@@ -7134,9 +7070,7 @@ dyn_dense_done:
                         if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a])
                             continue;
                         if (agg_strlen[a])
-                            sums[a].i += group_strlen_at_cached(
-                                agg_vecs[a], r, strlen_sym_strings,
-                                strlen_sym_count);
+                            sums[a].i += group_strlen_at(agg_vecs[a], r);
                         else if (agg_f64_mask & (1u << a))
                             sums[a].f += ((const double*)agg_ptrs[a])[r];
                         else
@@ -7275,9 +7209,7 @@ dyn_dense_done:
                         if (ext->agg_ops[a] == OP_COUNT || !agg_ptrs[a])
                             continue;
                         if (agg_strlen[a])
-                            sums[a].i += group_strlen_at_cached(
-                                agg_vecs[a], r, strlen_sym_strings,
-                                strlen_sym_count);
+                            sums[a].i += group_strlen_at(agg_vecs[a], r);
                         else if (agg_f64_mask & (1u << a))
                             sums[a].f += ((const double*)agg_ptrs[a])[r];
                         else

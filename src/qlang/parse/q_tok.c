@@ -1189,8 +1189,7 @@ static ray_t* tok_value(int8_t tag, const char* p, size_t len) {
 
 /* ===== 3. the Tok entry — contract in q_tok.h, stated once ===== */
 ray_t* q_tok(int8_t tag, const char* p, size_t len) {
-    while (len && *p == ' ') { p++; len--; }
-    while (len && p[len - 1] == ' ') len--;
+    q_tok_trim(&p, &len);
     int64_t inf;
     int inf_sign = q_tok_inf_sign(p, len, tag == RAY_DATETIME ? 'w' : 'W');
     if (inf_sign && tag == RAY_DATETIME) return ray_datetime(inf_sign * INFINITY);

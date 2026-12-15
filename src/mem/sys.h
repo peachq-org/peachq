@@ -41,6 +41,8 @@
 void* ray_sys_alloc(size_t size);
 void* ray_sys_realloc(void* ptr, size_t new_size);
 void  ray_sys_free(void* ptr);
+/* Live mapping size including header and page rounding, as charged by ray_sys_get_stat. */
+size_t ray_sys_mapped_bytes(const void* ptr);
 char* ray_sys_strdup(const char* s);
 
 /* Read current sys allocator counters (called by ray_mem_stats in arena.c) */

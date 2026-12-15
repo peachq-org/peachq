@@ -1419,7 +1419,8 @@ static void reg_bind(const char* name, ray_t* obj) {
     if (name[0] == '.' && ray_sym_is_dotted(sym)) {
         const int64_t* segs;
         int nsegs = ray_sym_segs(sym, &segs);
-        assert(nsegs >= 2 && "reg_bind: dotted reserved name must have ≥ 2 segments");
+        assert(nsegs >= 2 && "reg_bind: failed to allocate dotted name segments");
+        if (nsegs < 2) abort();
 
         int64_t root_sym = segs[0];      /* e.g. `.sys` or `.db` */
         int64_t leaf_sym = segs[nsegs-1];/* leaf action sym */

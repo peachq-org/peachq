@@ -1547,11 +1547,8 @@ static int expr_refs_row_column(ray_t* expr, ray_t* tbl) {
         /* Dotted name whose head is a column is a row-aligned ref —
          * `Timestamp.ss` flows through row-by-row the same as plain
          * `Timestamp` would, so the scatter must treat it as one. */
-        if (ray_sym_is_dotted(expr->i64)) {
-            const int64_t* segs;
-            int nsegs = ray_sym_segs(expr->i64, &segs);
-            if (nsegs >= 1 && ray_table_get_col(tbl, segs[0])) return 1;
-        }
+        int64_t head = ray_sym_find_head(expr->i64);
+        if (head >= 0 && ray_table_get_col(tbl, head)) return 1;
         return 0;
     }
     if (expr->type == RAY_LIST) {
@@ -1665,11 +1662,8 @@ static int expr_has_unresolvable_name(ray_t* expr, ray_t* tbl) {
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         if (ray_table_get_col(tbl, expr->i64)) return 0;
         if (sym_is_virtual_i(expr->i64, tbl)) return 0;    /* rule (c) owns it */
-        if (ray_sym_is_dotted(expr->i64)) {
-            const int64_t* segs;
-            int nsegs = ray_sym_segs(expr->i64, &segs);
-            if (nsegs >= 1 && ray_table_get_col(tbl, segs[0])) return 0;
-        }
+        int64_t head = ray_sym_find_head(expr->i64);
+        if (head >= 0 && ray_table_get_col(tbl, head)) return 0;
         if (ray_env_get(expr->i64)) return 0;
         return 1;
     }
@@ -2387,10 +2381,9 @@ static int collect_col_refs(ray_t* expr, ray_t* tbl,
         int64_t want = -1;
         if (ray_table_get_col(tbl, expr->i64)) {
             want = expr->i64;
-        } else if (ray_sym_is_dotted(expr->i64)) {
-            const int64_t* segs;
-            int nsegs = ray_sym_segs(expr->i64, &segs);
-            if (nsegs >= 1 && ray_table_get_col(tbl, segs[0])) want = segs[0];
+        } else {
+            int64_t head = ray_sym_find_head(expr->i64);
+            if (head >= 0 && ray_table_get_col(tbl, head)) want = head;
         }
         if (want >= 0) {
             for (int i = 0; i < n; i++) if (out_syms[i] == want) return n;
@@ -4713,10 +4706,9 @@ static int collect_col_refs_set(ray_t* expr, ray_t* tbl,
         int64_t want = -1;
         if (ray_table_get_col(tbl, expr->i64)) {
             want = expr->i64;
-        } else if (ray_sym_is_dotted(expr->i64)) {
-            const int64_t* segs;
-            int nsegs = ray_sym_segs(expr->i64, &segs);
-            if (nsegs >= 1 && ray_table_get_col(tbl, segs[0])) want = segs[0];
+        } else {
+            int64_t head = ray_sym_find_head(expr->i64);
+            if (head >= 0 && ray_table_get_col(tbl, head)) want = head;
         }
         if (want >= 0) {
             for (int i = 0; i < n; i++) if (out_syms[i] == want) return n;
@@ -7690,10 +7682,17 @@ by_dict_done:
              * return NULL for the non-existent "Timestamp.date" column and
              * the subsequent deref would crash. */
             int64_t key_sym = -1;
-            if (by_expr->type == -RAY_SYM && !(by_expr->attrs & ATTR_QUOTED)
-                && !ray_sym_is_dotted(by_expr->i64))
-                key_sym = by_expr->i64;
-            else if (by_expr->type == RAY_SYM && ray_len(by_expr) == 1)
+            const int64_t* key_path = NULL;
+            int key_depth = 0;
+            if (by_expr->type == -RAY_SYM && !(by_expr->attrs & ATTR_QUOTED)) {
+                if (!ray_sym_is_dotted(by_expr->i64)) key_sym = by_expr->i64;
+                else if ((key_depth = ray_sym_segs(by_expr->i64, &key_path)) < 2) {
+                    ray_release(grouped);
+                    if (filtered_tbl != tbl) ray_release(filtered_tbl);
+                    ray_release(tbl);
+                    return ray_error("oom", NULL);
+                }
+            } else if (by_expr->type == RAY_SYM && ray_len(by_expr) == 1)
                 key_sym = ((int64_t*)ray_data(by_expr))[0];
 
             if (n_groups == 0) {
@@ -7725,13 +7724,8 @@ by_dict_done:
                         int64_t ck_head = -1;
                         if (by_expr->type == -RAY_SYM && !(by_expr->attrs & ATTR_QUOTED)) {
                             ck_full = by_expr->i64;
-                            if (ray_sym_is_dotted(by_expr->i64)) {
-                                const int64_t* segs;
-                                int nsegs = ray_sym_segs(by_expr->i64, &segs);
-                                if (nsegs > 0) { ck_name = segs[nsegs - 1]; ck_head = segs[0]; }
-                            } else {
-                                ck_name = by_expr->i64;
-                            }
+                            ck_name = key_depth ? key_path[key_depth - 1] : by_expr->i64;
+                            ck_head = key_depth ? key_path[0] : -1;
                         } else if (by_expr->type == RAY_LIST && by_expr->len >= 2) {
                             ray_t** be = (ray_t**)ray_data(by_expr);
                             for (int64_t i = by_expr->len - 1; i >= 1; i--) {
@@ -7871,16 +7865,8 @@ by_dict_done:
                 int64_t ckey_head = -1;       /* head segment of dotted expr (input column) */
                 if (by_expr->type == -RAY_SYM && !(by_expr->attrs & ATTR_QUOTED)) {
                     ckey_full = by_expr->i64;
-                    if (ray_sym_is_dotted(by_expr->i64)) {
-                        const int64_t* segs;
-                        int nsegs = ray_sym_segs(by_expr->i64, &segs);
-                        if (nsegs > 0) {
-                            ckey_name = segs[nsegs - 1];
-                            ckey_head = segs[0];
-                        }
-                    } else {
-                        ckey_name = by_expr->i64;
-                    }
+                    ckey_name = key_depth ? key_path[key_depth - 1] : by_expr->i64;
+                    ckey_head = key_depth ? key_path[0] : -1;
                 } else if (by_expr->type == RAY_LIST && by_expr->len >= 2) {
                     ray_t** be = (ray_t**)ray_data(by_expr);
                     for (int64_t i = by_expr->len - 1; i >= 1; i--) {

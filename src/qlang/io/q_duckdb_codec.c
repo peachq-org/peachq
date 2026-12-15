@@ -800,6 +800,7 @@ typedef struct {
     bool   need;
 } qd_co_acc_t;
 typedef struct {
+    ray_sym_batch_t* symbols;  /* borrowed from the result column across chunks and LIST cells */
     qd_co_acc_t co[QD_NCOS];   /* co[QD_CO_NONE] is never wanted: the slot a carrier with no companion asks for */
 } qd_cos_t;
 
@@ -1144,16 +1145,17 @@ static ray_t* qd_read_cells_1(int slot, ray_t* col, const qd_tmap_t* tm, duck_ve
             }
             case RAY_SYM: {      /* descriptor-refined VARCHAR, or an ENUM's dictionary entry: intern; the fill is ` */
                 int64_t id;
-                if (!ok) id = ray_sym_intern_runtime("", 0);
+                if (!ok) id = 0;
                 else if (enum_lt) {
                     char* v = q_duckdb_codec_type_param_text(enum_lt, qd_enum_index(data, ewidth, r));
                     if (!v) return qd_read_fail(slot, col, tm, "index outside the enum dictionary");
-                    id = ray_sym_intern_runtime(v, strlen(v));
+                    id = ray_sym_batch_intern(cos->symbols, v, strlen(v));
                     free(v);
                 } else {
                     const duck_string_t* s = &((const duck_string_t*)data)[r];
-                    id = ray_sym_intern_runtime(q_duckdb_string_data(s), q_duckdb_string_len(s));
+                    id = ray_sym_batch_intern(cos->symbols, q_duckdb_string_data(s), q_duckdb_string_len(s));
                 }
+                if (id < 0) { ray_release(col); return q_err(QE_WSFULL); }
                 col = ray_vec_append(col, &id);
                 break;
             }
@@ -1758,6 +1760,8 @@ ray_t* q_duckdb_codec_result_to_table(int slot, duck_result* res, const qd_desc_
             if (taken[c]) continue;
             if (QAPI.data_chunk_get_vector(res->chunks[k], (duck_idx_t)c, &dv, NULL) != QDuckSuccess) { err = q_err(QE_DUCKDB); break; }
             if (accs[c]) { err = qd_read_rec(slot, accs[c], &cms[c], dv, 0, n); continue; }
+            if (k == 0 && !cms[c].rec && cms[c].leaf->ray_type == RAY_SYM)
+                cos[c].symbols = ray_sym_batch_new(n * res->nchunks);
             cols[c] = qd_read_col(slot, cols[c], &cms[c], dv, 0, n, &cos[c]);
             if (!cols[c] || RAY_IS_ERR(cols[c])) { err = cols[c] ? cols[c] : q_err(QE_WSFULL); cols[c] = NULL; }
         }
@@ -1849,6 +1853,7 @@ ray_t* q_duckdb_codec_result_to_table(int slot, duck_result* res, const qd_desc_
     for (int64_t c = 0; c < ncols; c++) {   /* add_col retained its own refs; a read that stopped short left NULLs */
         q_duckdb_codec_map_free(&cms[c]);
         ray_release(cols[c]);
+        ray_sym_batch_free(cos[c].symbols);
         qd_cos_drop(&cos[c]);
     }
     q_duckdb_schema_desc_free(rows, rows ? ncols : 0);

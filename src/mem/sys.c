@@ -73,6 +73,11 @@ void* ray_sys_alloc(size_t size) {
     return (char*)p + SYS_HDR_SIZE;
 }
 
+size_t ray_sys_mapped_bytes(const void* ptr) {
+    if (!ptr) return 0;
+    return ((const sys_hdr_t*)((const char*)ptr - SYS_HDR_SIZE))->map_size;
+}
+
 void ray_sys_free(void* ptr) {
     if (!ptr) return;
     sys_hdr_t* hdr = (sys_hdr_t*)((char*)ptr - SYS_HDR_SIZE);

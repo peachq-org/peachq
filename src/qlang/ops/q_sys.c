@@ -30,6 +30,7 @@
 #include "qlang/base/q_classic.h"
 #include "qlang/q_ctx.h"           /* the engine context: `\l` source seam, console teardown */
 #include "qlang/io/q_io.h"    /* q_io_mkdir_parents — `\1`/`\2` create the path they name; `\r`'s write guard */
+#include "table/sym.h"        /* ray_sym_stats (\w 0|1) */
 #include "store/fileio.h"     /* ray_mkdir_p — `\cd` creates a missing target; ray_file_rename — `\r` */
 #include "qlang/io/q_handles.h" /* q_handles_end_owned — the exit home ends every owned worker */
 #include "qlang/io/q_splay.h" /* q_splay_mapped_bytes — `\w` mmap */
@@ -968,10 +969,14 @@ static ray_t* h_P(const char* arg, size_t alen) {
 /* `\w` — workspace: 6 longs `used heap peak wmax mmap mphy` (basics/syscmds.md#w-workspace), the one source
  * of .Q.w.  heap is "heap size in bytes", the pools held from the OS, and peak the "maximum heap size so far"
  * (kdbx/ref/syscmds.md:762-768).  mmap is the splay registry's live mapped bytes; wmax 0 (no -w limit) is a recorded gap.
- * `\w 0|1` → (internalized symbols; their memory), the memory 0: no cheap total, a recorded gap.
+ * `\w 0|1` → (internalized symbols; their memory), including unused capacity in the table's live mappings.
  * `\w n` (set the limit) is deferred → 'nyi. */
 static ray_t* h_w(const char* arg, size_t alen) {
-    if (alen == 1 && (arg[0] == '0' || arg[0] == '1')) return pair_i64((int64_t)ray_sym_count(), 0);
+    if (alen == 1 && (arg[0] == '0' || arg[0] == '1')) {
+        size_t bytes;
+        uint32_t count = ray_sym_stats(&bytes);
+        return pair_i64(count, (int64_t)bytes);
+    }
     if (alen != 0) return q_err(QE_NYI);
     ray_mem_stats_t st;
     ray_mem_stats(&st);

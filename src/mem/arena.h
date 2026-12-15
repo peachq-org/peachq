@@ -59,6 +59,9 @@ bool ray_arena_reserve(ray_arena_t* arena, size_t bytes);
  * ray_arena_reset.  Safe to call at any time. */
 size_t ray_arena_total_used(const ray_arena_t* arena);
 
+/* Live mappings for the arena and its chunks. Caller excludes growth and reset. */
+size_t ray_arena_mapped_bytes(const ray_arena_t* arena);
+
 /* Reset arena — rewind all chunks to zero. Memory retained for reuse. */
 void ray_arena_reset(ray_arena_t* arena);
 

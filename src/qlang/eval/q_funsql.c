@@ -124,8 +124,10 @@ static ray_t* til_count(ray_t* t) {
 
 /* a dotted name reads its head column too: `sym.name` walks a foreign key from `sym`, where `a.b` may be a column */
 static void phrase_name(int64_t id, ray_t** acc) {
-    const int64_t* segs;
-    if (ray_sym_segs(id, &segs) && !RAY_IS_ERR(*acc)) *acc = ray_vec_append(*acc, &segs[0]);
+    /* Literal ticker vectors also pass here. Only an existing head can
+     * name a column, so this scan must never intern new components. */
+    int64_t head = ray_sym_find_head(id);
+    if (head >= 0 && !RAY_IS_ERR(*acc)) *acc = ray_vec_append(*acc, &head);
     if (!RAY_IS_ERR(*acc)) *acc = ray_vec_append(*acc, &id);
 }
 
@@ -969,8 +971,7 @@ static int by_col_name(int64_t id, ray_t* t) { return id == ray_sym_intern_runti
 /* `i`, a column, or a name the phrase reads as one data atom — a local or global, shadowed by a column of that name
  * (phrase_eval's order), so every row reads the same value.  Not a dotted name (it walks a link from its head) */
 static int by_name_rowwise(int64_t id, ray_t* t) {
-    const int64_t* segs;
-    if (ray_sym_segs(id, &segs)) return 0;
+    if (ray_sym_is_dotted(id)) return 0;
     if (by_col_name(id, t)) return 1;
     if (g_unmapped && q_eval_symvec_has(g_unmapped, id)) return 0;
     int64_t scope = q_env_scope(Q_ENV_SCOPE_SESSION);

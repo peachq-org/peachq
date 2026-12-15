@@ -398,12 +398,7 @@ void fp_eval_cmp(const fp_cmp_t* p, int64_t start, int64_t end,
             uint8_t* lut = p->like_lut;
             const void* base = p->col_base;
             uint8_t esz_l = p->col_esz;
-            ray_t** sym_strings = p->like_sym_strings;
-            /* sym_strings == NULL ⇒ FILE-domain column: resolve cell
-             * positions through the column's domain (sym-domain Phase 2).
-             * The LUT is sized by that domain's count at compile. */
-            struct ray_sym_domain_s* like_dom =
-                sym_strings ? NULL : ray_sym_vec_domain(p->col_obj);
+            struct ray_sym_domain_s* like_dom = ray_sym_vec_domain(p->col_obj);
             int use_simple = p->pat_compiled.shape != RAY_GLOB_SHAPE_NONE;
             for (int64_t r = 0; r < n; r++) {
                 uint64_t sid = (uint64_t)read_by_esz(base, start + r, esz_l);
@@ -413,8 +408,7 @@ void fp_eval_cmp(const fp_cmp_t* p, int64_t start, int64_t end,
                 }
                 uint8_t state = lut[sid];
                 if (!state) {
-                    ray_t* s = sym_strings ? sym_strings[sid]
-                                           : ray_sym_domain_str(like_dom, (int64_t)sid);
+                    ray_t* s = ray_sym_domain_str(like_dom, (int64_t)sid);
                     uint8_t match = 0;
                     if (s) {
                         const char* sp = ray_str_ptr(s);
@@ -569,10 +563,7 @@ static inline uint8_t fp_eval_cmp_one(const fp_cmp_t* p, int64_t row) {
                 return 0;
             uint8_t state = p->like_lut[sid];
             if (!state) {
-                /* NULL sym_strings ⇒ FILE-domain column (see fp_eval_cmp) */
-                ray_t* s = p->like_sym_strings
-                    ? p->like_sym_strings[sid]
-                    : ray_sym_domain_str(ray_sym_vec_domain(p->col_obj), (int64_t)sid);
+                ray_t* s = ray_sym_domain_str(ray_sym_vec_domain(p->col_obj), (int64_t)sid);
                 uint8_t match = 0;
                 if (s) {
                     const char* sp = ray_str_ptr(s);
@@ -763,31 +754,11 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
         out->pat_len   = ray_str_len(cv_like);
         out->pat_compiled = ray_glob_compile(out->pat_str, out->pat_len);
         if (col->type == RAY_SYM) {
-            /* Cell ids are positions in the COLUMN's domain.  Runtime
-             * domain: borrow the global string snapshot (lock-free per
-             * row).  FILE domain: size the LUT by the domain's count and
-             * resolve lazily via ray_sym_domain_str at eval (col_obj
-             * carries the domain).  Pre-flip this is always the runtime
-             * branch — exact no-op. */
-            if (ray_sym_vec_domain(col) == ray_sym_runtime_domain()) {
-                ray_t** sym_strings = NULL;
-                uint32_t sym_count = 0;
-                ray_sym_strings_borrow(&sym_strings, &sym_count);
-                if (!sym_strings || sym_count == 0) return -1;
-                uint8_t* lut = (uint8_t*)scratch_calloc(&out->aux_hdr, sym_count);
-                if (!lut) return -1;
-                out->like_lut = lut;
-                out->like_lut_count = sym_count;
-                out->like_sym_strings = sym_strings;
-            } else {
-                int64_t dn = ray_sym_domain_count(ray_sym_vec_domain(col));
-                if (dn <= 0 || dn > UINT32_MAX) return -1;
-                uint8_t* lut = (uint8_t*)scratch_calloc(&out->aux_hdr, (size_t)dn);
-                if (!lut) return -1;
-                out->like_lut = lut;
-                out->like_lut_count = (uint32_t)dn;
-                out->like_sym_strings = NULL;  /* resolve via col_obj's domain */
-            }
+            uint32_t dn = (uint32_t)ray_sym_domain_count(ray_sym_vec_domain(col));
+            if (!dn) return -1;
+            out->like_lut = (uint8_t*)scratch_calloc(&out->aux_hdr, (size_t)dn);
+            if (!out->like_lut) return -1;
+            out->like_lut_count = dn;
         }
         out->cval_in_dict = 1;
         return 0;
@@ -999,7 +970,6 @@ void fp_pred_cleanup(fp_pred_t* p) {
             p->children[i].aux_hdr = NULL;
             p->children[i].like_lut = NULL;
             p->children[i].like_lut_count = 0;
-            p->children[i].like_sym_strings = NULL;
         }
     }
 }

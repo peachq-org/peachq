@@ -16,7 +16,6 @@
 #include "qlang/io/q_kapi.h"    /* q_dl_loaded — a function a `2:` already resolved */
 #include "qlang/parse/q_parse.h"      /* q_parse — lambda decode (RUNTIME only) */
 #include "table/sym.h"          /* ray_sym_vec_cell */
-#include "ops/hash.h"           /* ray_hash_bytes */
 #include "mem/heap.h"           /* RAY_ATTR_HAS_NULLS */
 #include "qlang/q_env.h"        /* the native table — wire fn names resolve in q, never rayfall */
 #include "qlang/io/q_io.h"       /* q_io_pread_all, q_io_zipfd_pread */
@@ -160,11 +159,9 @@ static int w_sym(q_wire_wbuf_t* b, ray_t* s) {
     return w_raw(b, ray_str_ptr(s), ray_str_len(s) + 1);
 }
 
-/* A long symbol vector looks a symbol up in the sym table (a lock and a hash probe) on a memo miss only. A resolved
- * atom and its spelling never move while the table grows, so the encode memo keeps them by position; the decode memo
- * copies spellings, because a refill or a release can take the input bytes away. */
+/* A repeat in a long vector can reuse both the pointer and wire length.
+ * The spelling stays valid across symbol table growth. */
 #define Q_WIRE_SYM_MEMO_SLOTS 16384     /* at 256, 1,000 distinct symbols collided enough to undo the gain */
-#define Q_WIRE_SYM_SPELLING_BYTES (8 * Q_WIRE_SYM_MEMO_SLOTS)
 
 static int w_sym_vec(q_wire_wbuf_t* b, ray_t* x) {
     typedef struct { int64_t pos; const char* s; size_t n; } slot_t;
@@ -1037,51 +1034,6 @@ static ray_t* rd_lambda_text(rcur_t* c, int64_t ns, const char* sp, size_t n) {
     return rd_value_err(c, lam);
 }
 
-/* Apart from the memo loop: one loop testing for both cost 12% on a 10M-row column of distinct symbols. */
-static int64_t rd_sym_cells(rcur_t* c, int64_t* ids, int64_t i, int64_t count) {
-    bool drop = c->mode == Q_WIRE_DISPOSABLE;
-    for (; i < count; i++) {
-        const char* s; size_t n;
-        if (r_cstr(c, &s, &n, 0)) return i;
-        ids[i] = ray_sym_intern(s, n);
-        if (RAY_UNLIKELY(drop)) r_drop(c);
-    }
-    return i;
-}
-
-/* A memo's worth of cold misses is allowed; after that, a miss on more than half the cells read so far means the
- * extra hashing does not repay itself, and the rest is read without the memo. */
-static int64_t rd_sym_cells_memo(rcur_t* c, int64_t* ids, int64_t count) {
-    typedef struct { int64_t id; uint32_t hash, off, n; } slot_t;
-    /* zeroed: an empty slot can match only the empty spelling, and that is id 0 */
-    slot_t* memo = (slot_t*)ray_calloc_raw(Q_WIRE_SYM_MEMO_SLOTS * sizeof *memo + Q_WIRE_SYM_SPELLING_BYTES);
-    if (!memo) return rd_sym_cells(c, ids, 0, count);
-    char* spellings = (char*)(memo + Q_WIRE_SYM_MEMO_SLOTS);
-    uint32_t used = 0;
-    int64_t misses = 0, i = 0;
-    bool drop = c->mode == Q_WIRE_DISPOSABLE;
-    for (; i < count && (misses <= Q_WIRE_SYM_MEMO_SLOTS || 2 * misses <= i); i++) {
-        const char* s; size_t n;
-        if (r_cstr(c, &s, &n, 0)) { ray_free_raw(memo); return i; }
-        uint32_t h = (uint32_t)ray_hash_bytes(s, n);
-        slot_t* m = &memo[h % Q_WIRE_SYM_MEMO_SLOTS];
-        if (m->hash == h && m->n == n && memcmp(spellings + m->off, s, n) == 0) {
-            ids[i] = m->id;
-        } else {
-            ids[i] = ray_sym_intern(s, n);
-            if (ids[i] >= 0 && n <= Q_WIRE_SYM_SPELLING_BYTES - used) {
-                memcpy(spellings + used, s, n);
-                *m = (slot_t){ ids[i], h, used, (uint32_t)n };
-                used += (uint32_t)n;
-            }
-            misses++;
-        }
-        if (RAY_UNLIKELY(drop)) r_drop(c);
-    }
-    ray_free_raw(memo);
-    return rd_sym_cells(c, ids, i, count);
-}
-
 static ray_t* rd_sym_vec(rcur_t* c) {
     if (!r_need(c, 5)) return trunc_err("sym vector header");
     uint8_t wattrs = r_u8(c);
@@ -1091,7 +1043,22 @@ static ray_t* rd_sym_vec(rcur_t* c) {
     ray_t* v = ray_vec_new(RAY_SYM, count);   /* W64 runtime-domain */
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
     int64_t* ids = (int64_t*)ray_data(v);
-    v->len = count > Q_WIRE_SYM_MEMO_SLOTS ? rd_sym_cells_memo(c, ids, count) : rd_sym_cells(c, ids, 0, count);
+    ray_sym_batch_t* batch = count ? ray_sym_batch_new(count) : NULL;
+    bool drop = c->mode == Q_WIRE_DISPOSABLE;
+    int64_t i = 0;
+    for (; i < count; i++) {
+        const char* s; size_t n;
+        if (r_cstr(c, &s, &n, 0)) break;
+        ids[i] = ray_sym_batch_name(batch, s, n);
+        if (RAY_UNLIKELY(drop)) r_drop(c);
+        if (RAY_UNLIKELY(ids[i] < 0)) {
+            ray_sym_batch_free(batch);
+            ray_release(v);
+            return q_err(QE_WSFULL);
+        }
+    }
+    v->len = i;
+    ray_sym_batch_free(batch);
     if (v->len < count) { ray_release(v); return trunc_err("sym vector cell"); }
     return rd_attr(c, v, wattrs);
 }

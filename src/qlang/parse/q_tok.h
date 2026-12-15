@@ -12,6 +12,12 @@
 #include <stdint.h>
 #include "rayforce.h"   /* ray_t — q_tok() returns a constructed value */
 
+/* The same blank trim for a single Tok and a column of symbol spellings. */
+static inline void q_tok_trim(const char** p, size_t* len) {
+    while (*len && **p == ' ') { (*p)++; (*len)--; }
+    while (*len && (*p)[*len - 1] == ' ') (*len)--;
+}
+
 /* THE Tok entry (ref/tok.md): parse string p[0..len) as a value of the tag
  * type.  Owns the whole contract ONCE: leading/trailing blanks trimmed;
  * unparseable / out-of-domain -> typed null, never an error.  Covers every

@@ -168,7 +168,7 @@ ray_t* ray_env_get(int64_t sym_id) {
      * balance correct. */
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
-    if (n < 2) return NULL;  /* defensive — dotted bit without segments */
+    if (n < 2) return NULL;  /* borrowed lookup cannot return an owned error */
 
     ray_t* v = env_lookup_flat(segs[0]);
     for (int i = 1; v && i < n; i++) {
@@ -196,7 +196,7 @@ ray_t* ray_env_resolve(int64_t sym_id) {
 
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
-    if (n < 2) return NULL;
+    if (n < 2) return ray_error("oom", NULL);
 
     /* `v` is either a borrowed env/container pointer (fresh=false) or a
      * fresh temporal-extract result (fresh=true).  When switching between
@@ -399,7 +399,7 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
                                 ray_err_t (*bind_fn)(int64_t, ray_t*)) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
-    if (n < 2) return RAY_ERR_TYPE;   /* dotted flag without segments */
+    if (n < 2) return RAY_ERR_OOM;   /* shape already checked by caller */
 
     /* Walk existing chain to the deepest parent that still exists.  Record
      * each level's dict pointer (borrowed) so we can rebuild upward.  Any

@@ -71,7 +71,6 @@ typedef struct {
     ray_t*       aux_hdr;
     uint8_t*      like_lut;
     uint32_t     like_lut_count;
-    ray_t**      like_sym_strings;
 } fp_cmp_t;
 
 typedef struct {

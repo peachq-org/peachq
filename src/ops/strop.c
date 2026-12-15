@@ -344,20 +344,6 @@ ray_t* ray_like_fn(ray_t* x, ray_t* pattern) {
         uint8_t* out = (uint8_t*)ray_data(result);
 
         if (x->type == RAY_SYM) {
-            /* SYM column is dictionary-encoded with adaptive widths
-             * (W8/W16/W32/W64).  Two bugs to avoid:
-             *   (a) Reading the column as int64_t* is wrong for any
-             *       width != W64 — must use ray_read_sym.
-             *   (b) ray_sym_str returns a borrowed pointer; releasing
-             *       it would decrement the global sym table entry.
-             *
-             * Fast path: a SYM column with N rows references at most
-             * D = ray_sym_count() distinct sym_ids.  Build a
-             * sym_id → bool LUT with a "seen" bitmap so each sym_id
-             * runs the glob matcher at most once.  For LIKE on URL
-             * (1.7M unique values, 5M rows) this turns an O(n_rows)
-             * pattern-scan into O(n_distinct + n_rows) — the second
-             * pass is a single byte load + table lookup per row. */
             const void* base = ray_data(x);
             int8_t in_type = x->type;
             uint8_t in_attrs = x->attrs;
@@ -366,24 +352,9 @@ ray_t* ray_like_fn(ray_t* x, ray_t* pattern) {
              * IDs this column references (e.g. BrowserCountry with 54
              * uniques in a process that's also loaded URL with 1.7M
              * uniques).  Lazy-resolve via the seen bitmap so we only
-             * match against sym_ids actually touched.  ray_sym_strings_borrow
-             * snapshots the strings array under one lock so each lookup
-             * is a plain pointer load. */
-            /* Cell ids are positions in the COLUMN's domain (sym-domain
-             * Phase 2).  Runtime: borrow the global snapshot (below).
-             * FILE: size the LUT by the domain's count and resolve via
-             * ray_sym_domain_str (fused_group precedent).  Pre-flip
-             * this is always the runtime branch. */
+             * match against sym_ids actually touched. */
             struct ray_sym_domain_s* dom = ray_sym_vec_domain(x);
-            ray_t** sym_strings = NULL;
-            uint32_t dict_n = 0;
-            if (dom == ray_sym_runtime_domain()) {
-                dom = NULL;
-                ray_sym_strings_borrow(&sym_strings, &dict_n);
-            } else {
-                int64_t dn = ray_sym_domain_count(dom);
-                dict_n = (dn > 0 && dn <= (int64_t)UINT32_MAX) ? (uint32_t)dn : 0;
-            }
+            uint32_t dict_n = (uint32_t)ray_sym_domain_count(dom);
             ray_t* lut_hdr = NULL;
             ray_t* seen_hdr = NULL;
             uint8_t* lut = NULL;
@@ -415,8 +386,7 @@ ray_t* ray_like_fn(ray_t* x, ray_t* pattern) {
                         int64_t sid = (LOAD);                                 \
                         if ((uint64_t)sid >= (uint64_t)dict_n) continue;      \
                         if (!seen[sid]) {                                     \
-                            ray_t* s = sym_strings ? sym_strings[sid]         \
-                                     : ray_sym_domain_str(dom, sid);          \
+                            ray_t* s = ray_sym_domain_str(dom, sid);          \
                             const char* sp = s ? ray_str_ptr(s) : "";         \
                             size_t sl = s ? ray_str_len(s) : 0;               \
                             lut[sid] = (use_simple                            \
@@ -463,9 +433,7 @@ ray_t* ray_like_fn(ray_t* x, ray_t* pattern) {
                 if (seen_hdr) scratch_free(seen_hdr);
                 for (int64_t i = 0; i < n; i++) {
                     int64_t sid = ray_read_sym(base, i, in_type, in_attrs);
-                    ray_t* s = dom ? ray_sym_domain_str(dom, sid)
-                             : (sym_strings && (uint64_t)sid < (uint64_t)dict_n)
-                               ? sym_strings[sid] : NULL;
+                    ray_t* s = ray_sym_domain_str(dom, sid);
                     const char* sp = s ? ray_str_ptr(s) : "";
                     size_t sl = s ? ray_str_len(s) : 0;
                     out[i] = (use_simple

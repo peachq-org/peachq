@@ -166,6 +166,14 @@ size_t ray_arena_total_used(const ray_arena_t* arena) {
     return total;
 }
 
+size_t ray_arena_mapped_bytes(const ray_arena_t* arena) {
+    if (!arena) return 0;
+    size_t total = ray_sys_mapped_bytes(arena);
+    for (const ray_arena_chunk_t* c = arena->chunks; c; c = c->next)
+        total += ray_sys_mapped_bytes(c);
+    return total;
+}
+
 void ray_arena_reset(ray_arena_t* arena) {
     if (!arena || !arena->chunks) return;
 

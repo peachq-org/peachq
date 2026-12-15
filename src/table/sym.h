@@ -27,7 +27,7 @@
 /*
  * sym.h -- Global symbol intern table.
  *
- * Sequential mode: simple hash map + array. wyhash (truncated to 32-bit),
+ * Serialized hash writes and lock-free ID to atom lookup. 32-bit hashes,
  * open addressing with linear probing. Stores (hash32 << 32) | (id + 1)
  * so that 0 means empty bucket.
  */
@@ -118,31 +118,35 @@ static inline int64_t ray_sym_vec_lookup(ray_t* vec, const char* s, size_t n) {
     return ray_sym_domain_find(ray_sym_vec_domain(vec), s, n);
 }
 
-/* Intern with pre-computed wyhash, no lock.
- * Caller must guarantee single-threaded access. */
+/* Serialized like ray_sym_intern. Pass the NUL-free spelling and the low
+ * 32 bits of ray_hash_bytes over exactly those bytes. */
 int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len);
 
-/* ---- Dotted name resolution (namespace paths) ---------------------------
- * A symbol whose name contains one or more '.' is a *dotted* sym.  At intern
- * time we memchr once, split the name on '.', intern each segment, and cache
- * the resulting segment sym_ids.  `ray_sym_is_dotted` is cheap (one bitmap
- * load) and gates the slow path in env lookup/set. */
+/* Read count and live mapped bytes together under the writer lock. */
+uint32_t ray_sym_stats(size_t* bytes);
+
+/* True for a namespace path of 2..255 nonempty components. The first
+ * component retains a leading dot. This check never creates symbols. */
 bool ray_sym_is_dotted(int64_t sym_id);
 
 /* Whether the spelling holds a '.' anywhere: `.ns`, `a.` and `a..b` too, which is_dotted leaves unsplit.  Lock-free. */
 bool ray_sym_has_dot(int64_t sym_id);
 
-/* Returns segment count (>=2 if dotted, 0 otherwise).  *out_segs is set to
+/* Existing head ID of a dotted name, or -1. Never interns a component. */
+int64_t ray_sym_find_head(int64_t sym_id);
+
+/* Intern components on first use. Return their count, or 0 for a plain
+ * symbol, invalid ID or allocation failure (retryable). On success set *out_segs to
  * an interned sym_id array of length `nsegs` (valid for the lifetime of the
  * sym table). */
 int ray_sym_segs(int64_t sym_id, const int64_t** out_segs);
 
-/* Upper bound on the arena bytes that sym_str_arena consumes for a name
- * of the given length.  Used by the three-phase atomic intern to pre-
- * reserve arena capacity, so the commit phase cannot fail partway.
+/* Upper bound on the arena bytes that ray_arena_str consumes for a name
+ * of the given length. Both single names and segment batches reserve
+ * arena capacity before committing.
  *
  * Short path (<7 bytes): ray_arena_alloc(_, 0) charges ARENA_ALIGN_UP(32)
- * = 32 bytes.  Long path: sym_str_arena computes chars_block =
+ * = 32 bytes.  Long path: ray_arena_str computes chars_block =
  * ALIGN(32 + len + 1) and calls ray_arena_alloc(_, chars_block), which
  * charges ARENA_ALIGN_UP(32 + chars_block) = 32 + chars_block because
  * chars_block is 32-aligned.  The +32 term is the crucial one — omitting
@@ -155,5 +159,16 @@ static inline size_t ray_sym_bytes_upper(size_t len) {
     size_t chars_block = ((size_t)32 + len + 1 + 31) & ~(size_t)31;
     return 32 + chars_block;
 }
+
+/* A single column's streaming interner. Count is a sizing hint (zero
+ * for an open-ended stream with no estimate). NULL is
+ * the scalar fallback for short inputs or allocation failure. Each source
+ * slice need only survive one call. All IDs have ray_sym_intern semantics. */
+typedef struct ray_sym_batch ray_sym_batch_t;
+ray_sym_batch_t* ray_sym_batch_new(uint64_t count);
+int64_t ray_sym_batch_intern(ray_sym_batch_t* batch, const char* str, size_t len);
+/* Same operation with the first NUL already excluded by the decoder. */
+int64_t ray_sym_batch_name(ray_sym_batch_t* batch, const char* str, size_t len);
+void ray_sym_batch_free(ray_sym_batch_t* batch);
 
 #endif /* RAY_SYM_H */

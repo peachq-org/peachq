@@ -19,6 +19,7 @@
 #include "qlang/q_registry_internal.h" /* the split's shared surface — brings qlang/q_registry.h + qlang/q_ops.h */
 #include "lang/eval.h"      /* ray_cast_fn */
 #include "lang/internal.h"  /* ray_typed_null, ray_guid, ray_str_vec_get, ray_error */
+#include "table/sym.h"      /* ray_sym_batch_intern */
 #include "core/pardbg.h"
 #include "core/runner.h"
 #include <math.h>           /* isnan */
@@ -659,11 +660,51 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
     return cast_delegate(tag, x);
 }
 
+/* A flat run of strings can fill the symbol vector directly, without boxing
+ * and collapsing each ID. Nested lists follow the ordinary Tok recursion. */
+static ray_t* tok_sym_column(ray_t* x) {
+    int64_t n = q_count(x);
+    if (!n) return NULL;  /* keep the generic empty result */
+    ray_t** cells = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
+    for (int64_t i = 0; cells && i < n; i++) {
+        const char* s; int64_t k;
+        if (!q_str_text_bytes(cells[i], &s, &k)) return NULL;
+    }
+    ray_t* v = ray_vec_new(RAY_SYM, n);
+    if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
+    int64_t* ids = (int64_t*)ray_data(v);
+    ray_sym_batch_t* batch = ray_sym_batch_new(n);
+    for (int64_t i = 0; i < n; i++) {
+        const char* p;
+        size_t len = 0;
+        if (cells) {
+            int64_t k;
+            q_str_text_bytes(cells[i], &p, &k);
+            len = (size_t)k;
+        } else p = ray_str_vec_get(x, i, &len);
+        if (!p) { p = ""; len = 0; }
+        q_tok_trim(&p, &len);
+        ids[i] = ray_sym_batch_intern(batch, p, len);
+        if (RAY_UNLIKELY(ids[i] < 0)) {
+            ray_sym_batch_free(batch);
+            ray_release(v);
+            return q_err(QE_WSFULL);
+        }
+    }
+    ray_sym_batch_free(batch);
+    v->len = n;
+    return v;
+}
+
 /* kdb Tok (ref/tok.md): parse a string as a value of the tag type.  Leading/
  * trailing blanks are trimmed; unparseable or out-of-range -> typed null.
  * Recursion stops at STRINGS, not atoms: boxed lists and physical string
  * columns distribute per element; a non-string leaf is a 'type error. */
 static ray_t* tok_leaf(int8_t tag, ray_t* x) {
+    if (tag == RAY_SYM && (x->type == RAY_LIST || x->type == RAY_STR)) {
+        ray_t* v = tok_sym_column(x);
+        if (v) return v;
+    }
     if (q_type_is_empty_list(x)) return q_type_empty(tag);
     if (x->type == RAY_LIST) {           /* boxed list: tok each element */
         int64_t n = q_count(x);
