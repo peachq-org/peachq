@@ -408,6 +408,13 @@ int32_t ray_console_key_bytes(const struct _INPUT_RECORD* r, uint16_t low, char 
     int ctrl  = (st & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
     /* an Alt+numpad char arrives on the Alt key-UP */
     if (!k->bKeyDown && !(ch && k->wVirtualKeyCode == VK_MENU)) return 0;
+    /* Windows edit aliases, before UnicodeChar: Ctrl+Backspace can carry DEL,
+     * Backspace or no character. Leave AltGr, Shift and pasted characters alone. */
+    if (ctrl && !alt && !shift && (ch == 0 || ch == 8 || ch == 127) &&
+        (k->wVirtualKeyCode == VK_DELETE || k->wVirtualKeyCode == VK_BACK)) {
+        out[0] = 0x17;  /* Ctrl+W */
+        return 1;
+    }
     if (ch) {
         if (ch == '\t' && shift) { memcpy(out, "\033[Z", 3); return 3; }
         int32_t n = 0;

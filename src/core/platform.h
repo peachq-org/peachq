@@ -165,7 +165,7 @@ extern _Atomic(uint32_t) ray_parallel_flag;
 
 #if defined(RAY_OS_WINDOWS)
 /* The bytes one repeat of a console input record yields: its char as UTF-8 (`low` = the low surrogate paired
- * with a high one, else 0), or the xterm sequence a special key sends in VT input mode; 0 = the record is
+ * with a high one, else 0), an editor shortcut or an xterm special-key sequence; 0 = the record is
  * inert.  The REPL reader and the reactor's console watcher both judge records by it, so they cannot disagree. */
 #define RAY_CONSOLE_KEY_MAX 8
 struct _INPUT_RECORD;

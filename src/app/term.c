@@ -495,7 +495,11 @@ static int win_key_next(ray_term_t* term) {
             ReadConsoleInputW(term->h_stdin, rec, 1, &got);
             continue;
         }
-        WORD reps = rec[0].Event.KeyEvent.wRepeatCount;
+        const KEY_EVENT_RECORD* key = &rec[0].Event.KeyEvent;
+        const DWORD mods = LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED | SHIFT_PRESSED;
+        term->key_escape = n == 1 && term->key_buf[0] == KEYCODE_ESCAPE && key->wVirtualKeyCode == VK_ESCAPE &&
+                           !(key->dwControlKeyState & mods);
+        WORD reps = key->wRepeatCount;
         term->key_len = n;
         term->key_pos = 0;
         term->key_total = n * (reps ? reps : 1);
@@ -1997,10 +2001,7 @@ static ray_t* feed_normal(ray_term_t* term, int key) {
             return NULL;
         }
         if (term->comp_cycling) {
-            /* update_ghost (called from each redraw) resets comp_count to
-             * 0 once the inserted word fully matches itself — without
-             * the guard the next Tab would `% 0` and crash.  Just exit
-             * cycling cleanly when the candidate list has gone away. */
+            /* Abandon an invalidated cycle before computing the next index. */
             if (term->comp_count <= 0) {
                 term->comp_cycling = 0;
                 return NULL;
@@ -2055,6 +2056,16 @@ static ray_t* feed_normal(ray_term_t* term, int key) {
 ray_t* ray_term_feed(ray_term_t* term) {
     int key = (unsigned char)term->input[0];
 
+#if defined(RAY_OS_WINDOWS)
+    /* Physical Escape never starts a CSI sequence. Handle each key repeat independently. */
+    if (term->key_escape) {
+        term->esc_state = 0;
+        if (term->search_mode) return feed_search(term, KEYCODE_CTRL_E);
+        if (term->comp_cycling) return feed_normal(term, KEYCODE_CTRL_E);
+        term->buf_pos = term->buf_len;
+        return feed_normal(term, KEYCODE_CTRL_U);
+    }
+#endif
     /* Escape sequence state machine */
     if (term->esc_state > 0)
         return feed_escape(term, key);

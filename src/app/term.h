@@ -114,6 +114,7 @@ typedef struct ray_term {
     /* the key record being handed out byte by byte; it leaves the console only once spent, so the handle stays
      * signalled for the reactor while bytes remain */
     int      key_console;
+    int      key_escape;  /* physical, unmodified Escape on this record */
     char     key_buf[RAY_CONSOLE_KEY_MAX];
     int32_t  key_len, key_pos, key_total;
     DWORD    key_recs;
