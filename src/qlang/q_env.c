@@ -352,14 +352,37 @@ static int env_sole(ray_t* d) {
            v && v->type == RAY_LIST && ray_rc_sole(v);
 }
 
-/* The hot write — an existing name down a sole-owned path — sets its slot in place: nothing on the way can fail, so
- * nothing needs env_amend's path copy, which otherwise copies and frees every dict on the path (two for `.ns.x:v`)
- * on every assignment. */
+/* plain storage the appends change only by growing: an attribute, index or mapped-list mark is cleared before the
+ * grow, and a failed grow must leave nothing changed */
+static int env_growable(ray_t* v) {
+    return ray_rc_sole(v) && !v->mmod && !ray_list_mapmark(v) &&
+           !(v->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_INDEX | RAY_ATTR_SORTED));
+}
+
+/* A new name joins a sole-owned namespace as ray_dict_upsert appends it, minus the copy of the whole dict; a key too
+ * wide for the key vector, or an emptied namespace awaiting its re-mark, stays on env_amend.  1 when appended. */
+static int env_append_inplace(ray_t* d, int64_t sym, ray_t* val) {
+    ray_t** sl = ray_dict_slots(d);
+    if (!env_is_ns(d) || !env_growable(sl[0]) || !env_growable(sl[1]) ||
+        ray_sym_dict_width(sym + 1) > (sl[0]->attrs & RAY_SYM_W_MASK))
+        return 0;
+    ray_t* k = ray_vec_append(sl[0], &sym);          /* at rc 1 a failed grow leaves the old block in place */
+    if (!k || RAY_IS_ERR(k)) { if (k) ray_release(k); return 0; }
+    sl[0] = k;
+    ray_t* v = ray_list_append(sl[1], val);
+    if (!v || RAY_IS_ERR(v)) { if (v) ray_release(v); k->len--; return 0; }
+    sl[1] = v;
+    return 1;
+}
+
+/* The hot write — a name down a sole-owned path — sets or appends its slot in place: nothing on the way can fail
+ * without undoing itself, so nothing needs env_amend's path copy, which otherwise copies and frees every dict on the
+ * path (two for `.ns.x:v`) on every assignment. */
 static int env_store_inplace(ray_t* d, const int64_t* segs, int nseg, ray_t* val, ray_t** disp) {
     for (int i = 0; ; i++) {
         if (!env_sole(d)) return 0;
         int64_t at = ray_dict_find_sym(d, segs[i]);
-        if (at < 0) return 0;
+        if (at < 0) return i == nseg - 1 && env_append_inplace(d, segs[i], val);
         ray_t* vals = ray_dict_slots(d)[1];
         if (i < nseg - 1) { d = ((ray_t**)ray_data(vals))[at]; continue; }
         if (disp) *disp = env_carrier_of(d, segs[i]);
