@@ -230,9 +230,9 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     /* Connect + send + read the handshake response (blocking, pre-poll). */
     const char* err = "conn";
     ray_sock_t fd = q_http_client_connect(u.host, u.port, Q_WS_CONNECT_MS, &err);
-    if (fd == RAY_INVALID_SOCK) { free(req); return ray_error(err, NULL); }
+    if (fd == RAY_INVALID_SOCK) { free(req); return q_err_from_text(err, strlen(err)); }
     if (u.scheme == 1 && q_tls_client_start(fd, u.host, false, &err) != 0) {
-        free(req); ray_sock_close(fd); return ray_error(err, NULL);
+        free(req); ray_sock_close(fd); return q_err_from_text(err, strlen(err));
     }
     int64_t deadline = ws_now_ms() + Q_WS_HS_MS;
     if (q_http_client_send_all(fd, req, reqlen, Q_WS_HS_MS) != 0) {
@@ -241,7 +241,7 @@ ray_t* q_ws_client_open(ray_t* hsym, ray_t* request) {
     free(req);
     size_t rlen = 0;
     char* resp = ws_read_response(fd, deadline, &rlen, &err);
-    if (!resp) { ray_sock_close(fd); return ray_error(err, NULL); }
+    if (!resp) { ray_sock_close(fd); return q_err_from_text(err, strlen(err)); }
 
     /* Parse status + validate the upgrade. */
     int minor, status; const char* msg; size_t mlen, nh = 32;

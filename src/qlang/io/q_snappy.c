@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 /* Raw Snappy per github.com/google/snappy/blob/1.2.2/format_description.txt.
  * One stream per kxzip block is a working assumption pending a kdb witness. */
+#include "qlang/q_count.h"
 #include "qlang/io/q_snappy.h"
 #include <string.h>
 

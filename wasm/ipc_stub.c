@@ -61,6 +61,14 @@ ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg) {
     return RAY_ERR_IO;
 }
 
+/* No handle is ever open here: the real flush's own answer for a handle with no connection. */
+ray_t* ray_ipc_flush(int64_t handle) {
+    (void)handle;
+    return ray_error("io", "connection closed");
+}
+
+void ray_ipc_drain_all(void) {}
+
 ray_err_t ray_ipc_send_async_many(const int64_t* handles, int64_t n, ray_t* msg) {
     (void)handles; (void)msg;
     return n > 0 ? RAY_ERR_TYPE : RAY_OK;

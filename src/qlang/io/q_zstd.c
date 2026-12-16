@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 /* kxzipped algorithm 5.  Only the stable one-shot API from facebook/zstd
  * v1.5.7 lib/zstd.h, including findFrameCompressedSize (since 1.4.0). */
+#include "qlang/q_count.h"
 #include "qlang/io/q_zstd.h"
 #include "qlang/base/q_err.h"
 #ifndef __EMSCRIPTEN__
