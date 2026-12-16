@@ -1842,6 +1842,42 @@ static void take_fill(void* ctx, uint32_t task, int64_t start, int64_t end) {
 }
 #undef TAKE_FILL
 
+/* items [start, start+count) of a typed vector, copied as one block */
+static ray_t* take_vec_range(ray_t* vec, int64_t start, int64_t count) {
+    int esz = col_esz(vec);
+    ray_t* result = col_vec_new(vec, count);
+    if (RAY_IS_ERR(result)) return result;
+    result->len = count;
+    memcpy(ray_data(result), (char*)ray_data(vec) + start * esz, (size_t)(count * esz));
+    /* SYM ids copied verbatim — resolve over the source domain. */
+    if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(result, vec);
+    col_propagate_str_pool(result, vec);
+    /* the sentinels came with the copy; this sets HAS_NULLS and canonical NaNs, reading a slice's parent flag */
+    bool has_nulls = (vec->attrs & RAY_ATTR_HAS_NULLS) ||
+                     ((vec->attrs & RAY_ATTR_SLICE) && vec->slice_parent &&
+                      (vec->slice_parent->attrs & RAY_ATTR_HAS_NULLS));
+    if (has_nulls) {
+        for (int64_t i = 0; i < count; i++)
+            if (ray_vec_is_null(vec, start + i))
+                ray_vec_set_null(result, i, true);
+    }
+    return result;
+}
+
+static ray_t* take_list_range(ray_t* vec, int64_t start, int64_t count) {
+    ray_t** elems = (ray_t**)ray_data(vec);
+    ray_t* result = ray_alloc(count * sizeof(ray_t*));
+    if (!result) return ray_error("oom", NULL);
+    result->type = RAY_LIST;
+    result->len = count;
+    ray_t** out = (ray_t**)ray_data(result);
+    for (int64_t i = 0; i < count; i++) {
+        ray_retain(elems[start + i]);
+        out[i] = elems[start + i];
+    }
+    return result;
+}
+
 /* (take vec n) — first n elements (positive) or last |n| elements (negative) */
 ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
@@ -1902,31 +1938,7 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
             }
             int64_t end = start + amount;
             if (end > len) end = len;
-            int64_t count = end - start;
-            int8_t vtype = vec->type;
-            int esz = ray_sym_elem_size(vtype, vec->attrs);
-            ray_t* result = (vtype == RAY_SYM)
-                          ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, count)
-                          : ray_vec_new(vtype, count);
-            if (RAY_IS_ERR(result)) return result;
-            result->len = count;
-            memcpy(ray_data(result), (char*)ray_data(vec) + start * esz, (size_t)(count * esz));
-            /* SYM ids copied verbatim — resolve over the source domain. */
-            if (vtype == RAY_SYM) ray_sym_vec_adopt_domain(result, vec);
-            /* RAY_STR: the copied ray_str_t records still reference the
-             * source's str_pool by pool_off — propagate the pool ray_t
-             * (with retain) so the result owns a valid backing store. */
-            if (vtype == RAY_STR) col_propagate_str_pool(result, vec);
-            /* Propagate null bitmap — check parent's flag for slices */
-            bool has_nulls = (vec->attrs & RAY_ATTR_HAS_NULLS) ||
-                             ((vec->attrs & RAY_ATTR_SLICE) && vec->slice_parent &&
-                              (vec->slice_parent->attrs & RAY_ATTR_HAS_NULLS));
-            if (has_nulls) {
-                for (int64_t i = 0; i < count; i++)
-                    if (ray_vec_is_null(vec, start + i))
-                        ray_vec_set_null(result, i, true);
-            }
-            return result;
+            return take_vec_range(vec, start, end - start);
         }
 
         /* Dict range take — slice both keys and vals in parallel. */
@@ -1976,18 +1988,7 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
             }
             int64_t end = start + amount;
             if (end > len) end = len;
-            int64_t count = end - start;
-            ray_t** elems = (ray_t**)ray_data(vec);
-            ray_t* result = ray_alloc(count * sizeof(ray_t*));
-            if (!result) return ray_error("oom", NULL);
-            result->type = RAY_LIST;
-            result->len = count;
-            ray_t** out = (ray_t**)ray_data(result);
-            for (int64_t i = 0; i < count; i++) {
-                ray_retain(elems[start + i]);
-                out[i] = elems[start + i];
-            }
-            return result;
+            return take_list_range(vec, start, end - start);
         }
 
         return ray_error("type", "take: range take unsupported for %s", ray_type_name(vec->type));
@@ -2070,6 +2071,7 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
         int64_t len = ray_len(vec);
         int64_t n = as_i64(n_obj);
         int64_t abs_n = n < 0 ? -n : n;
+        if (abs_n <= len) return take_vec_range(vec, n < 0 ? len - abs_n : 0, abs_n);
         int8_t vtype = vec->type;
         int esz = ray_sym_elem_size(vtype, vec->attrs);
         ray_t* result = (vtype == RAY_SYM)
@@ -2148,6 +2150,11 @@ ray_t* ray_take_fn(ray_t* vec, ray_t* n_obj) {
     ray_t** elems = (ray_t**)ray_data(vec);
 
     int64_t abs_n = n < 0 ? -n : n;
+    if (abs_n <= len) {
+        ray_t* run = take_list_range(vec, n < 0 ? len - abs_n : 0, abs_n);
+        if (_bx) ray_release(_bx);
+        return run;
+    }
     int64_t elem_count = abs_n;
     ray_t* result = ray_alloc(elem_count * sizeof(ray_t*));
     if (!result) { if (_bx) ray_release(_bx); return ray_error("oom", NULL); }
