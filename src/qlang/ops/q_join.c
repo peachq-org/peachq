@@ -14,7 +14,7 @@
 #include "qlang/ops/q_bang.h"  /* q_bang_enkey — keyed-result construction; q_bang — a table reference read as a dict */
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — Append's int/long pair cast to the vector's type */
 #include "qlang/ops/q_index.h" /* q_index_grow* — a parked vector grows where it stands; q_index_rank — the `,:` rank rule */
-#include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+`; q_eval_apply_call_name/_concrete — .Q.i.wj */
+#include "qlang/eval/q_eval.h" /* q_eval_apply_value — pj rides q's own `+`; q_eval_apply_call_name/_concrete — .Q.i.wj; _offers/_gives — x offered to Join */
 #include "qlang/q_builtins.h"    /* q_builtins_type_num — the time columns' and an extreme's column's q types */
 #include "lang/internal.h" /* ray_left_join_fn, ray_window_join*_fn, ray_asof_rows, ray_concat_fn, ray_vec_set_null */
 #include "vec/vec.h"
@@ -912,6 +912,8 @@ static ray_t* qj_uj_keyed(ray_t* x, ray_t* y) {
     return r;
 }
 
+static ray_t* join_wrap(ray_t* x, ray_t* y, void* fn);
+
 /* `x uj y` is `,` after each side gains the columns it lacks (ref/uj.md: "uj generalizes the , Join operator").
  * Keyed ujf fills from x, which `,` cannot say. */
 static ray_t* qj_uj_core(ray_t* x, ray_t* y, int mode) {
@@ -923,9 +925,13 @@ static ray_t* qj_uj_core(ray_t* x, ray_t* y, int mode) {
     ray_t* xp = qj_union_cols(x, x, y);
     if (!xp || RAY_IS_ERR(xp)) return xp ? xp : q_err(QE_TYPE);
     ray_t* yp = qj_union_cols(y, x, y);
-    ray_t* r = !yp || RAY_IS_ERR(yp) ? (yp ? yp : q_err(QE_TYPE)) : q_join_wrap(xp, yp);
-    if (yp && !RAY_IS_ERR(yp)) ray_release(yp);
-    ray_release(xp);
+    if (!yp || RAY_IS_ERR(yp)) { ray_release(xp); return yp ? yp : q_err(QE_TYPE); }
+    int same = xp == x;                                    /* x gains no column: offered to uj, it is `,`'s to grow */
+    if (same) ray_release(xp);
+    void* self = mode ? (void*)(uintptr_t)q_ujf_wrap : (void*)(uintptr_t)q_uj_wrap;
+    ray_t* r = join_wrap(xp, yp, same ? self : NULL);
+    ray_release(yp);
+    if (!same) ray_release(xp);
     return r;
 }
 
@@ -1504,12 +1510,30 @@ static ray_t* join_core(ray_t* x, ray_t* y, int exclusive, int append) {
 /* Plain `,` ONLY: a 0-row table, keyed or not, beside a table is Join's identity — the other side AS-IS, before any
  * column-name or type comparison (owner ruling 2026-09-13).  `,:` is the insert law (ref/join.md:154 "major
  * differences … must match the types of the columns in x"), so it, insert and upsert CAST instead. */
-ray_t* q_join_wrap(ray_t* x, ray_t* y) {
+static ray_t* join_grows(ray_t* x, ray_t* y);
+static ray_t* join_grow_run(ray_t** px, ray_t* pv);
+
+/* fn is the kernel x may have been offered to (q_eval_apply_gives), NULL for none.  x is asked for only where it is
+ * known to grow as it stands — a vector or general list Join would not collapse, a plain table — and never beside
+ * an enum, whose domain is read by a name the park would hide. */
+static ray_t* join_wrap(ray_t* x, ray_t* y, void* fn) {
     if ((q_type_is_table(x) || q_type_is_keyed(x)) && (q_type_is_table(y) || q_type_is_keyed(y))) {
         ray_t* t = q_count(x) == 0 ? y : q_count(y) == 0 ? x : NULL;
         if (t) { ray_retain(t); return t; }
     }
-    if (!q_enum_is(x) && !q_enum_is(y)) return join_core(x, y, 0, 0);
+    if (!q_enum_is(x) && !q_enum_is(y)) {
+        int offered = q_eval_apply_offered && fn && x && q_eval_apply_offers(x, fn);
+        ray_t* pv = offered && !q_list_collapses(x) ? join_grows(x, y) : NULL;
+        if (pv && RAY_IS_ERR(pv)) return pv;
+        ray_t** own = pv || (offered && x->type == RAY_TABLE) ? q_eval_apply_gives(x, fn) : NULL;
+        if (!pv || !own) {
+            if (pv) ray_release(pv);
+            return join_core(x, y, own != NULL, 0);
+        }
+        ray_t* r = join_grow_run(own, pv);
+        if (!RAY_IS_ERR(r)) *own = NULL;
+        return r;
+    }
     /* `()` is Join's identity, so (),e is e (owner 2026-12-08); else ref/join.md:58-86: one domain joins as its
      * positions and stays enumerated, two atoms of different kinds are a general list, a list beside anything else
      * de-enumerates */
@@ -1526,27 +1550,41 @@ ray_t* q_join_wrap(ray_t* x, ray_t* y) {
     return same ? q_enum_stamp(r, q_enum_domain(x)) : r;
 }
 
+ray_t* q_join_wrap(ray_t* x, ray_t* y) { return join_wrap(x, y, (void*)(uintptr_t)q_join_wrap); }
+
 /* A vector or general list at rc 1 takes y in the slack its buddy block already holds, through the index home.
  * What is Join's own stays here: an atom is one item, and `()` is Join's identity (`x:(); x,:1` is 7h).  A STR
  * vector is storage for a general list of strings, never grown here.  NULL = not growable here; on error *px is x
  * at its old length. */
 ray_t* q_join_grow_inplace(ray_t** px, ray_t* y) {
-    ray_t* x = *px;
-    if (!x || !y || x->rc != 1 || (x->type == RAY_LIST && q_count(x) == 0)) return NULL;
+    ray_t* pv = *px && (*px)->rc == 1 ? join_grows(*px, y) : NULL;
+    return !pv || RAY_IS_ERR(pv) ? pv : join_grow_run(px, pv);
+}
+
+/* What x takes of y where it stands: y as a run of x's own kind (an atom is one item), owned.  NULL: not growable
+ * here. */
+static ray_t* join_grows(ray_t* x, ray_t* y) {
+    if (!x || !y || (x->type == RAY_LIST && q_count(x) == 0)) return NULL;
     ray_t* pv = y;
     if (x->type == RAY_LIST && ray_is_atom(y) && !q_type_is_str_atom(y)) pv = ray_list_append(ray_list_new(1), y);
     else if ((ray_is_vec(x) || x->type == RAY_ENUM) && y->type == -x->type) pv = q_enlist_wrap(&y, 1);
-    if (!pv || RAY_IS_ERR(pv)) return pv;
-    ray_t* r = NULL;
-    if (q_index_growable(x, pv)) {
-        int64_t nx = q_count(x);
-        uint8_t was = x->attrs;
-        r = q_index_grow(&x, pv);
-        if (r) q_index_ungrow(x, nx, was);
-        else r = x;
-        *px = x;
-    }
-    if (pv != y) ray_release(pv);
+    else ray_retain(y);
+    if (!pv || RAY_IS_ERR(pv) || q_index_growable(x, pv)) return pv;
+    ray_release(pv);
+    return NULL;
+}
+
+/* x, held alone, takes the run pv (join_grows; consumed) through the index home: x, which may have moved, or the
+ * error with *px x at its old length. */
+static ray_t* join_grow_run(ray_t** px, ray_t* pv) {
+    ray_t* x = *px;
+    int64_t nx = q_count(x);
+    uint8_t was = x->attrs;
+    ray_t* r = q_index_grow(&x, pv);
+    if (r) q_index_ungrow(x, nx, was);
+    else r = x;
+    *px = x;
+    ray_release(pv);
     return r;
 }
 

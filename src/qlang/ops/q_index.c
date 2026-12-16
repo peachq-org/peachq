@@ -1340,6 +1340,12 @@ static ray_t** slot_of(ray_t* x, ray_t* i0) {
     return slot;
 }
 
+ray_t** q_index_item_slot(ray_t* x, ray_t* i0) {
+    if (x->type != RAY_LIST && !q_type_is_plain_dict(x)) return NULL;
+    ray_t* l = x->type == RAY_LIST ? x : ray_dict_slots(x)[1];
+    return l && !q_attr_letter(l) && !ray_index_has(l) ? slot_of(x, i0) : NULL;
+}
+
 /* slot_of when the child too is ours at rc 1 — what a grow in the slack (`x[i],:y`) needs; a shared level anywhere
  * answers NULL and the path-copying walk COWs it there, as ref/amend.md's other-references law says. */
 static ray_t** own_slot(ray_t* x, ray_t* i0) {

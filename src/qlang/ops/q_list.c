@@ -51,23 +51,33 @@ static void run_put(ray_t* vec, int64_t i, ray_t* e) {
     if (RAY_ATOM_IS_NULL(e)) ray_vec_set_null(vec, i, true);
 }
 
+/* the atom type a boxed list is one run of, 0 for any other value: the scan stops at the first unlike item */
+static int8_t atom_run(ray_t* l) {
+    if (!l || RAY_IS_ERR(l) || l->type != RAY_LIST || q_count(l) == 0) return 0;
+    int64_t n = q_count(l);
+    ray_t** e = (ray_t**)ray_data(l);
+    int8_t t = e[0] ? e[0]->type : 0;
+    if (t >= 0 || t == -RAY_STR) return 0;                      /* not a scalar-atom run */
+    for (int64_t i = 1; i < n; i++)
+        if (!e[i] || e[i]->type != t) return 0;
+    /* enum atoms collapse only within ONE domain (a mixed-domain run has no
+     * single 20h vector to become — it stays boxed) */
+    if (t == -RAY_ENUM)
+        for (int64_t i = 1; i < n; i++)
+            if (q_enum_domain(e[i]) != q_enum_domain(e[0])) return 0;
+    return t;
+}
+
+int q_list_collapses(ray_t* l) { return atom_run(l) || q_type_is_row_list(l); }
+
 ray_t* q_list_collapse_atoms(ray_t* l) {
-    if (!l || RAY_IS_ERR(l) || l->type != RAY_LIST || q_count(l) == 0) {
+    int8_t t = atom_run(l);
+    if (!t) {
         if (l) ray_retain(l);
         return l;
     }
     int64_t n = q_count(l);
     ray_t** e = (ray_t**)ray_data(l);
-    int8_t t = e[0] ? e[0]->type : 0;
-    if (t >= 0 || t == -RAY_STR) { ray_retain(l); return l; }   /* not a scalar-atom run */
-    for (int64_t i = 1; i < n; i++)
-        if (!e[i] || e[i]->type != t) { ray_retain(l); return l; }
-    /* enum atoms collapse only within ONE domain (a mixed-domain run has no
-     * single 20h vector to become — it stays boxed) */
-    if (t == -RAY_ENUM)
-        for (int64_t i = 1; i < n; i++)
-            if (q_enum_domain(e[i]) != q_enum_domain(e[0])) { ray_retain(l); return l; }
-
     ray_t* vec = ray_vec_new((int8_t)-t, n);
     if (RAY_IS_ERR(vec)) return vec;
     vec->len = n;

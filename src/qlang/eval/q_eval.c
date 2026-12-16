@@ -47,6 +47,7 @@
 #include "table/sym.h"             /* ray_read_sym — sym vectors are width-adaptive */
 #include "core/platform.h"         /* ray_thread_create / ray_sem_* — the deadline timer */
 #include "core/timer.h"            /* ray_time_now_ms — a deadline's monotonic clock */
+#include <assert.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -452,11 +453,9 @@ static void release_args(ray_t** argv, int64_t argc) {
 static ray_t* seq_eval(ray_t** e, int64_t n) {
     ray_t* r = RAY_NULL_OBJ;
     for (int64_t i = 0; i < n; i++) {
-        if (!e[i]) { ray_release(r); r = RAY_NULL_OBJ; continue; }
-        ray_t* nr = q_eval(e[i]);
-        if (RAY_IS_ERR(nr)) { ray_release(r); return nr; }
-        ray_release(r);
-        r = nr;
+        ray_release(r);                     /* first: a statement's value is no second owner of what it assigned */
+        r = e[i] ? q_eval(e[i]) : RAY_NULL_OBJ;
+        if (RAY_IS_ERR(r)) return r;
     }
     return r;
 }
@@ -492,11 +491,144 @@ int q_eval_global_assign_locked(int64_t sym) {
     return q_env_scope_ctx() && q_eval_assign_locked(sym);
 }
 
-/* undo a park (q_env_take / q_env_local_take) on a failed write: the value
- * read goes back into the slot the write would have rebound */
-static void unpark(int local, int64_t sym, ray_t* v) {
-    if (local) q_env_local_set(sym, v);
+/* which binding a write lands on: the name's by THE locality law, or a handle's (q_env.h THE HANDLE LANE) */
+enum { PLACE_GLOBAL, PLACE_LOCAL, PLACE_HANDLE };
+
+static int place_park(int lane, int64_t sym, ray_t* cur) {
+    return lane == PLACE_LOCAL ? q_env_local_take(sym, cur)
+         : lane == PLACE_HANDLE ? q_env_handle_take(sym, cur) : q_env_take(sym, cur);
+}
+
+/* undo a park on a failed write: the value read goes back into the slot the write would have rebound */
+static void unpark(int lane, int64_t sym, ray_t* v) {
+    if (lane == PLACE_LOCAL) q_env_local_set(sym, v);
+    else if (lane == PLACE_HANDLE) q_env_handle_bind(sym, v);
     else q_env_bind(sym, v);
+}
+
+/* THE place predicates (containers-architecture.md Modify in place) read the tree alone, so a compiler asks them
+ * once.  place_operand: app applies a data kernel at its own rank, every argument written; its left operand, else
+ * NULL.  An atomic builtin, whose answer the lift builds, is told by its value before any row is looked up. */
+static ray_t* place_operand(ray_t* app) {
+    if (!app || app->type != RAY_LIST) return NULL;
+    int64_t n = q_count(app);
+    ray_t** e = (ray_t**)ray_data(app);
+    int rank = !e[0] || (e[0]->attrs & RAY_FN_ATOMIC) ? 0 : e[0]->type == RAY_UNARY ? 1 : e[0]->type == RAY_BINARY ? 2 : 0;
+    if (!rank || n != rank + 1 || e[n - 1] == Q_HOLE_OBJ) return NULL;
+    return q_eval_apply_data_kernel(e[0], q_registry_row_of(e[0], rank == 1 ? Q_MONADIC : Q_DYADIC), rank) ? e[1] : NULL;
+}
+
+/* the left operand is the bare name sym; the name is asked first, which most right sides fail */
+static inline int place_applies(ray_t* app, int64_t sym) {
+    if (!app || app->type != RAY_LIST || q_count(app) < 2) return 0;
+    ray_t* x = ((ray_t**)ray_data(app))[1];
+    return nameref(x) && x->i64 == sym && place_operand(app);
+}
+
+/* the builtin is binary and its left operand is `name[i]` as the target `name[i]` spells it, i one constant atom or
+ * symbol or one undotted name: an index that runs no code, so reading it again finds the same item */
+static int place_applies_item(ray_t* app, ray_t* target) {
+    if (q_count(target) != 2 || !app || app->type != RAY_LIST || q_count(app) != 3) return 0;
+    ray_t* x = ((ray_t**)ray_data(app))[1];
+    if (!x || x->type != RAY_LIST || q_count(x) != 2) return 0;
+    ray_t** xe = (ray_t**)ray_data(x);
+    ray_t** te = (ray_t**)ray_data(target);
+    ray_t* i = te[1];
+    if (!nameref(xe[0]) || xe[0]->i64 != te[0]->i64 || !i || !xe[1] || xe[1]->type != i->type ||
+        !(i->type < 0 || sym_const(i)) || (nameref(i) && ray_sym_has_dot(i->i64)))
+        return 0;
+    return q_match_exact(xe[1], i) && place_operand(app);
+}
+
+/* The application an assignment offers its target through: the walker's own arm evaluates app, and where it would
+ * apply the kernel place_apply offers the left operand instead (depth: the walker's when app itself is
+ * evaluated, so no deeper evaluation of the same node is taken for it).  stole: the binding is parked and the
+ * answer holds its storage, so the caller's write must land (q_env_settle). */
+typedef struct {
+    ray_t* app;
+    int lane, item, depth, stole;
+    int64_t sym;
+    ray_t *cur, *idx;          /* an item's container and index, read again to find its slot */
+    ray_t** slot;
+} place_t;
+
+static _Thread_local place_t* g_place;
+
+static int place_take(void* ctx, ray_t* x) {
+    const place_t* p = ctx;
+    return place_park(p->lane, p->sym, x);
+}
+
+/* the item leaves its slot once the name's binding is parked and the container is held here alone */
+static int place_take_item(void* ctx, ray_t* x) {
+    place_t* p = ctx;
+    if (p->cur->rc != 2 || !place_park(p->lane, p->sym, p->cur)) return 0;
+    p->slot = q_index_item_slot(p->cur, p->idx);
+    if (!p->slot || *p->slot != x) {
+        unpark(p->lane, p->sym, p->cur);
+        return 0;
+    }
+    *p->slot = NULL;
+    ray_release(x);
+    return 1;
+}
+
+static void place_drop(ray_t* v) {
+    if (!RAY_IS_ERR(v)) { ray_release(v); return; }
+    q_err_drop();
+    ray_error_free(v);
+}
+
+/* A data kernel applied to argv, argv[0] read from the binding p names and offered to the kernel
+ * (q_eval_apply_given): parked if the kernel asks, and put back unless the kernel answered in argv[0]'s storage.
+ * NULL: argv as it was, apply the ordinary way. */
+static ray_t* place_give(place_t* p, ray_t* fv, const q_op_t* row, ray_t** argv, int64_t argc) {
+    if (ray_is_atom(argv[0]) || argv[0]->rc != 2) return NULL;
+    q_eval_give_t give = { place_take, p, 0 };
+    ray_t* ret = q_eval_apply_given(fv, row, argv, argc, &give);
+    if (give.parked && argv[0]) unpark(p->lane, p->sym, argv[0]);
+    p->stole = !argv[0];
+    assert(!p->stole || (give.parked && ret && !RAY_IS_ERR(ret)));   /* a parked binding is put back or about to be replaced */
+    return ret;
+}
+
+/* place_give for `name[i]`: the name and i are read once more to find the item's slot; the item is lifted out of it
+ * and the container's binding parked if the kernel asks, and both are put back before this returns. */
+static ray_t* place_give_item(place_t* p, ray_t* fv, const q_op_t* row, ray_t** argv) {
+    ray_t** xe = (ray_t**)ray_data(((ray_t**)ray_data(p->app))[1]);
+    if (ray_is_atom(argv[0]) || argv[0]->rc != 2) return NULL;
+    p->cur = name_value(xe[0]);
+    p->idx = eval_arg(xe[1]);
+    q_eval_node = p->app;
+    q_eval_give_t give = { place_take_item, p, 0 };
+    ray_t* ret = RAY_IS_ERR(p->cur) || RAY_IS_ERR(p->idx) ? NULL : q_eval_apply_given(fv, row, argv, 2, &give);
+    if (give.parked) {
+        *p->slot = argv[0] ? argv[0] : ret;
+        ray_retain(*p->slot);
+        unpark(p->lane, p->sym, p->cur);
+    }
+    place_drop(p->cur);
+    place_drop(p->idx);
+    return ret;
+}
+
+/* the walker's application of g_place's node, row the head's */
+static ray_t* place_apply(ray_t* fv, const q_op_t* row, ray_t** argv, int64_t argc) {
+    place_t* p = g_place;
+    g_place = NULL;
+    ray_t* ret = p->item ? place_give_item(p, fv, row, argv) : place_give(p, fv, row, argv, argc);
+    return ret ? ret : q_eval_apply_written(fv, row, argv, argc);
+}
+
+/* q_eval of app with its builtin's left operand, read from sym's binding on lane (item: an item of it), offered */
+static ray_t* place_eval(ray_t* app, int lane, int64_t sym, int item, int* stole) {
+    place_t at = { .app = app, .lane = lane, .item = item, .depth = g_depth + 1, .sym = sym };
+    place_t* outer = g_place;
+    g_place = &at;
+    ray_t* ret = q_eval(app);
+    g_place = outer;
+    *stole = at.stole;
+    return ret;
 }
 
 /* `a[i;…]:v` / `a[i;…]op:v` (ref/assign.md Indexed assign): rhs first, then
@@ -510,7 +642,9 @@ static ray_t* indexed_assign(ray_t* target, ray_t* opv, ray_t* rhs) {
     if (k < 1 || k > EVAL_MAX_ARGS || !nameref(te[0]))
         return q_err(QE_NYI);
     if (q_eval_assign_locked(te[0]->i64)) return q_err(QE_ASSIGN);
-    ray_t* rv = q_eval(rhs);
+    int parked;                                      /* never left so: an item goes back into its slot */
+    ray_t* rv = !opv && place_applies_item(rhs, target)
+              ? place_eval(rhs, write_is_local(te[0]->i64), te[0]->i64, 1, &parked) : q_eval(rhs);
     if (RAY_IS_ERR(rv)) return rv;
     rv = q_eval_apply_concrete(rv);
     if (RAY_IS_ERR(rv)) return rv;
@@ -532,8 +666,7 @@ static ray_t* indexed_assign(ray_t* target, ray_t* opv, ray_t* rhs) {
         int local = write_is_local(te[0]->i64);
         /* the binding this write REPLACES double-counts the value, so the
          * amend would copy the whole vector: park it (q_env.h q_env_take) */
-        int stole = local ? q_env_local_take(te[0]->i64, cur)
-                          : q_env_take(te[0]->i64, cur);
+        int stole = place_park(local, te[0]->i64, cur);
         int was = q_index_in_place(1);
         ray_t* amended = q_index_amend(cur, idxv, k, opv, rv);
         q_index_in_place(was);
@@ -555,6 +688,26 @@ static ray_t* indexed_assign(ray_t* target, ray_t* opv, ray_t* rhs) {
     }
     release_args(idxv, k);
     ray_release(rv);
+    return ret;
+}
+
+/* `` `name set app `` (ref/get.md#set) with app on the handle's own value, node the whole application and row set's:
+ * app is evaluated with that value offered, then set applied as the walker applies it; an answer in the parked
+ * value's storage is settled into the handle here, so nothing can stop between the kernel and the write.  NULL: not
+ * that shape. */
+static ray_t* set_eval(ray_t* node, const q_op_t* row) {
+    ray_t** e = (ray_t**)ray_data(node);
+    int64_t sym = ray_read_sym(ray_data(e[1]), 0, RAY_SYM, e[1]->attrs);
+    if ((uintptr_t)e[0]->i64 != (uintptr_t)q_setg_wrap || sym == Q_SYM_EMPTY || !place_applies(e[2], sym)) return NULL;
+    int stole = 0;
+    ray_t* argv[2] = { NULL, place_eval(e[2], PLACE_HANDLE, sym, 0, &stole) };
+    if (RAY_IS_ERR(argv[1])) return argv[1];
+    ray_err_t err = stole ? q_env_handle_settle(sym, 1, argv[1]) : RAY_OK;
+    argv[0] = err == RAY_OK ? q_eval(e[1]) : q_env_err(err);
+    q_eval_node = node;
+    ray_t* ret = stole || RAY_IS_ERR(argv[0]) ? argv[0] : q_eval_apply_written(e[0], row, argv, 2);
+    if (ret != argv[0]) ray_release(argv[0]);
+    ray_release(argv[1]);
     return ret;
 }
 
@@ -621,10 +774,12 @@ static ray_t* assign_eval(ray_t* target, ray_t* rhs) {
     /* locality is the name's in the running lambda, so it is read once: nothing the right side does moves it */
     int local = write_is_local(target->i64);
     if (assign_locked(target->i64, local)) return q_err(QE_ASSIGN);
-    ray_t* v = q_eval_apply_concrete(q_eval(rhs));    /* boundary seam: assignment */
+    int stole = 0;
+    ray_t* v = place_applies(rhs, target->i64) ? place_eval(rhs, local, target->i64, 0, &stole) : q_eval(rhs);
+    v = q_eval_apply_concrete(v);                     /* boundary seam: assignment */
     if (RAY_IS_ERR(v)) return v;
     Q_ASSERT_CONCRETE(v);                  /* env-set tripwire */
-    ray_err_t err = local ? q_env_local_set(target->i64, v) : q_env_set(target->i64, v);
+    ray_err_t err = local ? q_env_local_set(target->i64, v) : q_env_settle(target->i64, stole, v);
     if (err != RAY_OK) { ray_release(v); return q_env_err(err); }
     return v;
 }
@@ -1278,7 +1433,11 @@ static ray_t* modassign_eval(ray_t* opv, const q_op_t* row, ray_t* target, ray_t
         nv = rv;
     } else {
         ray_t* av[2] = { cur, rv };
-        nv = q_eval_apply(opv, row, av, 2);
+        place_t at = { .lane = local, .sym = target->i64 };
+        nv = q_eval_apply_data_kernel(opv, row, 2) ? place_give(&at, opv, row, av, 2) : NULL;
+        if (!nv) nv = q_eval_apply(opv, row, av, 2);
+        cur = av[0];
+        stole = at.stole;
     }
     if (cur) ray_release(cur);
     ray_release(rv);
@@ -1458,6 +1617,7 @@ ray_t* q_eval(ray_t* node) {
                 goto out;
             }
         }
+        if (hrow && hrow->sideeffect && sym_const(e[1]) && (ret = set_eval(node, hrow))) goto out;
         if (!verb && nameref(h)) {
             if (h->i64 == Q_SYM_IF)    { ret = if_eval(e + 1, n - 1, 0); goto out; }
             if (h->i64 == Q_SYM_WHILE) { ret = if_eval(e + 1, n - 1, 1); goto out; }
@@ -1541,6 +1701,8 @@ ray_t* q_eval(ray_t* node) {
         if (fv == RAY_NULL_OBJ && (node->attrs & Q_ATTR_POSTFIX) && argc == 1 && q_eval_apply_is_fn(argv[0])) {
             ray_t* parts[2] = { RAY_NULL_OBJ, argv[0] };
             ret = q_eval_apply_value(q_registry_compose_value(), parts, 2);
+        } else if (g_place && g_place->app == node && g_place->depth == g_depth) {
+            ret = place_apply(fv, row, argv, nap);
         } else {
             ret = q_eval_apply_written(fv, row, argv, nap);
         }

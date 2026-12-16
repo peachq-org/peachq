@@ -38,7 +38,10 @@ typedef struct { int cap; uintptr_t floor; } q_eval_reserve_t;
 q_eval_reserve_t q_eval_depth_reserve(void);   /* the debugger's headroom past the running depth and stack */
 void q_eval_depth_restore(q_eval_reserve_t r);
 int q_eval_stack_low(void);   /* the C stack is past its guard: a lambda application answers 'stack */
-static inline int q_eval_interrupt_take(void) { return q_eval_stop_pending ? q_eval_interrupt_consume() : 0; }
+extern _Thread_local int q_eval_apply_giving;   /* a given kernel is running on this thread (q_eval_apply_given) */
+static inline int q_eval_interrupt_take(void) {
+    return q_eval_stop_pending && !q_eval_apply_giving ? q_eval_interrupt_consume() : 0;
+}
 
 /* The apply module — THE one dispatch home: valence/rank, projections,
  * family lifts, kernel calls, result construction; the native adverb engine
@@ -91,6 +94,27 @@ int q_eval_apply_last_statement(const ray_t* node);
 /* A lambda given exactly its parameters, args[0] OWNED: its first parameter is bound with no second reference.
  * Consumes args[0] unless it answers NULL (not that shape). */
 ray_t* q_eval_apply_lambda_owned(ray_t* fv, ray_t** args, int64_t n);
+/* MODIFY IN PLACE (containers-architecture.md).  A data kernel is a unary or binary builtin at its own rank whose
+ * row (its own, at that rank) is deterministic with no side effect, no iterator keyword's, and of the structural
+ * family: applying it to plain data runs no q code, and it builds its own answer where a lifted family's is built
+ * for it. */
+int q_eval_apply_data_kernel(ray_t* fv, const struct q_op* row, int64_t n);
+/* How the caller gives args[0] up.  parked 0: one binding still holds it beside the caller, and park drops that
+ * reference (1: done), called only when the kernel asks for args[0]; parked then says it was.  parked 1 on entry:
+ * the caller parked the binding itself and holds args[0] alone. */
+typedef struct { int (*park)(void* ctx, ray_t* x); void* ctx; int parked; } q_eval_give_t;
+/* q_eval_apply of a data kernel that may answer in args[0]'s own storage: args[0] is then NULL and the answer holds
+ * its reference.  While the binding is parked no interrupt is taken, nothing stops in the debugger and an error is
+ * dropped.  NULL: that error, or an argument no kernel is offered; args[0] is the caller's, unchanged in value
+ * (a failed grow may have moved it), to put back and apply the ordinary way. */
+ray_t* q_eval_apply_given(ray_t* fv, const struct q_op* row, ray_t** args, int64_t n, q_eval_give_t* give);
+/* Is x the operand offered to fn, the kernel now applied?  The test alone: nothing is parked. */
+int q_eval_apply_offers(const ray_t* x, void* fn);
+extern _Thread_local int q_eval_apply_offered;   /* an offer is in flight on this thread: zero answers q_eval_apply_offers */
+/* A kernel's question, asked once it knows it can answer in x: where x's one reference is held when x was offered to
+ * fn, the kernel now applied, else NULL.  A kernel that takes it sets the slot NULL and returns that reference; on
+ * an error the slot holds x unchanged. */
+ray_t** q_eval_apply_gives(const ray_t* x, void* fn);
 /* the codec's seam: a projection of head over args (C NULL = hole) built directly, never applied */
 ray_t* q_eval_apply_proj_value(ray_t* head, ray_t** args, int64_t n);
 

@@ -25,6 +25,8 @@ ray_t* q_list_collapse(ray_t* l);
 /* its two halves, same contract: an amend collapses atoms only (ref/assign.md:57); Join also makes like rows a table */
 ray_t* q_list_collapse_atoms(ray_t* l);
 ray_t* q_list_collapse_rows(ray_t* l);
+/* would q_list_collapse retype l: a run of like atoms or of like rows (no list, an empty one and a mixed one: no) */
+int q_list_collapses(ray_t* l);
 /* A result list collapsing as it grows: q_list_collapse of the last run is q_list_collapse of the list of every item
  * pushed.  `run` is NULL at first, then the caller's ALONE (written in place) and consumed; `e` is borrowed; `cap` is
  * the most items it will be pushed.  OWNED run or owned error. */

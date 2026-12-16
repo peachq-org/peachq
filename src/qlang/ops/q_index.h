@@ -100,6 +100,11 @@ ray_t* q_index_dict_align(ray_t* x, ray_t* ykeys);
 enum { Q_KEYED_UPSERT, Q_KEYED_INSERT };
 ray_t* q_index_keyed_put(ray_t* x, ray_t* y, ray_t* hit, int mode, int exclusive);
 
+/* The slot x's item at atom index i0 sits in, for a writer that holds x alone: a general list's item or a plain
+ * dictionary's value, the level bare of attribute and index.  Never a table's column, which keeps its length.
+ * NULL otherwise. */
+ray_t** q_index_item_slot(ray_t* x, ray_t* i0);
+
 /* Amend Entire with `,` IN PLACE — a vector the caller owns outright (it
  * parked the name; rc is the caller's question, not asked here) takes vector
  * y of its own type where it stands.  growable: may it (type, letter, sym

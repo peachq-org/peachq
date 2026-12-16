@@ -33,6 +33,7 @@
 #include "qlang/io/q_handles.h"
 #include "qlang/io/q_io.h"     /* q_io_set, q_io_set_dir — `:` on a file target */
 #include "qlang/io/q_kapi.h"   /* q_kapi_invoke — the 112h (`2:`-loaded) arm */
+#include "qlang/io/q_provider.h"  /* q_provider_carrier_is — a bound table is given to no kernel */
 #include "qlang/io/q_splay.h"  /* q_splay_fault_pending; a mapped global refuses by-name amends */
 #include "qlang/net/q_wire.h"      /* q_wire_keyword_lambda — a keyword builtin's kdb type */
 #include "qlang/net/q_wirefile.h"  /* q_wirefile_append, q_wirefile_amend — amend on a file */
@@ -1460,13 +1461,12 @@ RAY_INLINE ray_t* lambda_run(ray_t* lam, ray_t** args, int64_t n, int own) {
     if (profiling) q_profile_call_begin(&call, lam, nb);
     for (int64_t i = 0; i < nb && !RAY_IS_ERR(r); i++) {
         if (profiling) q_profile_stmt_begin(&call);
-        ray_t* nr = q_eval(bs[i]);
+        ray_release(r);                     /* first: a statement's value is no second owner of what it assigned */
+        r = q_eval(bs[i]);
         if (profiling) q_profile_stmt_end(&call, i);
         /* the lambda-boundary error seam: locals still live; a `:r` resume
          * substitutes the statement's result and the body continues */
-        if (RAY_IS_ERR(nr)) nr = q_dbg_lambda_filter(nr);
-        ray_release(r);
-        r = nr;
+        if (RAY_IS_ERR(r)) r = q_dbg_lambda_filter(r);
     }
     /* explicit return `:x`: the QE_RETURN sentinel unwinds to HERE, the
      * lambda boundary, and becomes the ordinary successful result */
@@ -2527,11 +2527,33 @@ static ray_t* trap_catch(ray_t* r, ray_t* e) {
     return c;
 }
 
-/* .[h;();v;y]: Amend Entire, v the dyadic glyph `verb`. */
+/* .[h;();v;y]: Amend Entire; v's dyadic row, else NULL. */
+static const q_op_t* amend_entire_row(ray_t** args, int64_t n, int dot) {
+    if (!dot || n != 4 || !args[1] || args[1]->type != RAY_LIST || q_count(args[1]) != 0) return NULL;
+    return q_registry_row_of(args[2], Q_DYADIC);
+}
+
+/* v the dyadic glyph `verb` */
 static int amend_entire_with(ray_t** args, int64_t n, int dot, const char* verb) {
-    if (!dot || n != 4 || !args[1] || args[1]->type != RAY_LIST || q_count(args[1]) != 0) return 0;
-    const q_op_t* rep = q_registry_row_of(args[2], Q_DYADIC);
+    const q_op_t* rep = amend_entire_row(args, n, dot);
     return rep && rep == q_ops_find(verb, 1);
+}
+
+/* Amend Entire of a handle with a data kernel v is v[d;y] (ref/amend.md:66), d parked by the name lift and offered
+ * to v (containers-architecture.md Modify in place); an enum d keeps the amend home's own law.  Consumes *d on
+ * success as the store does.  NULL: not that, or v's error dropped — *d is the caller's, where a failed grow left
+ * it, for the store to raise it. */
+static ray_t* amend_entire_given(ray_t** d, ray_t** args, int64_t n, int dot) {
+    const q_op_t* row = ray_is_atom(*d) || (*d)->type == RAY_ENUM ? NULL : amend_entire_row(args, n, dot);
+    if (!q_eval_apply_data_kernel(args[2], row, 2)) return NULL;
+    ray_t* av[2] = { *d, args[3] };
+    q_eval_give_t parked = { NULL, NULL, 1 };
+    int was = q_index_in_place(row == q_ops_find(",", 1));
+    ray_t* r = q_eval_apply_given(args[2], row, av, 2, &parked);
+    q_index_in_place(was);
+    if (r && av[0]) ray_release(av[0]);
+    *d = av[0];
+    return r;
 }
 
 /* Name-form amend, gated by the manifest name_lift flag — NEVER by
@@ -2579,8 +2601,9 @@ static ray_t* name_lift(const q_op_t* row, ray_t** args, int64_t n, int dot) {
     }
     ray_t* y = n == 4 ? args[3] : NULL;
     int was = q_index_in_place(1);
-    ray_t* r = dot ? q_index_amend_dot(cur, args[1], args[2], y)
-                   : q_index_amend_at(cur, args[1], args[2], y);
+    ray_t* r = stole ? amend_entire_given(&cur, args, n, dot) : NULL;
+    if (!r) r = dot ? q_index_amend_dot(cur, args[1], args[2], y)
+                    : q_index_amend_at(cur, args[1], args[2], y);
     q_index_in_place(was);
     if (!r || RAY_IS_ERR(r)) {
         if (stole) q_env_handle_bind(id, cur);       /* restore the binding */
@@ -2678,6 +2701,67 @@ ray_t* q_eval_apply_lambda_owned(ray_t* fv, ray_t** args, int64_t n) {
         hof_row(fv, NULL, Q_EVAL_CAR_LAMBDA, n) || car_slots(fv)[LAM_PATS] || q_eval_stop_pending)
         return NULL;
     return owned_result(lambda_run(fv, args, n, 1), fv, args, n);
+}
+
+typedef struct { ray_t** slot; uintptr_t fn; q_eval_give_t* give; int64_t ctx; } given_t;
+static _Thread_local given_t g_given;
+_Thread_local int q_eval_apply_giving;
+_Thread_local int q_eval_apply_offered;
+
+int q_eval_apply_data_kernel(ray_t* fv, const q_op_t* row, int64_t n) {
+    return fv && row && fixed_verb(fv, row, n) && row->deterministic && !row->sideeffect &&
+           q_registry_family(row) == Q_FAM_STRUCTURAL;
+}
+
+int q_eval_apply_offers(const ray_t* x, void* fn) {
+    return g_given.slot && *g_given.slot == x && g_given.fn == (uintptr_t)fn && !x->mmod &&
+           !(x->attrs & (RAY_ATTR_ARENA | RAY_ATTR_SLICE));
+}
+
+/* The park is the kernel's to ask for, so an application no kernel answers in place is the ordinary one.  While the
+ * binding is parked no interrupt is taken: the kernel may hold x's only reference, and q_eval_apply would drop its
+ * answer, or the caller's retry swallow the 'stop. */
+ray_t** q_eval_apply_gives(const ray_t* x, void* fn) {
+    given_t* g = &g_given;
+    if (!q_eval_apply_offers(x, fn)) return NULL;
+    if (!g->give->parked && x->rc == 2 && (g->give->parked = g->give->park(g->give->ctx, *g->slot))) {
+        g->ctx = q_dbg_trap_enter();
+        q_eval_apply_giving++;
+    }
+    return g->give->parked && x->rc == 1 ? g->slot : NULL;
+}
+
+/* While a binding is parked an error is caught as Trap catches one, so nothing stops in the debugger: the caller's
+ * ordinary application raises it again with the name bound.  An argument q code reads (a provider's table, a mapped
+ * or deferred one) is offered to no kernel, nor is any beside a y whose read can fault once x is written: a mapped
+ * vector, or a container while a splay is held. */
+ray_t* q_eval_apply_given(ray_t* fv, const q_op_t* row, ray_t** args, int64_t n, q_eval_give_t* give) {
+    for (int64_t i = 0; i < n; i++) {
+        ray_t* a = args[i];
+        if (!a || Q_IS_HOLE(a) || (a->type == RAY_DICT && q_provider_carrier_is(a)) ||
+            (a->type == RAY_TABLE && (q_splay_table_deferred(a) || q_splay_table_path(a))) ||
+            (i && (a->mmod || (q_splay_any_held() && (is_container(a) || a->type == RAY_LIST)))))
+            return NULL;
+    }
+    ray_t* own = args[0];
+    given_t outer = g_given;
+    g_given = (given_t){ &own, (uintptr_t)fv->i64, give, give->parked ? q_dbg_trap_enter() : 0 };
+    q_eval_apply_giving += give->parked;
+    q_eval_apply_offered++;
+    ray_t* r = q_eval_apply(fv, row, args, n);
+    q_eval_apply_offered--;
+    int64_t ctx = g_given.ctx;
+    g_given = outer;
+    args[0] = own;
+    if (!give->parked) return r;
+    q_eval_apply_giving--;
+    q_dbg_trap_exit(ctx, r);
+    if (!RAY_IS_ERR(r)) return r;
+    assert(own);
+    q_dbg_snapshot_clear();
+    q_err_drop();
+    ray_error_free(r);
+    return NULL;
 }
 
 /* ref/apply.md Amend: d is a list or dictionary, or a handle to one; any other head (an atom, a function, a
