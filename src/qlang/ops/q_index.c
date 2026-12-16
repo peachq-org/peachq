@@ -487,6 +487,28 @@ static void drop_any(ray_t* r) {
     else if (r) ray_release(r);
 }
 
+/* Every index of i misses x: each reads x's one miss answer, so the result is that answer n times — one fill when
+ * it is an atom of x's type, else the boxed walk's list of it. */
+static ray_t* miss_fill(ray_t* x, ray_t* i, ray_t* const* rest) {
+    int64_t n = q_count(i);
+    ray_t* e = q_index_elem_at(i, 0);
+    ray_t* fill = e && !RAY_IS_ERR(e) ? mat(index_r(x, e, rest, 0)) : NULL;
+    drop_any(e);
+    if (!fill || RAY_IS_ERR(fill)) { drop_any(fill); return NULL; }
+    ray_t* r;
+    if (fill->type == -x->type) {
+        ray_t* cnt = ray_i64(n);
+        r = RAY_IS_ERR(cnt) ? cnt : ray_take_fn(fill, cnt);
+        drop_any(cnt);
+    } else {
+        r = ray_list_new(n);
+        for (int64_t j = 0; j < n && !RAY_IS_ERR(r); j++) r = ray_list_append(r, fill);
+        r = RAY_IS_ERR(r) ? r : collapse(r);
+    }
+    ray_release(fill);
+    return r;
+}
+
 /* The terminal vector-by-long-vector step in one pass of the base typed-gather owner (ray_gather_by_idx): the boxed walk
  * costs ~3 allocations a row, which is what made 1M-row link deref lose to lj (2026-08-23 perf round).  The kernel
  * gathers blind and owns no miss law, so a miss (a null or out-of-range index) is gathered from position 0 and then
@@ -495,8 +517,11 @@ static void drop_any(ray_t* r) {
 static ray_t* gather_at(ray_t* x, ray_t* i, ray_t* const* rest) {
     int64_t xn = q_count(x), n = q_count(i), j = 0;
     const int64_t* ix = (const int64_t*)ray_data(i);
-    if (n <= 0 || xn <= 0) return NULL;
+    if (n <= 0) return NULL;
     while (j < n && ix[j] >= 0 && ix[j] < xn) j++;
+    int64_t hit = j > 0;
+    for (int64_t m = j; m < n && !hit; m++) hit = ix[m] >= 0 && ix[m] < xn;
+    if (!hit) return miss_fill(x, i, rest);
     int64_t* at = (int64_t*)ix;
     if (j < n) {
         if (x->type == RAY_STR || !(at = malloc((size_t)n * sizeof(int64_t)))) return NULL;
@@ -526,17 +551,30 @@ static ray_t* gather_at(ray_t* x, ray_t* i, ray_t* const* rest) {
     return r;
 }
 
-/* The terminal general-list-by-long-vector step: each item is the boxed walk's own answer, the slot retained (the
- * base gather's pointer arm).  NULL when an index misses or meets a hole — the boxed walk owns both. */
-static ray_t* list_gather(ray_t* x, ray_t* i) {
+/* The terminal general-list-by-long-vector step: each item is the boxed walk's own answer — the slot retained (the
+ * base gather's pointer arm), a miss x's one miss answer.  NULL when an index meets a hole — the boxed walk owns it. */
+static ray_t* list_gather(ray_t* x, ray_t* i, ray_t* const* rest) {
     int64_t xn = q_count(x), n = q_count(i);
     int64_t* ix = (int64_t*)ray_data(i);
     ray_t* const* xe = (ray_t* const*)ray_data(x);
+    ray_t* fill = NULL;
     if (n <= 0) return NULL;
-    for (int64_t j = 0; j < n; j++)
-        if (ix[j] < 0 || ix[j] >= xn || !xe[ix[j]]) return NULL;
-    ray_t* r = ray_gather_by_idx(x, ix, n);
-    return !r || RAY_IS_ERR(r) ? r : collapse(r);
+    for (int64_t j = 0; j < n; j++) {
+        if (ix[j] >= 0 && ix[j] < xn ? xe[ix[j]] != NULL : fill != NULL) continue;
+        ray_t* e = ix[j] >= 0 && ix[j] < xn ? NULL : q_index_elem_at(i, j);
+        fill = e && !RAY_IS_ERR(e) ? mat(index_r(x, e, rest, 0)) : NULL;
+        drop_any(e);
+        if (!fill || RAY_IS_ERR(fill)) { drop_any(fill); return NULL; }
+    }
+    if (!fill) {
+        ray_t* r = ray_gather_by_idx(x, ix, n);
+        return !r || RAY_IS_ERR(r) ? r : collapse(r);
+    }
+    ray_t* out = ray_list_new(n);
+    for (int64_t j = 0; j < n && !RAY_IS_ERR(out); j++)
+        out = ray_list_append(out, ix[j] >= 0 && ix[j] < xn ? xe[ix[j]] : fill);
+    ray_release(fill);
+    return RAY_IS_ERR(out) ? out : collapse(out);
 }
 
 /* one result item per j — over the items of i (a collection index maps its
@@ -548,7 +586,7 @@ static ray_t* index_map(ray_t* x, ray_t* i, ray_t* const* rest, int64_t k) {
         if (r) return r;
     }
     if (i && k == 0 && x && x->type == RAY_LIST && i->type == RAY_I64) {
-        ray_t* r = list_gather(x, i);
+        ray_t* r = list_gather(x, i, rest);
         if (r) return r;
     }
     ray_t* src = i ? i : x;

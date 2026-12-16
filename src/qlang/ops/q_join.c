@@ -693,44 +693,35 @@ ray_t* q_ej_wrap(ray_t** args, int64_t n) {
  * null-filled.  Keyed: y records UPDATE matching x records (q3.0 wholesale,
  * ujf = fill) and unmatched y records are appended. */
 
-/* column union of two plain tables: x rows stacked over y rows */
-static ray_t* qj_uj_unkeyed(ray_t* x, ray_t* y) {
-    int64_t nx = q_count(x), ny = q_count(y);
-    int64_t nxc = ray_table_ncols(x), nyc = ray_table_ncols(y);
-    int64_t* xi = (int64_t*)malloc((size_t)(nx + ny > 0 ? nx + ny : 1) * sizeof(int64_t));
-    if (!xi) return q_err(QE_WSFULL);
-    ray_t* out = ray_table_new(nxc + nyc);
-    if (RAY_IS_ERR(out)) { free(xi); return out; }
-    /* x-side columns (shared ones concat with y's; x-only null-pad below y) */
-    for (int64_t c = 0; c < nxc && !RAY_IS_ERR(out); c++) {
-        int64_t nm = ray_table_col_name(x, c);
-        ray_t* xc = ray_table_get_col_idx(x, c);           /* borrowed */
-        ray_t* yc = ray_table_get_col(y, nm);              /* borrowed or NULL */
-        ray_t* col;
-        if (yc) {
-            /* an enum joins as `,` joins it (ref/join.md:58-80) */
-            col = q_enum_is(xc) || q_enum_is(yc) ? q_join_wrap(xc, yc)
-                                                 : ray_concat_fn(xc, yc);
-        } else {
-            for (int64_t i = 0; i < nx + ny; i++) xi[i] = (i < nx) ? i : -1;
-            col = qj_col_gather(xc, xi, nx + ny);
+/* a's columns then b's others over t's rows: t's own column, else nulls typed like the side that has it (ref/uj.md:
+ * "the union of the columns, filled with nulls where necessary"); t itself when it already has them in that order. */
+static ray_t* qj_union_cols(ray_t* t, ray_t* a, ray_t* b) {
+    int64_t na = ray_table_ncols(a), nb = ray_table_ncols(b), w = 0, same = 1;
+    ray_t* out = ray_table_new(na + nb);
+    ray_t* miss = NULL;   /* count t indices past every column's end: each reads its column's null */
+    for (int64_t c = 0; c < na + nb && !RAY_IS_ERR(out); c++) {
+        ray_t* s = c < na ? a : b;
+        int64_t nm = ray_table_col_name(s, c < na ? c : c - na);
+        if (c >= na && ray_table_get_col(a, nm)) continue;
+        same = same && w < ray_table_ncols(t) && ray_table_col_name(t, w) == nm;
+        w++;
+        ray_t* own = ray_table_get_col(t, nm);
+        if (!own && !miss) {
+            ray_t* past = ray_i64(-1), *cnt = ray_i64(q_count(t));
+            miss = ray_take_fn(past, cnt);
+            ray_release(past);
+            ray_release(cnt);
         }
-        if (!col || RAY_IS_ERR(col)) { ray_release(out); out = col ? col : q_err(QE_TYPE); break; }
+        ray_t* col = own ? (ray_retain(own), own) : RAY_IS_ERR(miss) ? miss : q_index_at(ray_table_get_col(s, nm), &miss, 1);
+        if (!col || RAY_IS_ERR(col)) { ray_release(out); if (col != miss && miss) ray_release(miss); return col ? col : q_err(QE_TYPE); }
         out = ray_table_add_col(out, nm, col);
         ray_release(col);
     }
-    /* y-only columns: nulls above, y values below */
-    for (int64_t c = 0; c < nyc && !RAY_IS_ERR(out); c++) {
-        int64_t nm = ray_table_col_name(y, c);
-        if (ray_table_get_col(x, nm)) continue;
-        for (int64_t i = 0; i < nx + ny; i++) xi[i] = (i < nx) ? -1 : i - nx;
-        ray_t* col = qj_col_gather(ray_table_get_col_idx(y, c), xi, nx + ny);
-        if (!col || RAY_IS_ERR(col)) { ray_release(out); out = col ? col : q_err(QE_TYPE); break; }
-        out = ray_table_add_col(out, nm, col);
-        ray_release(col);
-    }
-    free(xi);
-    return out;
+    if (miss) ray_release(miss);
+    if (RAY_IS_ERR(out) || !same || w != ray_table_ncols(t)) return out;
+    ray_release(out);
+    ray_retain(t);
+    return t;
 }
 
 /* x's rows less those whose key an earlier row holds: a repeated key's first row stands for it, as a keyed table's
@@ -752,7 +743,7 @@ static ray_t* qj_first_rows(ray_t* xf, int64_t nkeys) {
 }
 
 /* keyed merge: x updated by y (mode 0 wholesale / 1 fill), unmatched y rows
- * appended.  THE single home for keyed uj / ujf. */
+ * appended: ujf, and the keyed uj cases keyed `,` answers otherwise (qj_uj_is_join). */
 static ray_t* qj_ktbl_merge(ray_t* x, ray_t* y, int mode) {
     ray_t* xk = ray_dict_keys(x);                          /* borrowed */
     ray_t* yk = ray_dict_keys(y);                          /* borrowed */
@@ -788,32 +779,9 @@ static ray_t* qj_ktbl_merge(ray_t* x, ray_t* y, int mode) {
         if (!uidx) { free(rmap); ray_release(part1); ray_release(yf); return q_err(QE_WSFULL); }
         int64_t w = 0;
         for (int64_t i = 0; i < ny; i++) if (rmap[i] < 0) uidx[w++] = i;
-        int64_t npc = ray_table_ncols(part1);
-        ray_t* part2 = ray_table_new(npc);
-        for (int64_t c = 0; c < npc && !RAY_IS_ERR(part2); c++) {
-            int64_t nm = ray_table_col_name(part1, c);
-            ray_t* yc = ray_table_get_col(yf, nm);         /* borrowed or NULL */
-            ray_t* col;
-            if (yc) {
-                col = qj_col_gather(yc, uidx, nu);
-            } else if (ray_table_get_col_idx(part1, c) &&
-                       ray_table_get_col_idx(part1, c)->type == RAY_ENUM) {
-                /* x-only ENUM column: nu null positions, domain kept */
-                col = q_enum_null_col(q_enum_domain(ray_table_get_col_idx(part1, c)), nu);
-            } else {
-                /* x-only column: nu nulls typed by part1's column */
-                int64_t* nid = (int64_t*)malloc((size_t)nu * sizeof(int64_t));
-                if (!nid) { col = q_err(QE_WSFULL); }
-                else {
-                    for (int64_t i = 0; i < nu; i++) nid[i] = -1;
-                    col = qj_col_gather(ray_table_get_col_idx(part1, c), nid, nu);
-                    free(nid);
-                }
-            }
-            if (!col || RAY_IS_ERR(col)) { ray_release(part2); part2 = col ? col : q_err(QE_TYPE); break; }
-            part2 = ray_table_add_col(part2, nm, col);
-            ray_release(col);
-        }
+        ray_t* yu = qj_table_gather_idx(yf, uidx, nu);
+        ray_t* part2 = !yu || RAY_IS_ERR(yu) ? yu : qj_union_cols(yu, part1, part1);
+        if (yu && !RAY_IS_ERR(yu)) ray_release(yu);
         free(uidx);
         if (!part2 || RAY_IS_ERR(part2)) { free(rmap); ray_release(part1); ray_release(yf); return part2 ? part2 : q_err(QE_TYPE); }
         /* THE row-append home, not base table-concat: an untyped general
@@ -897,13 +865,68 @@ static ray_t* table_upsert(ray_t* x, ray_t* y, int exclusive, int merge, int str
 
 ray_t* q_join_table_upsert(ray_t* x, ray_t* y, int exclusive) { return table_upsert(x, y, exclusive, 0, 1); }
 
+/* kt less the rows whose key an earlier row holds (qj_first_rows), kt itself when it has none; a u# key holds none
+ * (ref/set-attribute.md).  Owned. */
+static ray_t* qj_first_keyed(ray_t* kt) {
+    int64_t nkeys = ray_table_ncols(ray_dict_keys(kt));
+    if (nkeys == 1 && q_attr_letter(ray_table_get_col_idx(ray_dict_keys(kt), 0)) == 'u') { ray_retain(kt); return kt; }
+    ray_t* f = q_table_flatten(kt);
+    if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_TYPE);
+    ray_t* u = qj_first_rows(f, nkeys);
+    ray_t* r = u == f ? (ray_retain(kt), kt) : !u || RAY_IS_ERR(u) ? u : q_bang_enkey(nkeys, u);
+    if (u && !RAY_IS_ERR(u)) ray_release(u);
+    ray_release(f);
+    return r;
+}
+
+/* Keyed uj is keyed `,` once x's repeated keys are dropped and x gains y's columns, except where `,` answers
+ * otherwise: a column typed unlike x's (`,` casts or refuses it; a general column's padding collapses), a key y
+ * repeats (`,` stores its last row), and a stepped y (lj's lookup steps, ref/lj.md:55; `,` finds exactly). */
+static int qj_uj_is_join(ray_t* x, ray_t* y) {
+    if (q_index_is_step(y)) return 0;
+    for (int s = 0; s < 2; s++) {
+        ray_t* xs = s ? ray_dict_vals(x) : ray_dict_keys(x);
+        ray_t* ys = s ? ray_dict_vals(y) : ray_dict_keys(y);
+        for (int64_t c = 0; c < ray_table_ncols(ys); c++) {
+            ray_t* xc = ray_table_get_col(xs, ray_table_col_name(ys, c));
+            int8_t yt = ray_table_get_col_idx(ys, c)->type;
+            if (xc ? xc->type != yt : yt == RAY_LIST) return 0;
+        }
+    }
+    ray_t* yu = qj_first_keyed(y);
+    if (yu && RAY_IS_ERR(yu)) { ray_error_free(yu); return 0; }
+    if (yu) ray_release(yu);
+    return yu == y;
+}
+
+static ray_t* qj_uj_keyed(ray_t* x, ray_t* y) {
+    ray_t* xu = qj_first_keyed(x);
+    if (!xu || RAY_IS_ERR(xu)) return xu ? xu : q_err(QE_TYPE);
+    ray_t* xv = qj_union_cols(ray_dict_vals(xu), ray_dict_vals(xu), ray_dict_vals(y));
+    if (xv && !RAY_IS_ERR(xv)) ray_retain(ray_dict_keys(xu));
+    ray_t* kx = xv && !RAY_IS_ERR(xv) ? ray_dict_new(ray_dict_keys(xu), xv) : xv;
+    ray_release(xu);
+    if (!kx || RAY_IS_ERR(kx)) return kx ? kx : q_err(QE_OOM);
+    ray_t* r = table_upsert(kx, y, 0, 1, 1);
+    ray_release(kx);
+    return r;
+}
+
+/* `x uj y` is `,` after each side gains the columns it lacks (ref/uj.md: "uj generalizes the , Join operator").
+ * Keyed ujf fills from x, which `,` cannot say. */
 static ray_t* qj_uj_core(ray_t* x, ray_t* y, int mode) {
     if (!x || !y) return q_err(QE_TYPE);
     if (q_type_is_keyed(x) && q_type_is_keyed(y))
-        return qj_ktbl_merge(x, y, mode);
-    if (x->type == RAY_TABLE && y->type == RAY_TABLE)
-        return qj_uj_unkeyed(x, y);
-    return q_err(QE_TYPE);
+        return !mode && qj_same_schema(ray_dict_keys(x), ray_dict_keys(y)) && qj_uj_is_join(x, y)
+             ? qj_uj_keyed(x, y) : qj_ktbl_merge(x, y, mode);
+    if (x->type != RAY_TABLE || y->type != RAY_TABLE) return q_err(QE_TYPE);
+    ray_t* xp = qj_union_cols(x, x, y);
+    if (!xp || RAY_IS_ERR(xp)) return xp ? xp : q_err(QE_TYPE);
+    ray_t* yp = qj_union_cols(y, x, y);
+    ray_t* r = !yp || RAY_IS_ERR(yp) ? (yp ? yp : q_err(QE_TYPE)) : q_join_wrap(xp, yp);
+    if (yp && !RAY_IS_ERR(yp)) ray_release(yp);
+    ray_release(xp);
+    return r;
 }
 
 ray_t* q_uj_wrap(ray_t* x, ray_t* y)  { return qj_uj_core(x, y, 0); }
