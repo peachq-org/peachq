@@ -420,11 +420,13 @@ static int env_q_changes_builtin(ray_t* nq) {
     return 0;
 }
 
+static int env_in_dotq(ray_t** home, const int64_t* segs) { return home == &env_ns && segs[0] == Q_SYM_Q; }
+
 /* Judged by the TARGET after `\d` re-rooting: a `.q` builtin entry, and `.q` itself by effect.  A root reserved
  * word's slot is the user's — the keyword lives in the registry, bound at parse (owner rulings 2026-11-07/08); a
  * colon assignment's bare SPELLING is refused upstream in q_eval. */
 static int env_locked(ray_t** home, const int64_t* segs, int k, ray_t* val) {
-    if (home != &env_ns || segs[0] != Q_SYM_Q) return 0;
+    if (!env_in_dotq(home, segs)) return 0;
     return k == 1 ? env_q_changes_builtin(val) : q_registry_locked(segs[1]);
 }
 
@@ -455,7 +457,9 @@ static ray_err_t env_put(int64_t sym, ray_t* val, int boot_new, ray_t** disp) {
     int k = env_name(sym, &e) ? env_segs_of(&e, segs) : 0;
     ray_t** home = k > 0 ? env_home(e.kind, segs, &k, boot_new) : NULL;
     if (!home || env_locked(home, segs, k, val)) return RAY_ERR_DOMAIN;
-    return env_store(home, segs, k, val, disp);
+    ray_err_t err = env_store(home, segs, k, val, disp);
+    if (err == RAY_OK && env_in_dotq(home, segs)) q_registry_dotq_written();
+    return err;
 }
 
 /* a bind is a park or a bootstrap write, invisible to the link seam as it is to views */
@@ -808,11 +812,6 @@ static int env_is_ns_named(int64_t sym, ray_t* v) {
 }
 
 int q_env_ns_exists(int64_t path_sym) { return env_is_ns_named(path_sym, q_env_peek(path_sym)); }
-
-ray_t* q_env_ns_probe(int64_t ns_sym, const char* member, size_t n) {
-    int64_t id = ray_sym_find(member, n);
-    return id < 0 ? NULL : q_env_ns_member(ns_sym, id);
-}
 
 ray_t* q_env_ns_member(int64_t ns_sym, int64_t member) {
     ray_t* d = q_env_get(ns_sym);

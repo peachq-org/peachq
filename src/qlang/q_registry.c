@@ -34,14 +34,14 @@
 #include "qlang/q_count.h"
 #include "qlang/q_registry_internal.h" /* the split's shared surface — brings qlang/q_registry.h + qlang/q_ops.h */
 #include "qlang/base/q_err.h"
-#include "qlang/q_env.h"   /* q_env_get — q-bound builtins are snapshot sources too; q_env_ns_probe/_member */
+#include "qlang/q_env.h"   /* q_env_get — q-bound builtins are snapshot sources too; q_env_ns_member */
 #include "lang/env.h"      /* ray_env_get (bootstrap catalogue); ray_fn_unary/binary/vary */
 #include "lang/eval.h"     /* RAY_FN_ATOMIC/SPECIAL_FORM/Q_LOWER — attrs stamped on built values */
 #include "lang/internal.h" /* ray_sym_str — name display */
 #include "table/sym.h"     /* ray_sym_intern_runtime, RAY_SYM_W64 — name interning */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_iter_new — the iterator carriers */
 #include "qlang/base/q_type.h"  /* q_type_init — bakes the result-type matrix */
-#include "qlang/q_prim.h"       /* q_match_rec — carrier interning */
+#include "qlang/q_prim.h"       /* q_match_rec — carrier interning; q_join_item */
 #include <assert.h>
 #include <stdint.h>        /* INT64_MAX */
 #include <stdio.h>         /* snprintf */
@@ -75,6 +75,7 @@ static entry_t g_entries[2 * REG_ROW_CAP];
 static int     g_count    = 0;
 static bool    g_inited   = false;
 static bool    g_sealed   = false;   /* reserved names locked (q_registry_seal) */
+static bool    g_dotq_ext = false;   /* `.q` written since the seal: it may hold a name the seal did not reserve */
 static bool    g_building = false;   /* debug re-entry guard (see header note) */
 
 /* ---- O(1) resolution indexes -------------------------------------------
@@ -88,6 +89,7 @@ typedef struct {
     int64_t       sym_id;
     const q_op_t* row;      /* non-NULL == occupied: a manifest row or a reserve_name marker */
     int16_t       ent[3];   /* [valence] -> g_entries idx, -1 = no value  */
+    ray_t*        dotq;     /* the `.q` entry of the name at the seal, retained: a builtin entry is locked */
 } sym_slot_t;
 static sym_slot_t g_sym_idx[SYM_SLOTS];
 static int        g_sym_used = 0;
@@ -124,11 +126,12 @@ static sym_slot_t* sym_slot(int64_t sym_id, int insert) {
     }
 }
 
-/* a name with no manifest row holds a valueless slot: a syntax word, or a q.q-defined `.q` name once sealed */
+/* a name with no manifest row holds a slot with no entry: a syntax word, or a q.q-defined `.q` name once sealed */
 static const q_op_t SYNTAX_WORD, DOTQ_BUILTIN;
-static void reserve_name(int64_t sym_id, const q_op_t* mark) {
+static sym_slot_t* reserve_name(int64_t sym_id, const q_op_t* mark) {
     sym_slot_t* s = sym_slot(sym_id, 1);
     if (!s->row) s->row = mark;
+    return s;
 }
 
 /* Two rows can share one value at one valence (`reverse` and `|`-monadic are one
@@ -195,6 +198,8 @@ static entry_t* row_entry(const q_op_t* row, q_valence_t valence) {
 }
 
 static void idx_reset(void) {
+    for (int i = 0; i < SYM_SLOTS; i++)
+        if (g_sym_idx[i].dotq) ray_release(g_sym_idx[i].dotq);
     memset(g_sym_idx, 0, sizeof g_sym_idx);
     memset(g_row_ent, 0xFF, sizeof g_row_ent);   /* -1 fill */
     g_sym_used = 0;
@@ -648,23 +653,33 @@ int q_registry_is_syntax_word(int64_t sym_id) {
 void q_registry_seal(void) {
     ray_t* ns = q_registry_qsrc_ns();
     ray_t* k = ns ? ray_dict_keys(ns) : NULL;
+    ray_t* v = ns ? ray_dict_vals(ns) : NULL;
     for (int64_t i = 0; k && i < q_count(k); i++)
-        reserve_name(ray_read_sym(ray_data(k), i, RAY_SYM, k->attrs), &DOTQ_BUILTIN);
+        reserve_name(ray_read_sym(ray_data(k), i, RAY_SYM, k->attrs), &DOTQ_BUILTIN)->dotq = q_join_item(v, i);
     if (ns) ray_release(ns);
     g_sealed = true;
+    g_dotq_ext = false;
+}
+
+void q_registry_dotq_written(void) { g_dotq_ext = g_sealed; }
+
+/* sym_id's `.q` entry, BORROWED: once sealed, a reserved name's is its slot's and any other name can have one only
+ * once `.q` has been written */
+static ray_t* dotq_member(const sym_slot_t* s, int64_t sym_id) {
+    if (g_sealed && (s || !g_dotq_ext)) return s ? s->dotq : NULL;
+    return sym_id == q_env_marker_sym() ? NULL : q_env_ns_member(Q_SYM_DOTQ, sym_id);
 }
 
 ray_t* q_registry_keyword(int64_t sym_id) {
     ray_t* v = q_registry_lookup(sym_id, Q_MONADIC);
     if (!v) v = q_registry_lookup(sym_id, Q_DYADIC);
     sym_slot_t* s = sym_slot(sym_id, 0);
-    if (v || (s && s->row == &SYNTAX_WORD) || sym_id == q_env_marker_sym()) return v;
-    return q_env_ns_member(Q_SYM_DOTQ, sym_id);
+    return v || (s && s->row == &SYNTAX_WORD) ? v : dotq_member(s, sym_id);
 }
 
 ray_t* q_registry_dotq_ext(int64_t sym_id) {
-    if (!g_sealed || sym_slot(sym_id, 0) || sym_id == q_env_marker_sym()) return NULL;
-    return q_env_ns_member(Q_SYM_DOTQ, sym_id);
+    sym_slot_t* s = sym_slot(sym_id, 0);
+    return g_sealed && !s ? dotq_member(s, sym_id) : NULL;
 }
 
 ray_t* q_registry_dotq(void) { return q_env_peek(Q_SYM_DOTQ); }
@@ -677,7 +692,8 @@ int q_registry_locked(int64_t sym_id) {
 
 int q_registry_is_infix(const char* s, size_t n) {
     if (q_ops_find(s, (int)n)) return q_lex_is_kw_infix(s, (int)n);
-    ray_t* v = q_env_ns_probe(Q_SYM_DOTQ, s, n);
+    int64_t id = ray_sym_find(s, n);
+    ray_t* v = id < 0 ? NULL : dotq_member(sym_slot(id, 0), id);
     return v && q_eval_apply_rank(v) >= 2;
 }
 
@@ -804,5 +820,6 @@ void q_registry_destroy(void) {
     g_count  = 0;
     g_inited = false;
     g_sealed = false;
+    g_dotq_ext = false;
     idx_reset();   /* cached sym ids die with the runtime's sym table */
 }

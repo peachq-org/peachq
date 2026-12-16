@@ -107,9 +107,12 @@ int q_registry_is_reserved(int64_t sym_id);
 /* True iff sym_id is one of the seven syntax words, Q_SYM_DO..Q_SYM_DELETE (q_ops.h). */
 int q_registry_is_syntax_word(int64_t sym_id);
 
-/* End of bootstrap: record every `.q` name defined so far as builtin and engage q_registry_locked.  Before it,
- * q.q is still defining its own `.q` entries. */
+/* End of bootstrap: record every `.q` name defined so far as builtin, with its value (locked from here, so the
+ * reads below take it from the registry), and engage q_registry_locked.  Before it, q.q is still defining its own
+ * `.q` entries. */
 void q_registry_seal(void);
+/* A write landed in `.q`: once sealed, the reads below look in `.q` for a name the seal did not record. */
+void q_registry_dotq_written(void);
 /* True once the bootstrap has sealed: a core file's own writes come before it. */
 bool q_registry_sealed(void);
 
@@ -127,7 +130,7 @@ ray_t* q_registry_keyword(int64_t sym_id);
 ray_t* q_registry_dotq_ext(int64_t sym_id);
 
 /* The infix rule: s[0..n) is infix iff its `.q` entry has rank >= 2.  A keyword's entry is the immutable
- * registry value, so the manifest answers for it; any other name is a pure probe of `.q` that interns nothing. */
+ * registry value, so the manifest answers for it; any other name's entry is q_registry_keyword's, read without interning. */
 int q_registry_is_infix(const char* s, size_t n);
 
 /* The live `.q` the three reads above take, BORROWED; NULL for none. */
