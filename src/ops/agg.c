@@ -828,10 +828,8 @@ int agg_group_keys(ray_t** key_cols, uint8_t n_keys, int64_t nrows, agg_groups_t
 
     int64_t ngroups = 0;
     for (int64_t r = 0; r < nrows; r++) {
-        uint64_t h = 1469598103934665603ULL;
-        for (uint8_t k = 0; k < n_keys; k++) {
-            h ^= agg_key_hash_at(key_cols[k], data[k], r); h *= 1099511628211ULL;
-        }
+        uint64_t h = 0;
+        for (uint8_t k = 0; k < n_keys; k++) h = ray_hash_combine(h, agg_key_hash_at(key_cols[k], data[k], r));
         uint64_t slot = h & mask;
         for (;;) {
             int32_t gptr = ht_gid[slot];

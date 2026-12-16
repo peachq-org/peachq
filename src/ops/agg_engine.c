@@ -2,6 +2,7 @@
 #include "ops/agg_engine.h"
 #include "ops/agg_registry.h"
 #include "ops/ops.h"
+#include "ops/hash.h"
 #include "core/pardbg.h"
 #include "ops/internal.h"  /* col_vec_new, col_esz */
 #include "ops/rowsel.h"    /* ray_rowsel_meta, ray_rowsel_to_indices */
@@ -585,25 +586,11 @@ typedef struct {
     int      oom;
 } agg_local_t;
 
-/* Tuple FNV-1a hash over all keys at row r — identical to agg_group_keys. */
 static inline uint64_t agg_tuple_hash(ray_t** key_cols, const void** key_data,
                                       uint8_t n_keys, int64_t r) {
-    uint64_t h = 1469598103934665603ULL;
-    for (uint8_t k = 0; k < n_keys; k++) {
-        int64_t v = agg_read_key_i64(key_cols[k], key_data[k], r);
-        h ^= (uint64_t)v; h *= 1099511628211ULL;
-    }
-    /* Avalanche (murmur3 fmix64).  FNV-1a leaves the LOW bits weakly mixed, and
-     * the hash table indexes with `h & htmask` (low bits).  Keys that share low
-     * bits then collapse into a few slots — catastrophic for structured keys
-     * like time-bucketed values (e.g. an xbar stride divisible by a high power
-     * of two): every key lands in the same handful of buckets and linear
-     * probing degrades to O(n²).  Finalize so every output bit depends on every
-     * input bit; correctness is unaffected (the eq-check resolves collisions),
-     * only the slot distribution. */
-    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
+    uint64_t h = 0;
+    for (uint8_t k = 0; k < n_keys; k++)
+        h = ray_hash_combine(h, (uint64_t)agg_read_key_i64(key_cols[k], key_data[k], r));
     return h;
 }
 
@@ -1916,11 +1903,11 @@ typedef struct {
 static inline int agg_radix_scatter_one(agg_radix_ctx_t* c, agg_pay_buf_t* my, int64_t r) {
     uint8_t n_keys = c->n_keys, n_aggs = c->n_aggs;
     int64_t kv[16];
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 0;
     for (uint8_t k = 0; k < n_keys; k++) {
         int64_t v = agg_read_key_i64(c->key_cols[k], c->key_data[k], r);
         kv[k] = v;
-        h ^= (uint64_t)v; h *= 1099511628211ULL;
+        h = ray_hash_combine(h, (uint64_t)v);
     }
     uint32_t p = (uint32_t)(h & (AGG_RADIX_P - 1));
     char* rec = agg_pay_reserve(&my[p], c->rec);
@@ -2033,10 +2020,11 @@ static void agg_radix_group_fn(void* vctx, uint32_t wid, int64_t start, int64_t 
                     if (gy[a]) { uint8_t ez2 = c->val2_esz[a];
                         memcpy(gy[a] + (size_t)ri * ez2, rec + c->val2_off[a], ez2); }
                 }
-                /* Hash the contiguous packed keys (same FNV-1a as the scatter). */
-                uint64_t h = 1469598103934665603ULL;
-                for (uint8_t k = 0; k < n_keys; k++) { h ^= (uint64_t)keys[k]; h *= 1099511628211ULL; }
-                uint64_t slot = h & htmask;
+                /* the scatter's hash, recomputed from the packed keys */
+                uint64_t h = 0;
+                for (uint8_t k = 0; k < n_keys; k++) h = ray_hash_combine(h, (uint64_t)keys[k]);
+                /* the low 8 bits chose this partition, so every key here shares them: index above them */
+                uint64_t slot = (h >> 8) & htmask;
                 /* Salt = top 8 bits of the hash (independent of the low-bit slot
                  * index). Compared first on probe to skip ~255/256 full memcmps. */
                 uint8_t salt = (uint8_t)(h >> 56);
