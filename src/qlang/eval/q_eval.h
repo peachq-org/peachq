@@ -40,11 +40,6 @@ void q_eval_depth_restore(q_eval_reserve_t r);
 int q_eval_stack_low(void);   /* the C stack is past its guard: a lambda application answers 'stack */
 static inline int q_eval_interrupt_take(void) { return q_eval_stop_pending ? q_eval_interrupt_consume() : 0; }
 
-/* Drop the walker's once-per-runtime fixed-sym-id cache (control-form and
- * adverb spellings).  q_runtime_destroy MUST call this: sym ids are not
- * stable across runtimes, and a stale cache silently un-recognises if/while/do. */
-void q_eval_syms_reset(void);
-
 /* The apply module — THE one dispatch home: valence/rank, projections,
  * family lifts, kernel calls, result construction; the native adverb engine
  * it dispatches into lives in q_adverb.c.  Args BORROWED (C-NULL = elided

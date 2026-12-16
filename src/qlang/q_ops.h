@@ -220,9 +220,23 @@ const q_op_t* q_ops_nested_dyad(const q_op_t* row);
  * (q_registry_is_infix).  Static-only: no runtime registry dependency. */
 int q_lex_is_kw_infix(const char* s, int len);
 
-/* The reserved words that are SYNTAX, not functions (control words, qSQL verbs), which alone the parser refuses; NULL past the end. */
-enum { Q_SYNTAX_DO, Q_SYNTAX_IF, Q_SYNTAX_WHILE, Q_SYNTAX_SELECT, Q_SYNTAX_EXEC, Q_SYNTAX_UPDATE, Q_SYNTAX_DELETE };
-const char* q_ops_syntax_word(int i);
+/* THE fixed symbols: every runtime interns the empty symbol, these names, then every Q_OPS[] row in row order
+ * (q_ops_seed_syms), so each ID is a constant and a row's ID is Q_SYM_OPS0 plus its index.  DO..DELETE are the
+ * reserved words that are SYNTAX, not functions, which alone the parser refuses; the .z.p* run is IPC_HOOK_* order. */
+#define Q_SYM_NAMES(X) \
+    X(DO, "do") X(IF, "if") X(WHILE, "while") X(SELECT, "select") X(EXEC, "exec") X(UPDATE, "update") \
+    X(DELETE, "delete") X(SEMI, ";") X(SELF, ".z.s") X(ZVS, ".z.vs") X(DOTQ, ".q") X(PQ, "pq") X(Z, "z") X(Q, "q") \
+    X(ZPO, ".z.po") X(ZPC, ".z.pc") X(ZPG, ".z.pg") X(ZPS, ".z.ps") X(ZPW, ".z.pw") X(ZBM, ".z.bm")
+#define Q_SYM_ENUM(name, spelling) Q_SYM_##name,
+enum { Q_SYM_EMPTY, Q_SYM_NAMES(Q_SYM_ENUM) Q_SYM_OPS0 };
+
+/* Interns the fixed symbols into a fresh interner; nonzero if any ID differs from its constant. */
+int q_ops_seed_syms(void);
+/* A fixed name's spelling (below Q_SYM_OPS0), else NULL. */
+const char* q_ops_fixed_name(int64_t id);
+int64_t q_ops_sym(const q_op_t* row);
+/* The row whose fixed ID is id, else NULL. */
+const q_op_t* q_ops_row_of_sym(int64_t id);
 
 /* True iff s[0..len) is a RESERVED q verb name (any manifest row).  q reserves
  * its primitives — `div:5` raises 'assign (ADR 0003 Decision 1).  Static-only. */

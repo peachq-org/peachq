@@ -75,7 +75,6 @@ static entry_t g_entries[2 * REG_ROW_CAP];
 static int     g_count    = 0;
 static bool    g_inited   = false;
 static bool    g_sealed   = false;   /* reserved names locked (q_registry_seal) */
-static int64_t g_dotq;
 static bool    g_building = false;   /* debug re-entry guard (see header note) */
 
 /* ---- O(1) resolution indexes -------------------------------------------
@@ -360,7 +359,7 @@ ray_t* q_registry_name_keywords(void) {
     int n = 0;
     const q_op_t* ops = q_ops_table(&n);
     ray_t* out = ray_sym_vec_new(RAY_SYM_W64, 64);
-    for (int i = 0; q_ops_syntax_word(i); i++) out = name_append(out, q_ops_syntax_word(i));
+    for (int64_t id = Q_SYM_DO; id <= Q_SYM_DELETE; id++) out = name_append(out, q_ops_fixed_name(id));
     for (int i = 0; i < n; i++)
         if (ops[i].lex == QLEX_KW && q_ops_kdb_op(&ops[i]) >= 23) out = name_append(out, ops[i].name);
     return out ? out : q_err(QE_OOM);
@@ -473,7 +472,7 @@ static ray_err_t add_structure(const q_op_t* op, q_valence_t valence, const q_re
     }
     ray_t* kernel = r->fn ? build_wrapper(r) : NULL;
     if (r->fn && (!kernel || RAY_IS_ERR(kernel))) { ray_release(val); return RAY_ERR_DOMAIN; }
-    push_entry(op, valence, r, ray_sym_intern(op->name, strlen(op->name)), val, kernel, NULL);
+    push_entry(op, valence, r, q_ops_sym(op), val, kernel, NULL);
     return RAY_OK;
 }
 
@@ -496,7 +495,7 @@ static ray_err_t add_comp(const q_op_t* op, q_valence_t valence, const q_recipe_
 /* An alias of a composition (`>>` is `<>`) shares a value only add_comp builds; a target still unbuilt fails. */
 static ray_err_t add_late_alias(const q_op_t* op, q_valence_t valence, const q_recipe_t* r) {
     if (r->kind != QK_ALIAS || row_entry(op, valence)) return RAY_OK;
-    ray_err_t e = add_entry(op, valence, r, ray_sym_intern(op->name, strlen(op->name)));
+    ray_err_t e = add_entry(op, valence, r, q_ops_sym(op));
     return e == RAY_OK && row_entry(op, valence) ? RAY_OK : RAY_ERR_DOMAIN;
 }
 
@@ -543,7 +542,7 @@ ray_err_t q_registry_init(void) {
     }
     for (int i = 0; i < n; i++) {
         const q_op_t* op = &ops[i];
-        int64_t sid = ray_sym_intern(op->name, strlen(op->name));
+        int64_t sid = q_ops_sym(op);
         /* every manifest name gets a slot — reserved-ness by sym id, even for
          * rows whose value q.q supplies later (`any`/`all`) */
         sym_slot(sid, 1)->row = op;
@@ -566,9 +565,7 @@ ray_err_t q_registry_init(void) {
             g_building = false; q_registry_destroy(); return RAY_ERR_DOMAIN;
         }
     }
-    for (int i = 0; q_ops_syntax_word(i); i++)
-        reserve_name(ray_sym_intern(q_ops_syntax_word(i), strlen(q_ops_syntax_word(i))), &SYNTAX_WORD);
-    g_dotq = ray_sym_intern(".q", 2);
+    for (int64_t id = Q_SYM_DO; id <= Q_SYM_DELETE; id++) reserve_name(id, &SYNTAX_WORD);
     /* the paren-literal ctor IS the `enlist` verb's value (ADR: one value, not
      * a spelling-less twin), so the wire codec can read code 41 off its row */
     g_list_ctor = q_registry_row_value(q_ops_find("enlist", 6), Q_MONADIC);
@@ -619,9 +616,9 @@ ray_err_t q_registry_bind_qsrc(void) {
 /* MARKER-FREE `.q` roster: the stored namespace dict minus its ` -> ::
  * entry, so callers never re-derive "is this the marker" per key. */
 ray_t* q_registry_qsrc_ns(void) {
-    ray_t* v = q_env_ns_view(ray_sym_intern(".q", 2));    /* owned stored dict */
+    ray_t* v = q_env_ns_view(Q_SYM_DOTQ);                 /* owned stored dict */
     if (!v || RAY_IS_ERR(v) || v->type != RAY_DICT) return NULL;
-    ray_t* marker = ray_sym(ray_sym_intern("", 0));
+    ray_t* marker = ray_sym(Q_SYM_EMPTY);
     if (!marker || RAY_IS_ERR(marker)) { ray_release(v); return NULL; }
     ray_t* d = ray_dict_remove(v, marker);                /* consumes v */
     ray_release(marker);
@@ -672,15 +669,15 @@ ray_t* q_registry_keyword(int64_t sym_id) {
     if (!v) v = q_registry_lookup(sym_id, Q_DYADIC);
     sym_slot_t* s = sym_slot(sym_id, 0);
     if (v || (s && s->row == &SYNTAX_WORD) || sym_id == q_env_marker_sym()) return v;
-    return q_env_ns_member(g_dotq, sym_id);
+    return q_env_ns_member(Q_SYM_DOTQ, sym_id);
 }
 
 ray_t* q_registry_dotq_ext(int64_t sym_id) {
     if (!g_sealed || sym_slot(sym_id, 0) || sym_id == q_env_marker_sym()) return NULL;
-    return q_env_ns_member(g_dotq, sym_id);
+    return q_env_ns_member(Q_SYM_DOTQ, sym_id);
 }
 
-ray_t* q_registry_dotq(void) { return q_env_peek(g_dotq); }
+ray_t* q_registry_dotq(void) { return q_env_peek(Q_SYM_DOTQ); }
 
 bool q_registry_sealed(void) { return g_sealed; }
 
@@ -690,7 +687,7 @@ int q_registry_locked(int64_t sym_id) {
 
 int q_registry_is_infix(const char* s, size_t n) {
     if (q_ops_find(s, (int)n)) return q_lex_is_kw_infix(s, (int)n);
-    ray_t* v = q_env_ns_probe(g_dotq, s, n);
+    ray_t* v = q_env_ns_probe(Q_SYM_DOTQ, s, n);
     return v && q_eval_apply_rank(v) >= 2;
 }
 

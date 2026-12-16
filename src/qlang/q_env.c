@@ -60,13 +60,8 @@ static int        g_scoped;
 #define ENV_CTX (g_scoped ? g_scope : g_ctx)
 #define ENV_PATH (g_scoped ? &g_scope_path : &g_ctx_path)
 #define ENV_DEPTH (ENV_PATH->n)
-static int64_t g_pq_seg;                /* `pq`: the one namespace that loads itself */
-static int64_t g_z_seg;                 /* `z`: a write to `.z.m.x` lands in the scope's namespace */
-static int64_t g_q_seg;                 /* `q`: the namespace whose builtin entries are locked */
 
-static int64_t g_marker;                /* ``: read on every global lookup, so interned once per runtime */
-
-static int64_t env_marker(void) { return env_root ? g_marker : ray_sym_intern_runtime("", 0); }
+static int64_t env_marker(void) { return Q_SYM_EMPTY; }
 
 /* q_env_marker_sym — see q_env.h. */
 int64_t q_env_marker_sym(void) { return env_marker(); }
@@ -237,7 +232,7 @@ static void names_free(void) {
  * under `\d .pq`.  q_pq_autoload holds the once guard (re-entrant references from
  * pq.q itself answer NULL), so a loaded `.pq` costs one compare. */
 static ray_t* env_pq_hook(const env_name_t* e) {
-    int hit = e->kind == EN_ABS ? SEG(e, 0) == g_pq_seg : e->kind == EN_PLAIN && ENV_DEPTH && ENV_PATH->seg[0] == g_pq_seg;
+    int hit = e->kind == EN_ABS ? SEG(e, 0) == Q_SYM_PQ : e->kind == EN_PLAIN && ENV_DEPTH && ENV_PATH->seg[0] == Q_SYM_PQ;
     return hit ? q_pq_autoload() : NULL;
 }
 
@@ -414,7 +409,7 @@ static ray_err_t env_store(ray_t** home, const int64_t* segs, int nseg, ray_t* v
 
 /* a write of `.q` whole is judged by its effect: each builtin entry keeps its very object (NULL drops them all) */
 static int env_q_changes_builtin(ray_t* nq) {
-    ray_t* q = ray_dict_probe_sym_borrowed(env_ns, g_q_seg);
+    ray_t* q = ray_dict_probe_sym_borrowed(env_ns, Q_SYM_Q);
     ray_t* qk = q ? ray_dict_keys(q) : NULL;
     for (int64_t i = 0; qk && i < q_count(qk); i++) {
         int64_t key = ray_read_sym(ray_data(qk), i, RAY_SYM, qk->attrs);
@@ -429,7 +424,7 @@ static int env_q_changes_builtin(ray_t* nq) {
  * word's slot is the user's — the keyword lives in the registry, bound at parse (owner rulings 2026-11-07/08); a
  * colon assignment's bare SPELLING is refused upstream in q_eval. */
 static int env_locked(ray_t** home, const int64_t* segs, int k, ray_t* val) {
-    if (home != &env_ns || segs[0] != g_q_seg) return 0;
+    if (home != &env_ns || segs[0] != Q_SYM_Q) return 0;
     return k == 1 ? env_q_changes_builtin(val) : q_registry_locked(segs[1]);
 }
 
@@ -648,7 +643,7 @@ ray_err_t q_env_set(int64_t sym, ray_t* val) {
     if (!val) return q_env_unbind(sym);
     env_name_t nm;
     if (!env_name(sym, &nm)) return RAY_ERR_DOMAIN;
-    if (nm.kind == EN_ABS && nm.n > 2 && SEG(&nm, 0) == g_z_seg) {
+    if (nm.kind == EN_ABS && nm.n > 2 && SEG(&nm, 0) == Q_SYM_Z) {
         sym = q_env_module_name(sym);
         if (!env_name(sym, &nm)) return RAY_ERR_DOMAIN;
     }
@@ -1324,7 +1319,7 @@ static ray_t* env_dict_names(ray_t* d, q_env_ns_kind_t kind, int members) {
     if (!sel) return NULL;
     ray_t** vs = (ray_t**)ray_data(dv);
     int64_t m = 0;
-    int64_t marker = env_marker(), zed = ray_sym_intern_runtime("z", 1);
+    int64_t marker = env_marker(), zed = Q_SYM_Z;
     int64_t duck = ray_sym_intern_runtime("duckdb", 6);
     for (int64_t i = 0; i < n; i++) {
         int64_t id = ray_read_sym(ray_data(dk), i, RAY_SYM, dk->attrs);
@@ -1350,7 +1345,7 @@ ray_t* q_env_ns_names(int64_t ns_sym, q_env_ns_kind_t kind) {
 ray_t* q_env_ns_roster(void) {
     ray_t*  out = env_ns ? env_dict_names(env_ns, Q_ENV_NS_VARS, 0) : NULL;
     ray_t*  zk  = q_dotz_user_keys();
-    int64_t zed = ray_sym_intern_runtime("z", 1);
+    int64_t zed = Q_SYM_Z;
     if (!zk || !out || RAY_IS_ERR(out)) {
         if (zk) ray_release(zk);
         return out;
@@ -1386,13 +1381,9 @@ int64_t q_env_scope_ctx(void) { return ENV_CTX; }
 
 ray_err_t q_env_init(void) {
     if (env_root) return RAY_OK;
-    g_marker = ray_sym_intern_runtime("", 0);
     env_root = env_dict(0);
     env_ns   = env_marker_dict();
     env_boot = env_marker_dict();
-    g_pq_seg = ray_sym_intern_runtime("pq", 2);
-    g_z_seg = ray_sym_intern_runtime("z", 1);
-    g_q_seg  = ray_sym_intern_runtime("q", 1);
     env_local_seed = ray_list_new(0);
     if (env_local_seed && RAY_IS_ERR(env_local_seed)) env_local_seed = NULL;
     if (!env_root || !env_ns || !env_boot || !env_local_seed) {

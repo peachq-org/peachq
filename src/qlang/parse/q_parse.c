@@ -692,8 +692,8 @@ static ray_t  *qsql_normalize_phrases(ray_t *phrase_list, QCtx origin, int verb)
  * documentation).  Declared here so parse_query (above the normalize section) can
  * name the codes. */
 enum { QSQL_V_SELECT, QSQL_V_EXEC, QSQL_V_UPDATE, QSQL_V_DELETE };
-_Static_assert(Q_SYNTAX_EXEC - Q_SYNTAX_SELECT == QSQL_V_EXEC && Q_SYNTAX_UPDATE - Q_SYNTAX_SELECT == QSQL_V_UPDATE &&
-               Q_SYNTAX_DELETE - Q_SYNTAX_SELECT == QSQL_V_DELETE, "qtok_query_verb reads the verbs by index");
+_Static_assert(Q_SYM_EXEC - Q_SYM_SELECT == QSQL_V_EXEC && Q_SYM_UPDATE - Q_SYM_SELECT == QSQL_V_UPDATE &&
+               Q_SYM_DELETE - Q_SYM_SELECT == QSQL_V_DELETE, "qtok_query_verb reads the verbs by index");
 #define QSQL_MAXCOLS 1024
 
 /* Statement sequence: one -> its element; two+ -> (";"; ...).  The head is the
@@ -778,9 +778,8 @@ static int qtok_sym_is(const Token *tk, const char *s) {
 /* the qSQL query verbs, read off the manifest's syntax words in QSQL_V_* order: parse_base_q routes each into
  * parse_query, in statement and operand position alike (`count select a from (select b from t)`) */
 static int qtok_query_verb(const Token *tk) {
-    for (int v = QSQL_V_SELECT; v <= QSQL_V_DELETE; v++)
-        if (qtok_sym_is(tk, q_ops_syntax_word(Q_SYNTAX_SELECT + v))) return v;
-    return -1;
+    int64_t v = tk->kind == T_NOUN && sym_is_nameref(tk->k) ? tk->k->i64 - Q_SYM_SELECT : -1;
+    return v >= QSQL_V_SELECT && v <= QSQL_V_DELETE ? (int)v : -1;
 }
 
 /* the dyadic bare join `,` verb token (NOT monadic enlist `,:`) */

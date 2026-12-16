@@ -28,8 +28,9 @@
 #include "qlang/base/q_classic.h"
 #include "qlang/q_ctx.h"      /* q_ctx_run_src (the bootstrap loader) */
 #include "qlang/q_comment.h"  /* q_comment_boot — doc capture is inert over the core list */
-#include "qlang/eval/q_eval.h" /* q_eval_syms_reset — per-runtime teardown */
 #include "qlang/eval/q_view.h" /* q_view_reset — per-runtime view state */
+#include "qlang/eval/q_eval.h" /* q_eval_apply_registry_ready */
+#include "qlang/q_ops.h"      /* q_ops_seed_syms — the fixed symbols */
 #include "qlang/dotq_gen.h"   /* PEACHQ_BOOTSTRAP — codegen'd from src/qlang/{q,dotq}.q */
 #include "qlang/h_gen.h"      /* PEACHQ_H_BOOTSTRAP — codegen'd from src/qlang/h.q (`.h` constants) */
 #include "qlang/j_gen.h"      /* PEACHQ_J_BOOTSTRAP — codegen'd from src/qlang/j.q (`.j` JSON ns) */
@@ -62,6 +63,10 @@ static int bootstrap_run(const char* src, const char* what) {
 ray_runtime_t* q_runtime_create(int argc, char** argv) {
     ray_pardbg_init();
     q_adverb_seam_init();
+    if (ray_sym_init() != RAY_OK || q_ops_seed_syms()) {   /* before the base interns anything */
+        fprintf(stderr, "q bootstrap: fixed symbols did not seed (an interner already in use is left as it is)\n");
+        return NULL;
+    }
     ray_runtime_t* rt = ray_runtime_create(argc, argv);
     if (rt) {
         if (q_env_init() != RAY_OK) {              /* q's K-tree, before any binding */
@@ -114,8 +119,7 @@ void q_runtime_destroy(ray_runtime_t* rt) {
     q_provider_destroy();        /* drop provider records (connid refs) before the env */
     q_dotz_destroy();          /* free the `.z.*` argv snapshots */
     q_registry_destroy();      /* free verb snapshots before the env goes away */
-    q_eval_syms_reset();       /* cached sym ids die with this runtime's sym table */
-    q_view_reset();            /* view roster + cached sym ids likewise */
+    q_view_reset();            /* the view roster dies with this runtime */
     q_env_destroy();           /* release q's K-tree before the heap dies */
     q_kapi_reset();            /* AFTER the env: every `2:` foreign must run its destructor — code
                                 * inside the loaded `.so` — while the finalizer hook is still live.

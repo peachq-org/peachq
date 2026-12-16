@@ -104,7 +104,7 @@ q_family_t q_registry_family(const struct q_op* row);
  * name.  O(1), for the lexical assign gates — what they make of it is theirs.  False before q_registry_init. */
 int q_registry_is_reserved(int64_t sym_id);
 
-/* True iff sym_id is one of the seven syntax words — the `SYNTAX_WORDS[]` roster, reached by q_ops_syntax_word. */
+/* True iff sym_id is one of the seven syntax words, Q_SYM_DO..Q_SYM_DELETE (q_ops.h). */
 int q_registry_is_syntax_word(int64_t sym_id);
 
 /* End of bootstrap: record every `.q` name defined so far as builtin and engage q_registry_locked.  Before it,

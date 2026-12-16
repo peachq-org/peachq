@@ -13,6 +13,7 @@
 #include "qlang/q_env.h"
 #include "qlang/base/q_err.h"
 #include "qlang/q_registry.h"
+#include "qlang/q_ops.h"
 #include "qlang/parse/q_parse.h"      /* q_parse_is_seq_head — `name::rhs;…` */
 #include "mem/heap.h"                 /* RAY_ATTR_SORTED */
 #include "mem/sys.h"                  /* ray_sys_alloc/free — the roster */
@@ -23,31 +24,16 @@
 #define VIEW_PENDING  1u
 #define VIEW_INRECALC 2u
 
-typedef struct {
-    int64_t zvs;
-    int     ready;
-} view_syms_t;
-static view_syms_t g_syms;
-
 static int64_t* g_names;                 /* creation-order roster of view names */
 static int      g_n, g_cap;
 static ray_t*   g_setidx;                /* .z.vs y for the in-flight indexed set */
 static int      g_in_zvs;
-
-static const view_syms_t* vsyms(void) {
-    if (!g_syms.ready) {
-        g_syms.zvs   = ray_sym_intern_runtime(".z.vs", 5);
-        g_syms.ready  = 1;
-    }
-    return &g_syms;
-}
 
 void q_view_reset(void) {
     if (g_names) { ray_sys_free(g_names); g_names = NULL; }
     g_n = g_cap = 0;
     if (g_setidx) { ray_release(g_setidx); g_setidx = NULL; }
     g_in_zvs = 0;
-    memset(&g_syms, 0, sizeof g_syms);
 }
 
 int q_view_is(ray_t* v) {
@@ -222,7 +208,7 @@ void q_view_on_global_set(int64_t sym) {
         mark_dependents(sym);
     }
     if (!g_in_zvs) {
-        ray_t* fn = q_env_get(vsyms()->zvs);   /* borrowed */
+        ray_t* fn = q_env_get(Q_SYM_ZVS);   /* borrowed */
         if (fn && !RAY_IS_ERR(fn)) {
             ray_retain(fn);                    /* survive re-assign mid-call */
             g_in_zvs = 1;

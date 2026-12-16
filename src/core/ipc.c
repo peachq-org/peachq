@@ -70,6 +70,7 @@
 #include "qlang/eval/q_eval.h"   /* q_eval_apply_value — q hook firing */
 #include "qlang/q_ctx.h"         /* q_ctx_remote_call — a client callback under `\e` */
 #include "qlang/q_env.h"         /* q_env_get — the `.z.p*` hooks are ordinary globals */
+#include "qlang/q_ops.h"         /* Q_SYM_ZPO — the hook names */
 #include "qlang/q_dotz.h"        /* q_dotz_now_ns, q_dotz_os_user — open-time stamp, the default hopen user */
 #include "qlang/q_builtins.h"    /* q_md5_fn / q_dotq_sha1_fn — the password file's hashed secrets */
 #include <string.h>
@@ -277,10 +278,7 @@ enum {
     IPC_HOOK_COUNT  = 6,
 };
 
-/* IPC_HOOK_* order is contract; every name is 5 bytes (hook_lookup's literal). */
-static const char* const IPC_HOOK_NAMES[IPC_HOOK_COUNT] = {
-    ".z.po", ".z.pc", ".z.pg", ".z.ps", ".z.pw", ".z.bm",
-};
+_Static_assert(Q_SYM_ZBM - Q_SYM_ZPO == IPC_HOOK_BADMSG, "the fixed .z.p* symbols run in IPC_HOOK_* order");
 
 /* The IPC dispatch context — which connection's hook/eval is on this
  * thread's stack, and the poll it lives in — is per-thread state and
@@ -327,7 +325,7 @@ int64_t ray_ipc_current_fd(bool include_closed) {
  * release. */
 static ray_t* hook_lookup(int idx) {
     if (idx < 0 || idx >= IPC_HOOK_COUNT) return NULL;
-    ray_t* fn = q_env_get(ray_sym_intern_runtime(IPC_HOOK_NAMES[idx], 5));
+    ray_t* fn = q_env_get(Q_SYM_ZPO + idx);
     return fn && (fn->type == RAY_QFN || fn->type == RAY_LAMBDA || q_eval_apply_is_fnval(fn)) ? fn : NULL;
 }
 static ray_t* hook_fire(ray_t* fn, ray_t** args, int64_t n) {
@@ -376,7 +374,7 @@ static void hook_call_lifecycle(ray_poll_t* poll, int idx, int64_t handle, int64
     ipc_ctx_set(prev, prev_poll);
     if (r && RAY_IS_ERR(r))
         fprintf(stderr, "ipc: %s hook raised an error (handle=%lld)\n",
-                IPC_HOOK_NAMES[idx], (long long)h);
+                q_ops_fixed_name(Q_SYM_ZPO + idx), (long long)h);
     ray_release(arg);
     if (r) {
         if (RAY_IS_ERR(r)) ray_error_free(r);

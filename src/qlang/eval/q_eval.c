@@ -306,38 +306,6 @@ void q_eval_depth_restore(q_eval_reserve_t r) {
     g_stack_floor = r.floor;
 }
 
-/* Fixed sym ids, interned ONCE per runtime (the env.c ipc-hook-syms
- * discipline).  Process-global like the registry itself — one live q runtime
- * per process (__RUNTIME).  The sym table is recreated per runtime, so
- * q_runtime_destroy resets via q_eval_syms_reset — a surviving cache would
- * hand the next runtime stale ids and control forms would degrade to 'name. */
-typedef struct {
-    int64_t adv[6];
-    int64_t semi, dollar, kif, kwhile, kdo, self;
-    int     ready;
-} eval_syms_t;
-static eval_syms_t g_syms;
-
-static const eval_syms_t* syms(void) {
-    if (!g_syms.ready) {
-        for (int i = 0; i < 6; i++)
-            g_syms.adv[i] = ray_sym_intern_runtime(ADVERB_NAMES[i],
-                                                   strlen(ADVERB_NAMES[i]));
-        g_syms.semi   = ray_sym_intern_runtime(";", 1);
-        g_syms.dollar = ray_sym_intern_runtime("$", 1);
-        g_syms.kif    = ray_sym_intern_runtime("if", 2);
-        g_syms.kwhile = ray_sym_intern_runtime("while", 5);
-        g_syms.kdo    = ray_sym_intern_runtime("do", 2);
-        g_syms.self   = ray_sym_intern_runtime(".z.s", 4);
-        g_syms.ready  = 1;
-    }
-    return &g_syms;
-}
-
-void q_eval_syms_reset(void) {
-    memset(&g_syms, 0, sizeof g_syms);
-}
-
 /* A sym ATOM in a tree is ALWAYS a name reference (parsetrees.md:80): the
  * parser emits sym CONSTANTS enlisted (,`x), so trees are attr-free data —
  * two identical-printing trees mean the same thing. */
@@ -356,10 +324,9 @@ static int sym_const(ray_t* x) {
 static int adv_id(ray_t* x) {
     int it = q_eval_apply_iter_id(x);
     if (it >= 0) return it;
-    if (!nameref(x)) return -1;
-    const eval_syms_t* S = syms();
-    for (int i = 0; i < 6; i++)
-        if (x->i64 == S->adv[i]) return i;
+    const q_op_t* row = nameref(x) ? q_ops_row_of_sym(x->i64) : NULL;
+    for (int i = 0; row && row->lex == QLEX_ADVERB && i < 6; i++)
+        if (strcmp(row->name, ADVERB_NAMES[i]) == 0) return i;
     return -1;
 }
 
@@ -696,8 +663,7 @@ static void sym_add(ray_t** v, int64_t id, int* oom) {
 }
 
 int q_eval_ctl_sym(int64_t id) {
-    const eval_syms_t* S = syms();
-    return id == S->semi || id == S->kif || id == S->kwhile || id == S->kdo;
+    return id == Q_SYM_SEMI || id == Q_SYM_IF || id == Q_SYM_WHILE || id == Q_SYM_DO;
 }
 
 int q_eval_fn_value(ray_t* x) {
@@ -738,7 +704,7 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
     if (nameref(n)) {
         /* a keyword head is a verb, not a free global: the registry owns the
          * name (assignment to it is 'assign), so it can never be a user's; `.z.s` is the lambda itself */
-        if (!q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64) && n->i64 != syms()->self)
+        if (!q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64) && n->i64 != Q_SYM_SELF)
             sym_add(&s->glb, n->i64, &s->oom);
         return;
     }
@@ -1203,13 +1169,9 @@ static ray_t* cond_eval(ray_t** e, int64_t n) {
  * value (the cast wrapper) at every `$[...]` head; a still-unresolved `$`
  * name-ref is matched by spelling. */
 static int dollar_head(ray_t* h) {
-    if (!h) return 0;
-    if (nameref(h)) return h->i64 == syms()->dollar;
-    if (h->type == RAY_BINARY) {
-        const q_op_t* row = q_registry_row_of(h, Q_DYADIC);
-        return row && row->name[0] == '$' && row->name[1] == '\0';
-    }
-    return 0;
+    const q_op_t* row = nameref(h) ? q_ops_row_of_sym(h->i64)
+                      : h && h->type == RAY_BINARY ? q_registry_row_of(h, Q_DYADIC) : NULL;
+    return row && row->name[0] == '$' && row->name[1] == '\0';
 }
 
 /* if[t;…] / while[t;…] — generic-null result (ref/if.md, ref/while.md) */
@@ -1497,10 +1459,9 @@ ray_t* q_eval(ray_t* node) {
             }
         }
         if (!verb && nameref(h)) {
-            const eval_syms_t* S = syms();
-            if (h->i64 == S->kif)    { ret = if_eval(e + 1, n - 1, 0); goto out; }
-            if (h->i64 == S->kwhile) { ret = if_eval(e + 1, n - 1, 1); goto out; }
-            if (h->i64 == S->kdo)    { ret = do_eval(e + 1, n - 1); goto out; }
+            if (h->i64 == Q_SYM_IF)    { ret = if_eval(e + 1, n - 1, 0); goto out; }
+            if (h->i64 == Q_SYM_WHILE) { ret = if_eval(e + 1, n - 1, 1); goto out; }
+            if (h->i64 == Q_SYM_DO)    { ret = do_eval(e + 1, n - 1); goto out; }
         }
 
         /* trees are DATA: the char-atom heads match by CONTENT, so an

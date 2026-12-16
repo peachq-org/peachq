@@ -645,13 +645,23 @@ int q_lex_is_kw_infix(const char* s, int len) {
     return r && r->lex == QLEX_KW && r->dyad.kind != QK_NONE;
 }
 
-static const char* const SYNTAX_WORDS[] = {
-    [Q_SYNTAX_DO] = "do", [Q_SYNTAX_IF] = "if", [Q_SYNTAX_WHILE] = "while", [Q_SYNTAX_SELECT] = "select",
-    [Q_SYNTAX_EXEC] = "exec", [Q_SYNTAX_UPDATE] = "update", [Q_SYNTAX_DELETE] = "delete",
-};
+#define Q_SYM_SPELLING(name, spelling) spelling,
+static const char* const FIXED_NAMES[Q_SYM_OPS0] = { "", Q_SYM_NAMES(Q_SYM_SPELLING) };
 
-const char* q_ops_syntax_word(int i) {
-    return i >= 0 && i < (int)(sizeof SYNTAX_WORDS / sizeof *SYNTAX_WORDS) ? SYNTAX_WORDS[i] : NULL;
+const char* q_ops_fixed_name(int64_t id) { return id >= 0 && id < Q_SYM_OPS0 ? FIXED_NAMES[id] : NULL; }
+
+int64_t q_ops_sym(const q_op_t* row) { return Q_SYM_OPS0 + (row - Q_OPS); }
+
+const q_op_t* q_ops_row_of_sym(int64_t id) {
+    return id >= Q_SYM_OPS0 && id < Q_SYM_OPS0 + N_Q_OPS ? &Q_OPS[id - Q_SYM_OPS0] : NULL;
+}
+
+int q_ops_seed_syms(void) {
+    for (int64_t id = 0; id < Q_SYM_OPS0 + N_Q_OPS; id++) {
+        const char* s = id < Q_SYM_OPS0 ? FIXED_NAMES[id] : Q_OPS[id - Q_SYM_OPS0].name;
+        if (ray_sym_intern(s, strlen(s)) != id) return -1;
+    }
+    return 0;
 }
 
 /* spelling -> row, via a lazily built hash over the STATIC Q_OPS[] names —
