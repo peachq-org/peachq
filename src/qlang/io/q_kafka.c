@@ -170,13 +170,10 @@ static ray_t* kfk_client_of(ray_t* h, kfk_client** out) {
     return q_handles_pq_of(h, &s, &n) == Q_PQ_KAFKA ? q_err(QE_CONN) : q_err(QE_TYPE);
 }
 
-/* a sym atom's text NUL-terminated into buf; 0 = not a sym or too long */
-static int kfk_sym_cstr(ray_t* x, char* buf, size_t cap) {
+/* a sym atom's interned NUL-terminated text; NULL = not a sym or too long */
+static const char* kfk_sym_cstr(ray_t* x) {
     ray_t* s = x && x->type == -RAY_SYM ? ray_sym_str(x->i64) : NULL;
-    if (!s || ray_str_len(s) >= cap) return 0;
-    memcpy(buf, ray_str_ptr(s), ray_str_len(s));
-    buf[ray_str_len(s)] = '\0';
-    return 1;
+    return s && ray_str_len(s) < KFK_NAME_MAX ? ray_str_ptr(s) : NULL;
 }
 
 /* ---- values ------------------------------------------------------------------------------------------------- */
@@ -666,8 +663,8 @@ static ray_t* kfk_new_fn(ray_t** args, int64_t n) {
     if (n != 3) return q_err(QE_RANK);
     ray_t* e = kfk_load();
     if (e) return e;
-    char alias[KFK_NAME_MAX];
-    if (!kfk_sym_cstr(args[0], alias, sizeof alias)) return q_err(QE_TYPE);
+    const char* alias = kfk_sym_cstr(args[0]);
+    if (!alias) return q_err(QE_TYPE);
     for (int role = 0; role < 2; role++) {
         rd_kafka_conf_t* conf = kfk_conf_of(args[role == KFK_CONSUMER ? 1 : 2], role, &e);
         if (!conf) return e;
@@ -769,8 +766,8 @@ static ray_t* kfk_produce_fn(ray_t** args, int64_t n) {
     kfk_side* s;
     ray_t* e = kfk_side_of(args[0], KFK_PRODUCER, &s);
     if (e) return e;
-    char topic[KFK_NAME_MAX];
-    if (!kfk_sym_cstr(args[1], topic, sizeof topic)) return q_err(QE_TYPE);
+    const char* topic = kfk_sym_cstr(args[1]);
+    if (!topic) return q_err(QE_TYPE);
     ray_t* key = args[2];
     ray_t* data = args[3];
     int64_t m = data->type == RAY_LIST ? q_count(data) : -1;
@@ -926,8 +923,8 @@ static ray_t* kfk_resume_fn(ray_t** args, int64_t n) {
     kfk_side* s;
     ray_t* e = kfk_side_of(args[0], KFK_CONSUMER, &s);
     if (e) return e;
-    char topic[KFK_NAME_MAX];
-    int one = kfk_sym_cstr(args[1], topic, sizeof topic);
+    const char* topic = kfk_sym_cstr(args[1]);
+    int one = topic != NULL;
     if (!one && !RAY_IS_NULL(args[1])) return q_err(QE_TYPE);
     rd_kafka_topic_partition_list_t* l = kfk_assigned(s->rk, &e);
     if (e) return e;
@@ -1079,8 +1076,8 @@ static ray_t* kfk_watermarks_fn(ray_t** args, int64_t n) {
     rd_kafka_t* rk;
     ray_t* e = kfk_any_rk(args[0], &rk);
     if (e) return e;
-    char topic[KFK_NAME_MAX];
-    if (!kfk_sym_cstr(args[1], topic, sizeof topic)) return q_err(QE_TYPE);
+    const char* topic = kfk_sym_cstr(args[1]);
+    if (!topic) return q_err(QE_TYPE);
     int32_t* ids; int cnt;
     if ((e = kfk_partitions_of(rk, topic, &ids, &cnt))) return e;
     int64_t cap = cnt ? cnt : 1;
@@ -1167,8 +1164,8 @@ static ray_t* kfk_read_fn(ray_t** args, int64_t n) {
     kfk_client* c;
     ray_t* e = kfk_client_of(args[0], &c);
     if (e) return e;
-    char topic[KFK_NAME_MAX];
-    if (!kfk_sym_cstr(args[1], topic, sizeof topic)) return q_err(QE_TYPE);
+    const char* topic = kfk_sym_cstr(args[1]);
+    if (!topic) return q_err(QE_TYPE);
     kfk_range r = { 0, -1, 0, 0 };
     if (args[3]->type == -RAY_TIMESTAMP) { r.ts = 1; r.lo = (args[3]->i64 + KFK_EPOCH_NS) / 1000000LL; }
     else if ((e = q_type_i64_or_err(args[3], &r.lo, ".kafka: offset"))) return e;

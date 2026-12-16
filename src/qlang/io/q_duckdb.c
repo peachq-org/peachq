@@ -882,15 +882,10 @@ static void qd_rollback(int slot) {
     ray_t* e = q_duckdb_exec(slot, "ROLLBACK");
     if (e) q_duckdb_drop(e);
 }
-static int qd_sym_text(ray_t* x, char* dst, size_t cap) {
-    if (!x || x->type != -RAY_SYM) return 0;
-    ray_t* s = ray_sym_str(x->i64);   /* borrowed */
-    if (!s) return 0;
-    size_t n = ray_str_len(s);
-    if (n + 1 > cap) return 0;
-    memcpy(dst, ray_str_ptr(s), n);
-    dst[n] = '\0';
-    return 1;
+/* a sym atom's interned NUL-terminated text of at most 255 bytes, else NULL */
+static const char* qd_sym_text(ray_t* x) {
+    ray_t* s = x && x->type == -RAY_SYM ? ray_sym_str(x->i64) : NULL;
+    return s && ray_str_len(s) < 256 ? ray_str_ptr(s) : NULL;
 }
 
 
@@ -898,8 +893,8 @@ static int qd_sym_text(ray_t* x, char* dst, size_t cap) {
 
 /* A symbol argument through THE name grammar (q_duckdb_schema.c): the parts every door then spells from. */
 static ray_t* qd_name_arg(int slot, ray_t* x, qd_name_t* out) {
-    char t[256];
-    if (!qd_sym_text(x, t, sizeof t)) return q_duckdb_fail(slot, "table name: a symbol of at most 255 bytes");
+    const char* t = qd_sym_text(x);
+    if (!t) return q_duckdb_fail(slot, "table name: a symbol of at most 255 bytes");
     if (!q_duckdb_schema_name_parse(t, strlen(t), out))
         return q_duckdb_fail(slot, "table name: quoted or bare identifier parts joined by dots, and nothing else");
     q_duckdb_schema_name_resolve(slot, out);
@@ -908,9 +903,9 @@ static ray_t* qd_name_arg(int slot, ray_t* x, qd_name_t* out) {
 
 /* .duckdb.c.qname `t — the name as SQL, so a q-side door spells it exactly as the C doors do. */
 static ray_t* qd_qname_fn(ray_t* x) {
-    char t[256];
+    const char* t = qd_sym_text(x);
     qd_name_t name;
-    if (!qd_sym_text(x, t, sizeof t)) return q_err(QE_DUCKDB);
+    if (!t) return q_err(QE_DUCKDB);
     if (!q_duckdb_schema_name_parse(t, strlen(t), &name)) return q_err(QE_DUCKDB);
     qd_buf b = {0};
     q_duckdb_schema_put_name(&b, &name);
@@ -1178,9 +1173,9 @@ static int qd_dict_path(ray_t* d, ray_t** out) {
 static ray_t* qd_open_wrap(ray_t** args, int64_t n) {
     ray_t* e = qd_door(args, n, 2, NULL);
     if (e) return e;
-    char alias[256];
+    const char* alias = qd_sym_text(args[0]);
     const char* tp; int64_t tn;
-    if (!qd_sym_text(args[0], alias, sizeof alias)) return q_duckdb_fail(-1, "open: alias is not a symbol");
+    if (!alias) return q_duckdb_fail(-1, "open: alias is not a symbol");
     if (strcmp(alias, QD_MAIN_ALIAS) == 0) return q_err(QE_DOMAIN);
     ray_t* cfg = args[1] && args[1]->type == RAY_DICT ? args[1] : NULL;
     ray_t* pv = NULL;
@@ -1263,9 +1258,9 @@ static void qd_main_view_drop(const char* qn) {
 static ray_t* qd_link_wrap(ray_t** args, int64_t n) {
     int slot = -1;
     qd_name_t name;
-    char qn[256];
     ray_t* e = qd_door(args, n, 3, &slot);
-    if (!e && !qd_sym_text(args[1], qn, sizeof qn)) e = q_duckdb_fail(slot, "link: qname is not a symbol");
+    const char* qn = e ? NULL : qd_sym_text(args[1]);
+    if (!e && !qn) e = q_duckdb_fail(slot, "link: qname is not a symbol");
     if (!e) e = qd_name_arg(slot, args[2], &name);
     if (e) return e;
     const char* cat = g_cons[slot].cat >= 0 ? g_cats[g_cons[slot].cat].name : g_main.catalog;
@@ -1292,10 +1287,10 @@ static ray_t* qd_link_wrap(ray_t** args, int64_t n) {
 /* .duckdb.c.unlink[token; qname] — the token is not looked at: the view drops by name after its alias is closed too;
  * the marker probe is what keeps a self-pointer symmetric and a user's own view of that name standing */
 static ray_t* qd_unlink_wrap(ray_t** args, int64_t n) {
-    char qn[256];
     ray_t* e = qd_door(args, n, 2, NULL);
     if (e) return e;
-    if (!qd_sym_text(args[1], qn, sizeof qn)) return q_duckdb_fail(-1, "unlink: qname is not a symbol");
+    const char* qn = qd_sym_text(args[1]);
+    if (!qn) return q_duckdb_fail(-1, "unlink: qname is not a symbol");
     if (!g_main.open) return RAY_NULL_OBJ;
     qd_buf b = {0};
     q_duckdb_puts(&b, "SELECT view_name FROM duckdb_views() WHERE NOT internal AND database_name = current_database() "

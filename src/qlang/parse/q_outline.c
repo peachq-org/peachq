@@ -17,6 +17,7 @@
 #include "qlang/ops/q_sys.h"     /* q_sys_ctx_named — what `\d name` switches to */
 #include "lang/env.h"            /* ray_fn_unary */
 #include "lang/eval.h"           /* RAY_FN_NONE */
+#include "table/sym.h"           /* ray_sym_has_dot */
 #include <stdint.h>
 #include <string.h>
 
@@ -112,8 +113,7 @@ static int outline_cd(outline_t *o, ray_t *arg) {
 /* q_view_intercept's shape: the statement's own `name::e`, name undotted, whose body (the rest of a `;` sequence too)
  * is the view's and never runs. */
 static int outline_view(ray_t **e, q_assign_head_t h) {
-    ray_t *s = h == Q_HEAD_GLOBAL && e[1] && e[1]->type == -RAY_SYM ? ray_sym_str(e[1]->i64) : NULL;
-    return s && !memchr(ray_str_ptr(s), '.', (size_t)ray_str_len(s));
+    return h == Q_HEAD_GLOBAL && e[1] && e[1]->type == -RAY_SYM && !ray_sym_has_dot(e[1]->i64);
 }
 
 /* q_eval's order: right to left, an assignment after its right side and then its index; a `;` sequence, a control

@@ -20,7 +20,7 @@
 #include "qlang/ops/q_sys.h"      /* q_sys_seed_init / q_sys_ctx_reset */
 #include "qlang/io/q_handles.h"  /* q_handles_init/destroy — the handle registry lifecycle */
 #include "qlang/io/q_provider.h"   /* q_provider_init/destroy — the provider registry lifecycle */
-#include "qlang/io/q_kapi.h"     /* q_kapi_init/reset — the foreign finalizer, sd1 fds, the sym mirror */
+#include "qlang/io/q_kapi.h"     /* q_kapi_init/reset — the foreign finalizer, sd1 fds */
 #include "qlang/io/q_splay.h"    /* q_splay_init/destroy — the splay registry lifecycle */
 #include "qlang/io/q_duckdb.h"   /* q_duckdb_reset — close handles at teardown */
 #include "qlang/io/q_re2.h"      /* q_re2_reset — drop compiled patterns at teardown */

@@ -215,35 +215,9 @@ K orr(const S s) {
 
 /* ===== symbol intern ======================================================================= */
 
-/* kdb's `ss` contract is a char* stable for the process lifetime, which a ray sym (a narrow domain
- * id, SSO, not NUL-terminated) cannot hand out.  The intern table is already THE dictionary, so this
- * is only an id-indexed mirror of C strings over it — never a second hash. */
-static char** g_symmirror;
-static size_t g_symcap;
-
-static S sym_cstr(int64_t id) {
-    if (id < 0) return (S)0;
-    if ((size_t)id >= g_symcap) {
-        size_t nc = g_symcap ? g_symcap : 256;
-        while (nc <= (size_t)id) nc *= 2;
-        char** nt = (char**)realloc(g_symmirror, nc * sizeof(char*));
-        if (!nt) return (S)0;
-        memset(nt + g_symcap, 0, (nc - g_symcap) * sizeof(char*));
-        g_symmirror = nt;
-        g_symcap = nc;
-    }
-    if (!g_symmirror[id]) {
-        ray_t* s = ray_sym_str(id);
-        if (!s) return (S)0;
-        size_t n = ray_str_len(s);
-        char* p = (char*)malloc(n + 1);
-        if (!p) return (S)0;
-        memcpy(p, ray_str_ptr(s), n);
-        p[n] = '\0';
-        g_symmirror[id] = p;
-    }
-    return g_symmirror[id];
-}
+/* kdb's `ss` contract is a char* stable for the process lifetime: the interner's own NUL-terminated
+ * spelling lives until ray_sym_destroy. */
+static S sym_cstr(int64_t id) { return (S)ray_str_ptr(ray_sym_str(id)); }
 
 S sn(const S s, I n) {
     if (!s || n < 0) return (S)0;
@@ -288,8 +262,8 @@ static K shim_atom(I t) {
 }
 
 /* THE one -128h builder.  kdb's error text is a SYMBOL, so `x->s` OUTLIVES the object it came on —
- * py.c:26 reads the message after r0'ing it — and the intern mirror is what makes a char* that
- * persistent.  `x->s` may still be NULL (capiref.md `ee`), and readers check. */
+ * py.c:26 reads the message after r0'ing it — and the interner's own spelling is what makes a char*
+ * that persistent.  `x->s` may still be NULL (capiref.md `ee`), and readers check. */
 static K shim_err(const char* m, size_t n) {
     K x = shim_atom(-128);
     if (x) x->s = sn((S)m, (I)n);
@@ -1418,10 +1392,6 @@ void q_kapi_reset(void) {
     for (int i = 0; i < g_nsd; i++)
         if (p) ray_poll_deregister(p, g_sd[i].id);
     g_nsd = 0;
-    for (size_t i = 0; i < g_symcap; i++) free(g_symmirror[i]);
-    free(g_symmirror);
-    g_symmirror = NULL;
-    g_symcap = 0;
     free(g_dlfn);
     g_dlfn = NULL;
     g_ndlfn = g_dlfncap = 0;

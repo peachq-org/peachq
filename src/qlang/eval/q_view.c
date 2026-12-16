@@ -63,11 +63,6 @@ static int name_bytes(int64_t id, const char** p, size_t* n) {
     return 1;
 }
 
-static int name_dotted(int64_t id) {
-    const char* p; size_t n;
-    return name_bytes(id, &p, &n) && memchr(p, '.', n) != NULL;
-}
-
 /* env entry at sym iff it is (still) a view — BORROWED */
 static ray_t* view_of(int64_t sym) {
     ray_t* v = q_env_get(sym);
@@ -105,7 +100,7 @@ static void deps_scan(ray_t* n, ray_t** deps, int* oom) {
     if (!n || *oom) return;
     if (n->type == -RAY_SYM) {
         int64_t id = n->i64;
-        if (q_eval_ctl_sym(id) || q_registry_is_reserved(id) || name_dotted(id))
+        if (q_eval_ctl_sym(id) || q_registry_is_reserved(id) || ray_sym_has_dot(id))
             return;
         const char* p; size_t l;
         if (!name_bytes(id, &p, &l) || l == 0) return;
@@ -339,7 +334,7 @@ int q_view_intercept(ray_t* ast, const char* src, ray_t** out) {
     ray_t* tgt = a[1];
     if (!tgt || tgt->type != -RAY_SYM || !a[2])
         return 0;
-    if (q_eval_global_assign_locked(tgt->i64) || name_dotted(tgt->i64)) return 0;
+    if (q_eval_global_assign_locked(tgt->i64) || ray_sym_has_dot(tgt->i64)) return 0;
     const char* txt;
     int64_t tn;
     if (!text_slice(src, tgt->i64, &txt, &tn)) return 0;

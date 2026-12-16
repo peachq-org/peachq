@@ -47,9 +47,8 @@ ray_t* q_kapi_invoke(ray_t* carrier, ray_t** args, int64_t n);
  * pointer inside the loaded `.so` — gets run on the last q reference. */
 void q_kapi_init(void);
 
-/* Per-runtime teardown: clear that finalizer, deregister every `sd1` fd and drop the symbol mirror
- * (its ids die with the runtime's intern table).  Runs AFTER the env, so every foreign is already
- * dead.  dlopen handles are NOT closed — RTLD_NODELETE, as q_ffi.c does. */
+/* Per-runtime teardown: clear that finalizer and deregister every `sd1` fd.  Runs AFTER the env, so
+ * every foreign is already dead.  dlopen handles are NOT closed — RTLD_NODELETE, as q_ffi.c does. */
 void q_kapi_reset(void);
 
 #endif /* Q_KAPI_H */

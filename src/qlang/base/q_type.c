@@ -9,7 +9,7 @@
 #include "qlang/base/q_err.h"          /* q_err / QE_TYPE — the throwing gates */
 #include "lang/internal.h"        /* as_i64, is_numeric/is_temporal, is_collection,
                                    * atomic_map_unary, ray_nil_fn */
-#include "table/sym.h"            /* ray_sym_str — the null-symbol divergence */
+#include "table/sym.h"            /* ray_read_sym — the null-symbol divergence */
 #include "core/types.h"           /* RAY_TYPE_COUNT — the tag-indexed matrix bound */
 #include <string.h>
 #include <math.h>                 /* isinf — the infinity lane */
@@ -399,20 +399,16 @@ int q_type_is_inf(ray_t* x) {
     return v == inf || v == -inf;
 }
 
-/* q treats the null symbol ` AS null — shared predicate (the `null` verb,
- * ops/q_vs_sv.c dispatch, the trim null-strip law). */
-static int sym_str_is_null(ray_t* s) { return s && ray_str_len(s) == 0; }
-
+/* q treats the null symbol ` AS null; ID 0 is the empty spelling (table/sym.c). */
 int q_type_is_null_sym(ray_t* x) {
-    if (!x || x->type != -RAY_SYM) return 0;
-    return sym_str_is_null(ray_sym_str(x->i64));
+    return x && x->type == -RAY_SYM && x->i64 == 0;
 }
 
 /* Element twin: base ray_vec_is_null short-circuits RAY_SYM to no-null, and has
  * no CHARV arm at all — the char null " " is an in-band ordinary byte, so only
  * the ATOM lane (RAY_ATOM_IS_NULL) knew it. */
 int q_type_vec_is_null(ray_t* x, int64_t i) {
-    if (x && x->type == RAY_SYM) return sym_str_is_null(ray_sym_vec_cell(x, i));
+    if (x && x->type == RAY_SYM) return ray_read_sym(ray_data(x), i, RAY_SYM, x->attrs) == 0;
     if (x && x->type == RAY_CHARV && i >= 0 && i < q_count(x))
         return ((const uint8_t*)ray_data(x))[i] == 0x20;
     return ray_vec_is_null(x, i);

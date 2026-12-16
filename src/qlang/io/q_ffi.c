@@ -433,30 +433,10 @@ static uintptr_t qffi_main_thread;
 static qffi_cb_t** qffi_cb_reg;
 static int qffi_ncb, qffi_cb_cap;
 
-/* forever-cache: sym id -> NUL copy (callback 's' returns need a stable char*) */
-static struct qffi_symc { int64_t id; char* s; }* qffi_symc;
-static int qffi_nsymc, qffi_symc_cap;
-
-static const char* qffi_sym_interned_cstr(int64_t id) {
-    for (int i = 0; i < qffi_nsymc; i++)
-        if (qffi_symc[i].id == id) return qffi_symc[i].s;
-    if (qffi_nsymc == qffi_symc_cap) {
-        int cap = qffi_symc_cap ? 2 * qffi_symc_cap : 16;
-        void* np = realloc(qffi_symc, (size_t)cap * sizeof *qffi_symc);
-        if (!np) return "";
-        qffi_symc = np;
-        qffi_symc_cap = cap;
-    }
-    char* s = qffi_sym_cstr(id);
-    if (!s) return "";
-    qffi_symc[qffi_nsymc++] = (struct qffi_symc){ id, s };
-    return s;
-}
-
 static int qffi_store_cb_ret(char letter, ffi_type* t, ray_t* r, void* out) {
     if (letter == 's') {
         if (r->type != -RAY_SYM) return 0;
-        *(void**)out = (void*)qffi_sym_interned_cstr(r->i64);
+        *(void**)out = (void*)ray_str_ptr(ray_sym_str(r->i64));    /* stable until ray_sym_destroy */
         return 1;
     }
     int64_t iv = 0; double fv = 0; int isf = 0;
