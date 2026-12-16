@@ -38,13 +38,14 @@
  * Bytes 0-1 reserved for DAG opcode (any type, not just binary). */
 static void fn_set_name(ray_t* obj, const char* name) {
     memset(obj->aux, 0, 16);
+    memset(obj->data, 0, RAY_FN_EXT_BYTES);
     size_t len = strlen(name);
     if (len > 13) len = 13;
     memcpy(obj->aux + 2, name, len);
 }
 
 ray_t* ray_fn_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(RAY_FN_EXT_BYTES);
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_UNARY;
     obj->attrs = fn_attrs;
@@ -54,7 +55,7 @@ ray_t* ray_fn_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn) {
 }
 
 ray_t* ray_fn_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(RAY_FN_EXT_BYTES);
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_BINARY;
     obj->attrs = fn_attrs;
@@ -64,7 +65,7 @@ ray_t* ray_fn_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn) {
 }
 
 ray_t* ray_fn_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn) {
-    ray_t* obj = ray_alloc(0);
+    ray_t* obj = ray_alloc(RAY_FN_EXT_BYTES);
     if (!obj) return ray_error("oom", NULL);
     obj->type = RAY_VARY;
     obj->attrs = fn_attrs;

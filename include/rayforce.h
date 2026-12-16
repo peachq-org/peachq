@@ -165,6 +165,7 @@ typedef enum {
 #define RAY_UNARY     101   /* Unary builtin: ray_t* (*)(ray_t*) */
 #define RAY_BINARY    102   /* Binary builtin: ray_t* (*)(ray_t*, ray_t*) */
 #define RAY_VARY      103   /* Variadic builtin: ray_t* (*)(ray_t**, int64_t) */
+#define RAY_FN_EXT_BYTES 8  /* a builtin's data[]: zeroed bytes the embedding language owns */
 #define RAY_QFN       105   /* openq q-eval carrier (lambda/projection/derived
                              * verb; future query plan): len ray_t* child slots
                              * in ray_data (C-NULL = projection hole), kind in

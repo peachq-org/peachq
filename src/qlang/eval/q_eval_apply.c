@@ -34,6 +34,7 @@
 #include "qlang/io/q_io.h"     /* q_io_set, q_io_set_dir — `:` on a file target */
 #include "qlang/io/q_kapi.h"   /* q_kapi_invoke — the 112h (`2:`-loaded) arm */
 #include "qlang/io/q_splay.h"  /* q_splay_fault_pending; a mapped global refuses by-name amends */
+#include "qlang/net/q_wire.h"      /* q_wire_keyword_lambda — a keyword builtin's kdb type */
 #include "qlang/net/q_wirefile.h"  /* q_wirefile_append, q_wirefile_amend — amend on a file */
 #include "qlang/ops/q_bang.h"
 #include "qlang/ops/q_dollar.h"
@@ -68,8 +69,15 @@ q_car_kind_t q_eval_apply_carrier_kind(const ray_t* v) {
 
 static ray_t** car_slots(ray_t* c) { return (ray_t**)ray_data(c); }
 
+/* a built carrier's facts are written here */
+static ray_t* car_done(ray_t* c) {
+    if (!RAY_IS_ERR(c)) q_eval_apply_facts_stamp(c);
+    return c;
+}
+
 /* a structure built once is applied many times, so its registry twin is found here rather than per call */
 static ray_t* car_intern(ray_t* c) {
+    c = car_done(c);
     ray_t* k = RAY_IS_ERR(c) ? NULL : q_registry_intern_carrier(c, c->aux[0], car_slots(c)[0]);
     if (!k) return c;
     ray_release(c);
@@ -153,7 +161,7 @@ ray_t* q_eval_apply_lambda_new(ray_t* params, ray_t** body, int64_t nbody,
     for (int64_t i = 0, n = pats ? q_count(pats) : 0; i < n; i++)
         q_pattern_names(ray_list_get(pats, i), lam_local_add, &names);
     c = car_put(c, LAM_LOCALS, names.locals);
-    return RAY_IS_ERR(c) ? c : car_put(c, LAM_SLOT_TABLE, q_env_frame_slots_new(params, names.locals));
+    return car_done(RAY_IS_ERR(c) ? c : car_put(c, LAM_SLOT_TABLE, q_env_frame_slots_new(params, names.locals)));
 }
 
 static void owned_drop(ray_t* x) {
@@ -265,7 +273,7 @@ ray_t* q_eval_apply_kfn_new(void* fn, int64_t rank, int64_t lib_sym, int64_t sym
     if (RAY_IS_ERR(c)) return c;
     c = car_put(c, KFN_LIB, ray_sym(lib_sym));
     if (RAY_IS_ERR(c)) return c;
-    return car_put(c, KFN_SYM, ray_sym(sym));
+    return car_done(car_put(c, KFN_SYM, ray_sym(sym)));
 }
 
 int q_eval_apply_kfn_parts(ray_t* v, void** fn, int64_t* rank, int64_t* lib_sym, int64_t* sym) {
@@ -283,7 +291,7 @@ int q_eval_apply_kfn_parts(ray_t* v, void** fn, int64_t* rank, int64_t* lib_sym,
 ray_t* q_eval_apply_foreign_new(void* obj) {
     ray_t* c = car_new(Q_EVAL_CAR_FOREIGN, 1);
     if (RAY_IS_ERR(c)) return c;
-    return car_put(c, 0, ray_i64((int64_t)(uintptr_t)obj));
+    return car_done(car_put(c, 0, ray_i64((int64_t)(uintptr_t)obj)));
 }
 
 int q_eval_apply_foreign_parts(ray_t* v, void** obj) {
@@ -299,7 +307,7 @@ int q_eval_apply_foreign_parts(ray_t* v, void** obj) {
 ray_t* q_eval_apply_iter_new(int adv) {
     ray_t* c = car_new(Q_EVAL_CAR_ITER, 1);
     if (RAY_IS_ERR(c)) return c;
-    return car_put(c, 0, ray_i64(adv));
+    return car_done(car_put(c, 0, ray_i64(adv)));
 }
 
 int q_eval_apply_iter_id(ray_t* v) {
@@ -344,7 +352,7 @@ ray_t* q_eval_apply_view_new(ray_t* body, ray_t* deps, ray_t* text) {
     ray_retain(body); car_slots(c)[0] = body;
     ray_retain(deps); car_slots(c)[1] = deps;
     ray_retain(text); car_slots(c)[2] = text;
-    return c;
+    return car_done(c);
 }
 
 ray_t** q_eval_apply_view_slots(ray_t* v) {
@@ -1601,7 +1609,33 @@ static ray_t* noun_index(ray_t* v, ray_t** args, int64_t n) {
 
 /* ===== q_eval_apply: the single entry ==================================== */
 
-static int64_t rank_of(ray_t* fv) {
+static uint8_t* facts_at(const ray_t* v) {
+    _Static_assert(sizeof(q_fn_facts_t) <= RAY_FN_EXT_BYTES && sizeof(q_fn_facts_t) <= 8, "facts fit their bytes");
+    if (!v) return NULL;
+    if (v->type == RAY_QFN) return (uint8_t*)(uintptr_t)(v->aux + 8);
+    return v->type >= RAY_UNARY && v->type <= RAY_VARY ? (uint8_t*)(uintptr_t)v->data : NULL;
+}
+
+/* a builtin no registry or bind stamped is what its C signature says */
+q_fn_facts_t q_eval_apply_facts(const ray_t* v) {
+    q_fn_facts_t f = { 0, -1, { 0, 0 }, { 0, 0 } };
+    const uint8_t* at = facts_at(v);
+    if (at) memcpy(&f, at, sizeof f);
+    if (at && !f.ktype) {
+        f.ktype = v->type == RAY_UNARY ? 101 : 102;
+        f.rank = v->type == RAY_UNARY ? 1 : v->type == RAY_BINARY ? 2 : -1;
+    } else if (v && v->type == RAY_LAMBDA) f.ktype = 100;
+    return f;
+}
+
+void q_eval_apply_facts_set(ray_t* v, q_fn_facts_t f) {
+    uint8_t* at = facts_at(v);
+    if (at) memcpy(at, &f, sizeof f);
+}
+
+static int64_t rank_of(ray_t* fv) { return q_eval_apply_facts(fv).rank; }
+
+static int64_t fact_rank(ray_t* fv, int64_t bound) {
     if (fv->type == RAY_UNARY) return 1;
     if (fv->type == RAY_BINARY) return 2;
     switch (q_eval_apply_carrier_kind(fv)) {
@@ -1633,29 +1667,62 @@ static int64_t rank_of(ray_t* fv) {
         if ((adv == 1 || adv == 2) && r >= 3) return r;
         return -1;
     }
-    case Q_EVAL_CAR_NONE: {                 /* a native is bound with its rank (basics/glossary.md "Rank") */
-        int bound = 0;
-        return fv->type == RAY_VARY && q_env_native_name(fv, &bound) && bound > 0 ? bound : -1;
-    }
+    /* a native is bound with its rank (basics/glossary.md "Rank") */
+    case Q_EVAL_CAR_NONE: return bound > 0 ? bound : -1;
     case Q_EVAL_CAR_VIEW: case Q_EVAL_CAR_FOREIGN: break;
     }
     return -1;                              /* view/foreign: no fixed rank */
 }
 
-int64_t q_eval_apply_rank(ray_t* fv) { return fv ? rank_of(fv) : -1; }
+/* basics/datatypes.md: 100h lambda (a keyword with no wire code too), 101h/102h primitive (a q.q-hosted one, `wsum`,
+ * included), 103h iterator, 104h projection, 106h+adv derived, 112h dynamic load (`2:`) or foreign */
+static uint8_t fact_ktype(ray_t* x) {
+    q_valence_t val = Q_DYADIC;
+    switch (q_eval_apply_carrier_kind(x)) {
+    case Q_EVAL_CAR_LAMBDA: return q_registry_kdb_op_of(x, &val) < 0 ? 100 : val == Q_MONADIC ? 101 : 102;
+    case Q_EVAL_CAR_PROJ:   return 104;
+    case Q_EVAL_CAR_ITER:   return 103;
+    case Q_EVAL_CAR_KFN:
+    case Q_EVAL_CAR_FOREIGN: return 112;
+    case Q_EVAL_CAR_DERIV: {
+        int adv = car_slots(x)[2] ? (int)car_slots(x)[2]->i64 : 0;
+        return (uint8_t)(106 + (adv >= 0 && adv < 6 ? adv : 0));
+    }
+    case Q_EVAL_CAR_COMP: case Q_EVAL_CAR_VIEW: return RAY_QFN;
+    case Q_EVAL_CAR_NONE: break;
+    }
+    char kw[Q_WIRE_KW_LAMBDA_CAP];
+    if (q_wire_keyword_lambda(x, kw, sizeof kw)) return 100;
+    if (x->type == RAY_UNARY) return 101;
+    if (x->type == RAY_VARY) return q_registry_kdb_op_of(x, &val) >= 0 && val == Q_MONADIC ? 101 : 102;
+    return 102;
+}
+
+void q_eval_apply_facts_stamp(ray_t* v) {
+    if (!facts_at(v)) return;
+    q_fn_facts_t f = q_eval_apply_facts(v);
+    f.rank = (int8_t)fact_rank(v, f.rank);
+    f.ktype = fact_ktype(v);
+    q_eval_apply_facts_set(v, f);
+}
+
+int64_t q_eval_apply_rank(ray_t* fv) { return rank_of(fv); }
 
 /* rank sets are bitmasks, bit r for rank r */
 #define RANK_BIT(r) (UINT64_C(1) << (r))
 #define RANKS_UPTO(n) ((RANK_BIT((n) + 1) - 1) & ~RANK_BIT(0))
 
-/* ref/overloads.md tabulates each variadic operator's forms in its rank column; enlist takes any count (ref/enlist.md) */
-static uint64_t vary_ranks(const q_op_t* row) {
-    const char* nm = row ? row->name : "";
-    if (!strcmp(nm, "@") || !strcmp(nm, ".")) return RANKS_UPTO(4) & ~RANK_BIT(1);
-    if (!strcmp(nm, "?")) return RANKS_UPTO(6) & ~RANK_BIT(1);
-    if (!strcmp(nm, "!")) return RANK_BIT(2) | RANK_BIT(4);
-    if (!strcmp(nm, "enlist")) return RANKS_UPTO(APPLY_MAX_ARGS);
-    return 0;
+/* ref/overloads.md tabulates each variadic operator's forms in its rank column, keyed here by kdb code: `!` 16, `?` 17,
+ * `@` 18 and `.` 19 at the dyad; enlist, 41, takes any count (ref/enlist.md) */
+static uint64_t vary_ranks(const q_op_t* row, q_valence_t val) {
+    int code = row ? q_ops_kdb_op(row) : -1;
+    if (val == Q_MONADIC) return code == 41 ? RANKS_UPTO(APPLY_MAX_ARGS) : 0;
+    switch (code) {
+    case 18: case 19: return RANKS_UPTO(4) & ~RANK_BIT(1);
+    case 17: return RANKS_UPTO(6) & ~RANK_BIT(1);
+    case 16: return RANK_BIT(2) | RANK_BIT(4);
+    default: return 0;
+    }
 }
 
 /* a glyph's unary form counts (basics/exposed-infrastructure.md "Unary forms"): `-` is ranks 1 and 2 */
@@ -1664,7 +1731,7 @@ static uint64_t fnval_ranks(ray_t* v) {
     const q_op_t* row = q_registry_row_of(v, Q_DYADIC);
     uint64_t unary = row && row->mon.kind != QK_NONE ? RANK_BIT(1) : 0;
     if (v->type == RAY_BINARY) return unary | RANK_BIT(2);
-    return row ? unary | vary_ranks(row) : vary_ranks(q_registry_row_of(v, Q_MONADIC));
+    return row ? unary | vary_ranks(row, Q_DYADIC) : vary_ranks(q_registry_row_of(v, Q_MONADIC), Q_MONADIC);
 }
 
 /* ref/maps.md "Case": `int'` has rank max[int]+1, and extra arguments are no rank error */

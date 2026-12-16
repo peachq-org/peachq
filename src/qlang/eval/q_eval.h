@@ -179,6 +179,15 @@ ray_t* q_eval_apply_deriv_new(int adv, ray_t* fv, const struct q_op* frow);
 ray_t* q_eval_apply_iter_new(int adv);
 int    q_eval_apply_iter_id(ray_t* v);
 q_car_kind_t q_eval_apply_carrier_kind(const ray_t* v);   /* Q_EVAL_CAR_NONE = not a carrier */
+/* What a function value is, written when it is built: in a carrier's aux[8..15], in a builtin's RAY_FN_EXT_BYTES.
+ * ktype is its kdb type (0: not a function); rank -1 is no fixed rank; per valence, op1 is the kdb code + 1 every
+ * manifest row holding the value agrees on (0 none, -1 they disagree) and row the registry's verdict row index + 1
+ * (0 none, Q_FACTS_ROW_SHARED undecidable). */
+typedef struct { uint8_t ktype; int8_t rank; int8_t op1[2]; uint16_t row[2]; } q_fn_facts_t;
+#define Q_FACTS_ROW_SHARED 0xFFFF
+q_fn_facts_t  q_eval_apply_facts(const ray_t* v);
+void          q_eval_apply_facts_set(ray_t* v, q_fn_facts_t f);   /* nothing when v carries no record */
+void          q_eval_apply_facts_stamp(ray_t* v);    /* (re)derive ktype and rank once the registry or a bind is done */
 /* the value's arity as dispatch sees it; -1 when it has no fixed rank */
 int64_t q_eval_apply_rank(ray_t* v);
 /* `.pq.valence`: every rank v accepts, a sorted owned i64 vector (empty when v is not applicable) */

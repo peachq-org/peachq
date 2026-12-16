@@ -62,7 +62,7 @@ typedef struct {
     const q_op_t* alias_of;  /* QK_ALIAS: the row this entry is a second NAME for,
                               * else NULL.  An alias contributes a name and nothing
                               * else, so the target row is what lookups dispatch on
-                              * and what the value index + provenance keep naming —
+                              * and what the value's facts + provenance keep naming —
                               * the alias can then never diverge from the glyph. */
 } entry_t;
 
@@ -91,16 +91,6 @@ typedef struct {
 } sym_slot_t;
 static sym_slot_t g_sym_idx[SYM_SLOTS];
 static int        g_sym_used = 0;
-
-#define VAL_SLOTS (4 * REG_ROW_CAP)     /* keys: one per (value, valence) entry */
-typedef struct {
-    const ray_t*  value;    /* key (with valence); non-NULL == occupied */
-    const q_op_t* row;      /* NULL once aliased at this valence        */
-    q_valence_t   valence;
-    uint8_t       aliased;
-} val_slot_t;
-static val_slot_t g_val_idx[VAL_SLOTS];
-static int        g_val_used = 0;
 
 /* manifest-row index x valence -> g_entries idx (q_registry_row_value) */
 static const q_op_t* g_ops_base;
@@ -141,23 +131,6 @@ static void reserve_name(int64_t sym_id, const q_op_t* mark) {
     if (!s->row) s->row = mark;
 }
 
-static val_slot_t* val_slot(const ray_t* value, q_valence_t valence, int insert) {
-    if (!value) return NULL;
-    uint64_t k = (uint64_t)(uintptr_t)value ^ ((uint64_t)valence << 60);
-    for (size_t i = idx_hash(k, VAL_SLOTS - 1);; i = (i + 1) & (VAL_SLOTS - 1)) {
-        val_slot_t* s = &g_val_idx[i];
-        if (!s->value) {
-            if (!insert) return NULL;
-            g_val_used++;
-            assert(g_val_used <= VAL_SLOTS / 2);
-            s->value   = value;
-            s->valence = valence;
-            return s;
-        }
-        if (s->value == value && s->valence == valence) return s;
-    }
-}
-
 /* Two rows can share one value at one valence (`reverse` and `|`-monadic are one
  * env object; `$` and `mmu` one primitive).  A two-valence row's `family` describes
  * its DYAD, so it is the wrong answer for the monad and the right one for the dyad:
@@ -170,27 +143,38 @@ static const q_op_t* row_prefer(const q_op_t* a, const q_op_t* b, q_valence_t v)
     return (v == Q_DYADIC) == (a2 != 0) ? a : b;
 }
 
-/* Register g_entries[idx] in every index.  The sharing verdict is a static
- * property of the built registry, computed HERE once, so q_registry_row_of
- * is one probe yet still answers NULL for a pair row_prefer cannot separate. */
+static uint16_t row_id(const q_op_t* row) { return (uint16_t)(row - g_ops_base + 1); }
+
+static const q_op_t* row_of_id(uint16_t id) {
+    return id && id != Q_FACTS_ROW_SHARED && g_ops_base ? &g_ops_base[id - 1] : NULL;
+}
+
+/* Register g_entries[idx] in every index.  The sharing verdict and the code every holder agrees on are static
+ * properties of the built registry, written HERE into the value's facts, so q_registry_row_of is a field read that
+ * still answers NULL for a pair row_prefer cannot separate. */
 static void idx_add_entry(int idx) {
     entry_t* e = &g_entries[idx];
     sym_slot_t* s = sym_slot(e->sym_id, 1);
     s->row = e->row;
     s->ent[e->valence] = (int16_t)idx;
+    q_fn_facts_t f = q_eval_apply_facts(e->value);
+    assert(f.ktype);
+    int8_t* op1 = &f.op1[e->valence - 1];
+    int code = q_ops_kdb_op(e->row);
+    if (*op1 >= 0) *op1 = code < 0 || (*op1 && *op1 != code + 1) ? -1 : (int8_t)(code + 1);
     if (!e->alias_of) {   /* a QK_ALIAS name must not blank the target's verdict */
-        val_slot_t* v = val_slot(e->value, e->valence, 1);
+        uint16_t* v = &f.row[e->valence - 1];
         /* hof_row (q_eval_apply.c) probes only boot lambdas for a keyword-HOF row */
         assert(!(e->valence == Q_DYADIC && e->row->adverb_hof && e->row->lex == QLEX_KW) ||
                q_eval_apply_carrier_kind(e->value) != Q_EVAL_CAR_LAMBDA ||
                q_eval_apply_lambda_is_boot((ray_t*)e->value));
-        if (!v->aliased && !v->row) v->row = e->row;
-        else if (v->row && v->row != e->row) {
-            const q_op_t* keep = row_prefer(v->row, e->row, e->valence);
-            if (keep) v->row = keep;
-            else { v->row = NULL; v->aliased = 1; }
+        if (!*v) *v = row_id(e->row);
+        else if (row_of_id(*v) && row_of_id(*v) != e->row) {
+            const q_op_t* keep = row_prefer(row_of_id(*v), e->row, e->valence);
+            *v = keep ? row_id(keep) : Q_FACTS_ROW_SHARED;
         }
     }
+    q_eval_apply_facts_set(e->value, f);
     ptrdiff_t r = e->row - g_ops_base;
     if (r >= 0 && r < g_ops_n) g_row_ent[r][e->valence] = (int16_t)idx;
     q_car_kind_t k = q_eval_apply_carrier_kind(e->value);
@@ -212,9 +196,8 @@ static entry_t* row_entry(const q_op_t* row, q_valence_t valence) {
 
 static void idx_reset(void) {
     memset(g_sym_idx, 0, sizeof g_sym_idx);
-    memset(g_val_idx, 0, sizeof g_val_idx);
     memset(g_row_ent, 0xFF, sizeof g_row_ent);   /* -1 fill */
-    g_sym_used = g_val_used = 0;
+    g_sym_used = 0;
     memset(g_car_n, 0, sizeof g_car_n);
     g_ops_base = NULL;
     g_ops_n    = 0;
@@ -448,7 +431,7 @@ static ray_err_t add_entry(const q_op_t* op, q_valence_t valence,
         ? row_entry(q_ops_alias_target(op), valence) : NULL;
     if (r->kind == QK_ALIAS && !tgt) return RAY_OK;     /* add_late_alias settles it */
     /* One value per primitive: a row whose kdb code an earlier row already holds at this valence IS that value,
-     * so `neg~(-:)`.  It keeps its own row (the value index prefers it as the one-valence spelling); a recipe that
+     * so `neg~(-:)`.  It keeps its own row (the facts verdict prefers it as the one-valence spelling); a recipe that
      * disagrees with the holder's is a manifest bug. */
     const entry_t* prim = !tgt ? code_entry(q_ops_kdb_op(op), valence) : NULL;
     if (prim && !recipe_same(prim->recipe, r)) return RAY_ERR_DOMAIN;
@@ -497,6 +480,11 @@ static ray_err_t add_late_alias(const q_op_t* op, q_valence_t valence, const q_r
     if (r->kind != QK_ALIAS || row_entry(op, valence)) return RAY_OK;
     ray_err_t e = add_entry(op, valence, r, q_ops_sym(op));
     return e == RAY_OK && row_entry(op, valence) ? RAY_OK : RAY_ERR_DOMAIN;
+}
+
+/* a value's kdb type reads its rows and codes, so it is written once every row holding the value is in */
+static void stamp_entries(int from) {
+    for (int i = from; i < g_count; i++) q_eval_apply_facts_stamp(g_entries[i].value);
 }
 
 /* ---- API ---- */
@@ -570,6 +558,7 @@ ray_err_t q_registry_init(void) {
      * a spelling-less twin), so the wire codec can read code 41 off its row */
     g_list_ctor = q_registry_row_value(q_ops_find("enlist", 6), Q_MONADIC);
     if (!g_list_ctor) { g_building = false; q_registry_destroy(); return RAY_ERR_DOMAIN; }
+    stamp_entries(0);
     g_building = false;
     g_inited   = true;
     return RAY_OK;
@@ -597,7 +586,7 @@ static ray_err_t bind_qsrc_one(const q_op_t* op, q_valence_t valence,
 
 ray_err_t q_registry_bind_qsrc(void) {
     if (!g_inited) return RAY_ERR_DOMAIN;
-    int n = 0;
+    int n = 0, from = g_count;
     const q_op_t* ops = q_ops_table(&n);
     for (int i = 0; i < n; i++) {
         /* idempotent per runtime: a cell already present was bound earlier */
@@ -610,6 +599,7 @@ ray_err_t q_registry_bind_qsrc(void) {
             bind_qsrc_one(&ops[i], Q_DYADIC, &ops[i].dyad) != RAY_OK)
             return RAY_ERR_DOMAIN;
     }
+    stamp_entries(from);
     return RAY_OK;
 }
 
@@ -715,35 +705,22 @@ ray_t* q_registry_intern_carrier(ray_t* fresh, int k, ray_t* head) {
     return NULL;
 }
 
-/* One env kernel shared by two manifest rows (`count` and monadic `#`) has no
- * EXACT row, but interchangeable spellings of one kdb primitive agree on the
- * code — and the code is all the caller wanted.  Disagreement stays -1. */
-static int kdb_op_by_alias(const ray_t* value, q_valence_t valence) {
-    int n = 0, code = -1;
-    const q_op_t* ops = q_ops_table(&n);
-    for (int i = 0; i < n; i++) {
-        if (q_registry_row_value(&ops[i], valence) != value) continue;
-        int c = q_ops_kdb_op(&ops[i]);
-        if (c < 0 || (code >= 0 && c != code)) return -1;
-        code = c;
-    }
-    return code;
-}
-
+/* One env kernel shared by two manifest rows (`count` and monadic `#`) has no EXACT row, but interchangeable spellings
+ * of one kdb primitive agree on the code — and the code is all the caller wanted.  Disagreement stays -1. */
 int q_registry_kdb_op_of(const ray_t* value, q_valence_t* valence_out) {
     if (!value) return -1;
+    q_fn_facts_t f = q_eval_apply_facts(value);
     /* Probe the arity the ray type implies first, then the other one: a VARY
      * value carries no arity (the `enlist` ctor and the overloaded glyphs are
      * all ray_fn_vary), so the MANIFEST cell that holds the value is what says
      * which primitive class it is — not the C signature it was built with. */
     q_valence_t first = value->type == RAY_UNARY ? Q_MONADIC : Q_DYADIC;
     q_valence_t other = first == Q_MONADIC ? Q_DYADIC : Q_MONADIC;
-    const q_op_t* row = q_registry_row_of(value, first);
-    if (!row) { row = q_registry_row_of(value, other); first = other; }
+    const q_op_t* row = row_of_id(f.row[first - 1]);
+    if (!row) { row = row_of_id(f.row[other - 1]); first = other; }
     if (!row) {
-        int code = kdb_op_by_alias(value, Q_MONADIC);
-        first = Q_MONADIC;
-        if (code < 0) { code = kdb_op_by_alias(value, Q_DYADIC); first = Q_DYADIC; }
+        first = f.op1[0] > 0 ? Q_MONADIC : Q_DYADIC;
+        int code = f.op1[first - 1] > 0 ? f.op1[first - 1] - 1 : -1;
         if (code >= 0 && valence_out) *valence_out = first;
         return code;
     }
@@ -759,8 +736,8 @@ ray_t* q_registry_kdb_op_value(int code, q_valence_t valence) {
 /* Exact for unique values; NULL when several rows alias one env object at
  * this valence (see q_registry.h) — the verdict was settled at idx_add_entry. */
 const q_op_t* q_registry_row_of(const ray_t* value, q_valence_t valence) {
-    val_slot_t* s = val_slot(value, valence, 0);
-    return s ? s->row : NULL;
+    if (valence != Q_MONADIC && valence != Q_DYADIC) return NULL;
+    return row_of_id(q_eval_apply_facts(value).row[valence - 1]);
 }
 
 q_family_t q_registry_family(const q_op_t* row) {
@@ -807,6 +784,15 @@ bool q_registry_provenance(const ray_t* value, q_provenance_t* out) {
  * g_count, not g_inited, so a half-built table is fully released). */
 void q_registry_destroy(void) {
     g_list_ctor = NULL;                   /* borrowed from an entry released below */
+    for (int i = 0; i < g_count; i++) {   /* an env builtin outlives the registry: drop what this one wrote */
+        ray_t* v = g_entries[i].value;
+        q_fn_facts_t f = q_eval_apply_facts(v);
+        if (v->type != RAY_QFN) { q_eval_apply_facts_set(v, (q_fn_facts_t){ 0 }); continue; }
+        f.op1[0] = f.op1[1] = 0;
+        f.row[0] = f.row[1] = 0;
+        q_eval_apply_facts_set(v, f);
+        q_eval_apply_facts_stamp(v);
+    }
     for (int i = 0; i < g_count; i++) {
         if (g_entries[i].value) ray_release(g_entries[i].value);
         if (g_entries[i].kernel) ray_release(g_entries[i].kernel);

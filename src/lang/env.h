@@ -28,7 +28,7 @@
 #include "lang/eval.h"
 
 /* Create function objects. Name stored inline in aux[0..15].
- * The function pointer is in the i64 field. */
+ * The function pointer is in the i64 field; data[] holds RAY_FN_EXT_BYTES (rayforce.h). */
 ray_t* ray_fn_unary(const char* name, uint8_t fn_attrs, ray_unary_fn fn);
 ray_t* ray_fn_binary(const char* name, uint8_t fn_attrs, ray_binary_fn fn);
 ray_t* ray_fn_vary(const char* name, uint8_t fn_attrs, ray_vary_fn fn);

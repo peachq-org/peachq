@@ -485,6 +485,10 @@ ray_err_t q_env_bind_native(const char* name, ray_t* fn, int rank) {
     if (i < g_nnat) ray_release(g_natives[i].fn);
     else g_nnat++;
     g_natives[i] = (env_native_t){ sym, fn, rank };
+    q_fn_facts_t f = q_eval_apply_facts(fn);
+    f.rank = (int8_t)rank;
+    q_eval_apply_facts_set(fn, f);
+    q_eval_apply_facts_stamp(fn);
     return q_env_bind(sym, fn);
 }
 

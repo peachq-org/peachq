@@ -13,7 +13,6 @@
 #include "qlang/parse/q_parse.h"
 #include "qlang/net/q_http_client.h" /* .Q.c.hg / .Q.c.hp — outbound HTTP client */
 #include "qlang/net/q_http.h"        /* .Q.c.rd — the hardened docroot read */
-#include "qlang/net/q_wire.h"        /* q_wire_keyword_lambda — a keyword with no wire code is 100h */
 #define Q_OPS_ENV_GRANDFATHER /* base-kernel snapshots (capture_base) read the bootstrap catalogue */
 #include "qlang/q_registry_internal.h" /* q_registry_init (shared; brings q_registry.h) */
 #include "qlang/q_env.h"      /* q_env_bind — q's own name surface */
@@ -123,42 +122,13 @@ static ray_t* id_fn(ray_t* x) {
 static ray_unary_fn g_base_type  = NULL;
 static ray_unary_fn g_base_count = NULL;
 
-/* q `type` as the kdb short: FUNCTION values report 100h lambda (a keyword with no wire code too) / 101h unary
- * primitive (incl. the generic null) / 102h binary+overload primitive / 103h
- * iterator / 104h projection / 106+adv derived; every other value's internal tag ALREADY IS its kdb type
- * number (long 7, sym 11, list 0, table 98, dict 99), atoms stored NEGATIVE.
- * A native -RAY_STR string reports -10h (char ATOM) vs kdb's 10h char VECTOR —
- * a recorded string-model divergence (ARCHITECTURE.md).  Carrier classification
- * is the apply module's to answer, which is why this cannot sit in base/. */
+/* q `type` as the kdb short: a FUNCTION value answers the kdb type its facts carry (q_eval_apply_facts); every other
+ * value's internal tag ALREADY IS its kdb type number (long 7, sym 11, list 0, table 98, dict 99), atoms stored
+ * NEGATIVE. */
 static int8_t type_of(ray_t* x) {
     if (Q_IS_GENERIC_NULL(x)) return 101;
-    switch (q_eval_apply_carrier_kind(x)) {
-    case Q_EVAL_CAR_LAMBDA: {                  /* a primitive whose body q.q hosts (`wsum`) is still a primitive */
-        q_valence_t val = Q_DYADIC;
-        return q_registry_kdb_op_of(x, &val) < 0 ? 100 : val == Q_MONADIC ? 101 : 102;
-    }
-    case Q_EVAL_CAR_PROJ:   return 104;
-    case Q_EVAL_CAR_ITER:   return 103;
-    /* ONE type over two internal shapes: kdb spells a `2:`-loaded function and an extension's
-     * foreign wrapper alike (basics/datatypes.md:365 — ``type(`f 2:`f,1)`` is 112h). */
-    case Q_EVAL_CAR_KFN:
-    case Q_EVAL_CAR_FOREIGN: return 112;
-    case Q_EVAL_CAR_DERIV: {
-        ray_t** c = (ray_t**)ray_data(x);
-        int adv = c[2] ? (int)c[2]->i64 : 0;
-        return (int8_t)(106 + (adv >= 0 && adv < 6 ? adv : 0));
-    }
-    case Q_EVAL_CAR_NONE: case Q_EVAL_CAR_COMP: case Q_EVAL_CAR_VIEW: break;
-    }
-    if (x->type == RAY_LAMBDA) return 100;
-    char kw[Q_WIRE_KW_LAMBDA_CAP];
-    if (q_wire_keyword_lambda(x, kw, sizeof kw)) return 100;
-    if (x->type == RAY_UNARY) return 101;
-    if (x->type == RAY_VARY) {
-        q_valence_t val = Q_DYADIC;
-        return q_registry_kdb_op_of(x, &val) >= 0 && val == Q_MONADIC ? 101 : 102;
-    }
-    if (x->type == RAY_BINARY) return 102;
+    uint8_t kt = q_eval_apply_facts(x).ktype;
+    if (kt) return (int8_t)kt;
     if (q_provider_carrier_is(x))
         return 98;                             /* a bound provider pointer IS a table (its flip is the 99h pair) */
     return x->type;
