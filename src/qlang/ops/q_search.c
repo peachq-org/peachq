@@ -24,7 +24,7 @@
 #include "qlang/ops/q_dollar.h" /* q_dollar_cast — bin's int side widens to long */
 #include "qlang/ops/q_bang.h"   /* q_bang — a dict left of `in` rebuilt through the `!` home */
 #include "qlang/ops/q_table.h"  /* q_table_is_cell — the per-column rank rule a record probe is read under */
-#include "lang/internal.h" /* atom_eq, ray_sorted_bound, ray_find_fn, ray_at_fn */
+#include "lang/internal.h" /* atom_eq, ray_sorted_bound, ray_find_fn, ray_in_fn, ray_at_fn */
 #include "ops/idxop.h"     /* ray_index_item_row — Find through a general list's index */
 #include "mem/heap.h"      /* RAY_ATTR_HAS_NULLS — ? find miss remap */
 #include <stdint.h>
@@ -86,10 +86,11 @@ static int seq_has_item(ray_t* y, ray_t* v) {
 }
 
 /* "Find is implicit in in" (ref/find.md:118): the flag is `(y?x) < count y`, so in inherits Find's type law, enum
- * meeting and attribute indexes.  Two symbol vectors, y unattributed, are the base membership kernel's: a symbol is
- * its id, so it answers each item without Find's positions (an empty x it would answer `()`). */
+ * meeting and attribute indexes.  A non-empty x and a y, both typed vectors and neither STR, are the base membership
+ * kernel's: Find's own lookup flags each item, with no `y?x` to build and compare (an empty x it would answer `()`). */
 static ray_t* in_find(ray_t* x, ray_t* y) {
-    if (x->type == RAY_SYM && y->type == RAY_SYM && !q_attr_letter(y) && q_count(x) > 0) return ray_in_fn(x, y);
+    if (ray_is_vec(x) && ray_is_vec(y) && x->type != RAY_STR && y->type != RAY_STR && q_count(x) > 0)
+        return ray_in_fn(x, y);
     ray_t* i = q_search_find(y, x);
     if (!i || RAY_IS_ERR(i)) return i ? i : q_err(QE_TYPE);
     ray_t* n = ray_i64(q_count(y));

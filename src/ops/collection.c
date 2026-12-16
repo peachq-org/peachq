@@ -1341,13 +1341,13 @@ static bool sorted_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
     if (!use_sorted_lookup(col) || col->type != keys->type || (keys->attrs & RAY_ATTR_HAS_NULLS))
         return false;
 
-    /* Float append can retain the marker across a tolerant inversion. Keep
-     * large exact Find batches on their existing hash path for these types. */
+    /* Float append can retain the marker across a tolerant inversion (Dkwqvn). Keep
+     * large exact batches, Find's or membership's, on the hash for these types. */
     bool floats = col->type == RAY_F32 || col->type == RAY_F64 || col->type == RAY_DATETIME;
-    if (result->type == RAY_I64 && keys->len > FIND_SCAN_NEEDLES && floats) return false;
+    if (keys->len > FIND_SCAN_NEEDLES && floats) return false;
 
-    /* Find's 256-entry table answers a one-byte lane in one pass: nothing beats it */
-    bool table = result->type == RAY_I64 && (col->type == RAY_BOOL || ray_is_bytelike(col->type));
+    /* probe_vec's 256-entry table answers a one-byte lane in one pass */
+    bool table = col->type == RAY_BOOL || ray_is_bytelike(col->type);
     if (!floats && !table && col->len >= 64 && keys->len >= 1024 &&
         (keys->len <= col->len / SORTED_BATCH_SHARE || ray_attr_is_sorted(keys) ||
          (sorted_bounds_run(col, keys, 0, 0, 0, 0, NULL) && ray_attr_verify_ascending(keys))) &&
@@ -1434,6 +1434,126 @@ static ray_t* scan_probe_vec(ray_t* col, ray_t* keys, ray_t* result) {
     return result;
 }
 
+/* An integer lane whose values span few slots answers each needle with one load from a table indexed by value - min,
+ * slot 0 the null sentinel's (dense_key_span), so a value one below the least misses rather than reading it: first
+ * rows for Find, a byte each for membership.  Measured against the hash under 10M needles, membership's table wins 8x
+ * at a 4M span and Find's 3x; the fill costs the hash's whole run once the span passes 8 to 16 times the items and
+ * needles together. */
+#define DIRECT_SPAN (1 << 22)
+#define DIRECT_SHARE 8
+#define DIRECT_LANE(T, NUL)                                                                                 \
+    do {                                                                                                    \
+        const T* xd = ray_data(vec);                                                                        \
+        const T* yd = ray_data(val);                                                                        \
+        for (int64_t j = n - 1; j >= 0; j--) {                                                              \
+            uint64_t k = xd[j] == NUL ? 0 : (uint64_t)(int64_t)xd[j] - lo;                                  \
+            if (first) first[k] = j;                                                                        \
+            else has[k] = 1;                                                                                \
+        }                                                                                                   \
+        for (int64_t i = 0; i < m; i++) {                                                                   \
+            uint64_t d = (uint64_t)(int64_t)yd[i] - lo;                                                     \
+            uint64_t k = yd[i] == NUL ? 0 : d - 1 < span - 1 ? d : span;                                    \
+            if (first) missing |= (positions[i] = first[k]) < 0;                                            \
+            else members[i] = has[k];                                                                       \
+        }                                                                                                   \
+    } while (0)
+static bool direct_probe_vec(ray_t* vec, ray_t* val, ray_t* result) {
+    int64_t n = vec->len, m = val->len, mn, range;
+    uint8_t w = col_esz(vec);
+    if (n == 0 || w < 2 || val->type != vec->type || vec->type == RAY_SYM ||
+        !dense_key_span(vec, n, true, DIRECT_SPAN, &mn, &range) || range > DIRECT_SHARE * (n + m))
+        return false;
+    int64_t* positions = result->type == RAY_I64 ? ray_data(result) : NULL;
+    bool* members = positions ? NULL : ray_data(result);
+    ray_t* hdr = NULL;
+    int64_t* first = positions ? (int64_t*)scratch_alloc(&hdr, (size_t)(range + 1) * sizeof *first) : NULL;
+    uint8_t* has = positions ? NULL : (uint8_t*)scratch_calloc(&hdr, (size_t)range + 1);
+    if (!first && !has) return false;
+    for (int64_t k = 0; first && k <= range; k++) first[k] = NULL_I64;
+    uint64_t lo = (uint64_t)mn, span = (uint64_t)range;
+    bool missing = false;
+    if (w == 2) DIRECT_LANE(int16_t, NULL_I16);
+    else if (w == 4) DIRECT_LANE(int32_t, NULL_I32);
+    else DIRECT_LANE(int64_t, NULL_I64);
+#undef DIRECT_LANE
+    if (missing) result->attrs |= RAY_ATTR_HAS_NULLS;
+    scratch_free(hdr);
+    return true;
+}
+
+/* Find's positions (an I64 result) or membership's mask (a BOOL one) for two typed vectors, one lookup for both: a
+ * few same-type needles scan (O(n·m), m small), the rest read a first-row table (sym, byte, a narrow integer span) or
+ * hash (O(n+m)).  Consumes result; returns it or an owned error. */
+static ray_t* probe_vec(ray_t* vec, ray_t* val, ray_t* result) {
+    int64_t vlen = val->len;
+    int64_t* out = result->type == RAY_I64 ? (int64_t*)ray_data(result) : NULL;
+    bool* members = out ? NULL : (bool*)ray_data(result);
+    if (vlen == 0) return result;                /* no needles: nothing to index the domain for */
+    /* The first-row table reads each item and each needle once, so past a share of the list in needles
+     * no index beats it: a g# sym list of 1M crosses near n/9 (100k needles 1.1 ms each way). */
+    bool sym = val->type == RAY_SYM && vec->type == RAY_SYM;
+    bool dense_first = sym && vlen > vec->len / SYM_DENSE_SHARE;
+    if (dense_first && (out ? sym_find_dense(vec, val, result) : sym_in_dense(val, vec, members))) return result;
+    if (attr_probe_vec(vec, val, result)) return result;
+    if (val->type == vec->type && vlen <= FIND_SCAN_NEEDLES) {
+        /* Hash setup is cheap in small domains. For larger ones,
+         * the crossover depends heavily on first-hit position. */
+        int scan_limit = vec->len <= 64 ? 16 : vec->len <= 256 ? 32 : FIND_SCAN_NEEDLES;
+        if (vlen <= scan_limit || vec->type == RAY_BOOL || ray_is_bytelike(vec->type) ||
+            !plain_probe_pair(vec, val))
+            return scan_probe_vec(vec, val, result);
+    }
+    if (sym && !dense_first && (out ? sym_find_dense(vec, val, result) : sym_in_dense(val, vec, members)))
+        return result;
+    if (val->type == vec->type && (vec->type == RAY_BOOL || ray_is_bytelike(vec->type)) &&
+        !((vec->attrs | val->attrs) & RAY_ATTR_HAS_NULLS)) {
+        int64_t first[256];
+        bool any_null = false;
+        for (int b = 0; b < 256; b++) first[b] = NULL_I64;
+        const uint8_t* xd = ray_data(vec);
+        const uint8_t* yd = ray_data(val);
+        for (int64_t j = ray_len(vec) - 1; j >= 0; j--) first[xd[j]] = j;
+        if (members) for (int64_t i = 0; i < vlen; i++) members[i] = first[yd[i]] >= 0;
+        else for (int64_t i = 0; i < vlen; i++) any_null |= (out[i] = first[yd[i]]) == NULL_I64;
+        if (any_null) result->attrs |= RAY_ATTR_HAS_NULLS;
+        return result;
+    }
+    bool few = vlen * FIND_FEW_SHARE <= vec->len && hs_pair_lane(val, vec) != HS_ROW;
+    if (!few && direct_probe_vec(vec, val, result)) return result;
+    /* Hash fast path: both sides typed vecs — O(n+m).  Membership asks the few-needle pass for rows too. */
+    ray_t* rhdr = NULL;
+    int64_t* rows = out ? out : few ? (int64_t*)scratch_alloc(&rhdr, (size_t)vlen * sizeof *rows) : NULL;
+    if (few && !rows) few = false;
+    hashset_t hs;
+    ray_t* err = hashset_build(&hs, few ? val : vec, few ? vec : val, few || (out && val == vec) ? rows : NULL);
+    if (err) {
+        scratch_free(rhdr);
+        ray_release(result);
+        return err;
+    }
+    if (few) hashset_first_rows(&hs, vec, rows);
+    else if (out && val != vec) hashset_find(&hs, val, 0, vlen, out);
+    else if (!out) {
+        int64_t batch[HS_BATCH];
+        for (int64_t i = 0; i < vlen; i += HS_BATCH) {
+            int64_t c = vlen - i < HS_BATCH ? vlen - i : HS_BATCH;
+            hashset_find(&hs, val, i, i + c, batch);
+            for (int64_t b = 0; b < c; b++) members[i + b] = batch[b] != HS_EMPTY;
+        }
+    }
+    ray_release(hs.block);
+    bool any_null = false;
+    if (out) {
+        for (int64_t i = 0; i < vlen; i++)
+            if (out[i] == HS_EMPTY) { out[i] = NULL_I64; any_null = true; }
+    } else if (few) {
+        for (int64_t i = 0; i < vlen; i++) members[i] = rows[i] != HS_EMPTY;
+    }
+    scratch_free(rhdr);
+    if (any_null) result->attrs |= RAY_ATTR_HAS_NULLS;
+    return result;
+}
+
 /* (in val vec) — check membership */
 ray_t* ray_in_fn(ray_t* val, ray_t* vec) {
     if (ray_is_lazy(val)) val = ray_lazy_materialize(val);
@@ -1486,49 +1606,12 @@ ray_t* ray_in_fn(ray_t* val, ray_t* vec) {
             /* Empty collection → return empty list */
             return ray_list_new(0);
         }
-        /* Hash-based fast path: both sides are typed vecs of compatible
-         * shape and the result is a row-aligned bool vec.  Build a
-         * hashset over `vec` once, probe per element of `val`.  Was
-         * O(len(val)×len(vec)); now O(len(val)+len(vec)). */
+        /* two typed vecs: Find's lookup, answering a row-aligned bool vec */
         if (ray_is_vec(val) && ray_is_vec(vec)) {
             ray_t* result = ray_vec_new(RAY_BOOL, vlen);
             if (RAY_IS_ERR(result)) return result;
             result->len = vlen;
-            bool* out = (bool*)ray_data(result);
-            if (attr_probe_vec(vec, val, result)) return result;
-            /* Membership used to build a hash for every batch. Choose scans
-             * only well inside the measured Find crossover. */
-            int in_scan_limit = vec->len <= 64 ? 4 : 8;
-            if (vlen <= in_scan_limit && plain_probe_pair(vec, val))
-                return scan_probe_vec(vec, val, result);
-            /* Preserve the scalar index's widening rules for mixed probes. */
-            if (val->type != vec->type && !(val->attrs & RAY_ATTR_HAS_NULLS) && ray_index_has(vec)) {
-                int64_t i = 0;
-                for (; i < vlen; i++) {
-                    int alloc = 0;
-                    ray_t* e = collection_elem(val, i, &alloc);
-                    int r = attr_contains(vec, e);
-                    if (alloc) ray_release(e);
-                    if (r < 0) break;
-                    out[i] = r != 0;
-                }
-                if (i == vlen) return result;
-            }
-            if (val->type == RAY_SYM && vec->type == RAY_SYM && sym_in_dense(val, vec, out)) return result;
-            hashset_t hs;
-            ray_t* err = hashset_build(&hs, vec, val, NULL);
-            if (err) {
-                ray_release(result);
-                return err;
-            }
-            int64_t rows[HS_BATCH];
-            for (int64_t i = 0; i < vlen; i += HS_BATCH) {
-                int64_t n = vlen - i < HS_BATCH ? vlen - i : HS_BATCH;
-                hashset_find(&hs, val, i, i + n, rows);
-                for (int64_t b = 0; b < n; b++) out[i + b] = rows[b] != HS_EMPTY;
-            }
-            ray_release(hs.block);
-            return result;
+            return probe_vec(vec, val, result);
         }
         /* Probe first element to check if result is scalar or vector */
         int alloc0 = 0;
@@ -2680,69 +2763,25 @@ ray_t* ray_find_fn(ray_t* vec, ray_t* val) {
         }
         return ray_typed_null(-RAY_I64);
     }
-    /* Vector val: (find vec [v1 v2]) → dense I64 [idx1 idx2] — a few same-type needles scan (O(n·m), m small),
-     * the rest read a first-row table (sym, byte) or hash (O(n+m)). */
+    /* Vector val: (find vec [v1 v2]) → dense I64 [idx1 idx2]; two typed vectors share membership's lookup */
     if (is_collection(val) && !ray_is_atom(val)) {
         int64_t vlen = ray_len(val);
         ray_t* result = ray_vec_new(RAY_I64, vlen);
         if (RAY_IS_ERR(result)) return result;
         result->len = vlen;
+        if (ray_is_vec(val) && ray_is_vec(vec)) return probe_vec(vec, val, result);
+        /* Fallback (LIST/mixed): per-element scalar find into the dense buffer. */
         int64_t* out = (int64_t*)ray_data(result);
         bool any_null = false;
-
-        if (vlen == 0) return result;                /* no needles: nothing to index the domain for */
-        if (ray_is_vec(val) && ray_is_vec(vec)) {
-            /* The first-row table reads each item and each needle once, so past a share of the list in needles
-             * no index beats it: a g# sym list of 1M crosses near n/9 (100k needles 1.1 ms each way). */
-            bool sym = val->type == RAY_SYM && vec->type == RAY_SYM;
-            bool dense_first = sym && vlen > vec->len / SYM_DENSE_SHARE;
-            if (dense_first && sym_find_dense(vec, val, result)) return result;
-            if (attr_probe_vec(vec, val, result)) return result;
-            if (val->type == vec->type && vlen <= FIND_SCAN_NEEDLES) {
-                /* Hash setup is cheap in small domains. For larger ones,
-                 * the crossover depends heavily on first-hit position. */
-                int scan_limit = vec->len <= 64 ? 16 : vec->len <= 256 ? 32 : FIND_SCAN_NEEDLES;
-                if (vlen <= scan_limit || vec->type == RAY_BOOL || ray_is_bytelike(vec->type) ||
-                    !plain_probe_pair(vec, val))
-                    return scan_probe_vec(vec, val, result);
-            }
-            if (sym && !dense_first && sym_find_dense(vec, val, result)) return result;
-            if (val->type == vec->type && (vec->type == RAY_BOOL || ray_is_bytelike(vec->type)) &&
-                !((vec->attrs | val->attrs) & RAY_ATTR_HAS_NULLS)) {
-                int64_t first[256];
-                for (int b = 0; b < 256; b++) first[b] = NULL_I64;
-                const uint8_t* xd = ray_data(vec);
-                const uint8_t* yd = ray_data(val);
-                for (int64_t j = ray_len(vec) - 1; j >= 0; j--) first[xd[j]] = j;
-                for (int64_t i = 0; i < vlen; i++) any_null |= (out[i] = first[yd[i]]) == NULL_I64;
-                if (any_null) result->attrs |= RAY_ATTR_HAS_NULLS;
-                return result;
-            }
-            /* Hash fast path: both sides typed vecs — O(n+m), mirrors ray_in_fn. */
-            hashset_t hs;
-            bool few = vlen * FIND_FEW_SHARE <= vec->len && hs_pair_lane(val, vec) != HS_ROW;
-            ray_t* err = hashset_build(&hs, few ? val : vec, few ? vec : val, few || val == vec ? out : NULL);
-            if (err) {
-                ray_release(result);
-                return err;
-            }
-            if (few) hashset_first_rows(&hs, vec, out);
-            else if (val != vec) hashset_find(&hs, val, 0, vlen, out);
-            ray_release(hs.block);
-            for (int64_t i = 0; i < vlen; i++)
-                if (out[i] == HS_EMPTY) { out[i] = NULL_I64; any_null = true; }
-        } else {
-            /* Fallback (LIST/mixed): per-element scalar find into the dense buffer. */
-            for (int64_t j = 0; j < vlen; j++) {
-                int alloc = 0;
-                ray_t* ve = collection_elem(val, j, &alloc);
-                ray_t* one = ray_find_fn(vec, ve);   /* scalar → i64 atom or 0Nl */
-                if (alloc) ray_release(ve);
-                if (RAY_IS_ERR(one)) { ray_release(result); return one; }
-                if (RAY_ATOM_IS_NULL(one)) { out[j] = NULL_I64; any_null = true; }
-                else out[j] = one->i64;
-                ray_release(one);
-            }
+        for (int64_t j = 0; j < vlen; j++) {
+            int alloc = 0;
+            ray_t* ve = collection_elem(val, j, &alloc);
+            ray_t* one = ray_find_fn(vec, ve);   /* scalar → i64 atom or 0Nl */
+            if (alloc) ray_release(ve);
+            if (RAY_IS_ERR(one)) { ray_release(result); return one; }
+            if (RAY_ATOM_IS_NULL(one)) { out[j] = NULL_I64; any_null = true; }
+            else out[j] = one->i64;
+            ray_release(one);
         }
         if (any_null) result->attrs |= RAY_ATTR_HAS_NULLS;
         return result;

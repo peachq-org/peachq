@@ -92,8 +92,8 @@ bool agg_v2_can_handle(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
  * the count of values from there to its greatest.  With `nul` the width's null
  * sentinel (its minimum) stays out of the least value and takes the offset
  * below it, so *mn is one lower and *range one more.  False when the range
- * reaches DENSE_MAX_SLOTS, which also keeps the subtraction inside int64. */
-static bool dense_key_span(ray_t* kc, int64_t nrows, bool nul, int64_t* mn_out, int64_t* range) {
+ * reaches cap, which also keeps the subtraction inside int64. */
+bool dense_key_span(ray_t* kc, int64_t nrows, bool nul, uint64_t cap, int64_t* mn_out, int64_t* range) {
     const void* data = ray_data(kc);
     int64_t mn, mx;
     #define DENSE_MINMAX(T, NUL)                                              \
@@ -127,7 +127,7 @@ static bool dense_key_span(ray_t* kc, int64_t nrows, bool nul, int64_t* mn_out, 
     }
     #undef DENSE_MINMAX
     if (mx < mn) mn = mx = 0;        /* every row null */
-    if ((uint64_t)mx - (uint64_t)mn >= DENSE_MAX_SLOTS) return false;
+    if ((uint64_t)mx - (uint64_t)mn >= cap) return false;
     *mn_out = mn - nul;
     *range  = mx - mn + 1 + nul;
     return true;
@@ -184,7 +184,7 @@ bool agg_dense_plan(ray_t** key_cols, uint8_t n_keys,
             }
         }
 
-        if (!dense_key_span(kc, nrows, false, &out->mins[k], &out->ranges[k])) return false;
+        if (!dense_key_span(kc, nrows, false, DENSE_MAX_SLOTS, &out->mins[k], &out->ranges[k])) return false;
     }
 
     /* Composite packing; bail if a range is non-positive or the product would
@@ -2910,7 +2910,7 @@ static int agg_group_keys_staged(ray_t** key_cols, uint8_t n_keys, int64_t nrows
             }
             default: return 0;
         }
-        if (!dense_key_span(kc, nrows, nul[k], &mins[k], &ranges[k]) || ranges[k] > budget) return 0;
+        if (!dense_key_span(kc, nrows, nul[k], DENSE_MAX_SLOTS, &mins[k], &ranges[k]) || ranges[k] > budget) return 0;
     }
     int32_t* slot2gid = ray_alloc_raw((size_t)budget * sizeof(int32_t));
     out->gids      = ray_alloc_raw((size_t)nrows * sizeof(uint32_t));
@@ -2922,7 +2922,7 @@ static int agg_group_keys_staged(ray_t** key_cols, uint8_t n_keys, int64_t nrows
     int64_t ngroups = 1, n_slots = 1;
     for (uint8_t k = 0; k < n_keys; k++) {
         if (n_slots > budget / ranges[k] && unscanned[k] &&
-            !dense_key_span(key_cols[k], nrows, false, &mins[k], &ranges[k])) goto fail;
+            !dense_key_span(key_cols[k], nrows, false, DENSE_MAX_SLOTS, &mins[k], &ranges[k])) goto fail;
         int64_t fit = budget / ranges[k];
         if (n_slots > fit) {
             /* a prefix with too many groups for this key stops the renumbering at once: the caller hashes */

@@ -808,6 +808,9 @@ void partitioned_gather(ray_pool_t* pool, const int64_t* idx, int64_t n,
                         int64_t src_rows, char** srcs, char** dsts,
                         const uint8_t* esz, int64_t ncols);
 
+/* ── agg_engine.c ── */
+bool dense_key_span(ray_t* kc, int64_t nrows, bool nul, uint64_t cap, int64_t* mn_out, int64_t* range);
+
 /* ── filter.c ── */
 ray_t* exec_filter(ray_graph_t* g, ray_op_t* op, ray_t* input, ray_t* pred);
 ray_t* exec_filter_head(ray_t* input, ray_t* pred, int64_t limit);
