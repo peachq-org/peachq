@@ -7,13 +7,13 @@
  * The CONTRACT a driver owes: bracket each script, classify every physical
  * line, and end each statement — one comment run documents at most one name.
  *
- * register_file means "begin this file" and is UPSERT-ONLY on the q side (the
- * store mirrors the session — `\l` never removes): called at EVERY script
- * begin with an empty header (a pure no-op there), then again with the real
- * header if the leading run resolves to one.  INVARIANT: the leading comment
+ * register_file is UPSERT-ONLY on the q side (the store mirrors the session —
+ * `\l` never removes): called once a file's leading run resolves to a header,
+ * never for a script without one (unread records cost memory until the first
+ * help read, so a no-op record is never queued).  INVARIANT: the leading comment
  * run always resolves BEFORE the first definition registers — on a break
  * (blank line -> file header) or on code (-> it documents that definition,
- * and no second register_file call happens). */
+ * and no register_file call happens). */
 #ifndef PEACHQ_Q_COMMENT_H
 #define PEACHQ_Q_COMMENT_H
 
@@ -21,7 +21,7 @@
 #include <stddef.h>
 #include "qlang/q_ctx.h"   /* q_ctx_stmt_fn — q_comment_dry's statement callback */
 
-/* On over q_runtime_create's core list: nothing is armed, queued or fired. */
+/* On over q_runtime_create's core list: nothing is armed or queued. */
 void q_comment_boot(int on);
 
 /* One script's capture state; a nested load saves and restores it, the run
@@ -54,10 +54,15 @@ void q_comment_on_global_set(int64_t sym, ray_t* val);
  * 0 (line untouched) when no script is loading. */
 int64_t q_comment_origin(int64_t* line);
 
-/* End of statement: hand any claimed record to its hook (unbound = no-op).
- * MUST be called between statements, never mid-eval, and before the console
- * drain so the hook's own output leaves with the statement. */
+/* End of statement: an armed header no binding claimed is dropped.  Claimed
+ * records wait, in load order, for the first help read. */
 void q_comment_stmt_end(void);
+
+/* `.help.c.loaddb`'s first act: hand every waiting record to its hook (unbound =
+ * dropped) and release it.  A no-op while one drain is firing, and wherever a
+ * global write is refused (blocked mode, a secondary thread): those records wait. */
+void q_comment_drain(void);
+void q_comment_reset(void);
 
 /* The law without the load, for `.pq.outline`: src is walked as `\l` walks it and each statement reaches fn, never run;
  * no hook fires and the store is untouched.  Inside fn, q_comment_dry_claim stands for a global write: the first call

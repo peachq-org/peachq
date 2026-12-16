@@ -193,8 +193,6 @@ static int ctx_line_run(const char* s, size_t n, FILE* out, FILE* err,
     if (ray_is_lazy(r))
         r = ray_lazy_materialize(r);
 
-    /* THE doc-capture fire point: a header claimed during this statement's eval
-     * reaches its `.help` hook here — after the eval, never mid-eval. */
     q_comment_stmt_end();
 
     /* a Ctrl-C that landed during eval means "stop" even when a non-polling C kernel absorbed it and the eval

@@ -27,7 +27,7 @@
 #include "qlang/q_console.h"  /* q_console_help_register */
 #include "qlang/base/q_classic.h"
 #include "qlang/q_ctx.h"      /* q_ctx_run_src (the bootstrap loader) */
-#include "qlang/q_comment.h"  /* q_comment_boot — doc capture is inert over the core list */
+#include "qlang/q_comment.h"  /* q_comment_boot / _reset — capture inert over the core list; unread records */
 #include "qlang/eval/q_view.h" /* q_view_reset — per-runtime view state */
 #include "qlang/eval/q_eval.h" /* q_eval_apply_registry_ready */
 #include "qlang/q_ops.h"      /* q_ops_seed_syms — the fixed symbols */
@@ -112,6 +112,7 @@ ray_runtime_t* q_runtime_create(int argc, char** argv) {
 
 void q_runtime_destroy(ray_runtime_t* rt) {
     q_pq_reset();              /* the help-db bundle reloads into the next runtime */
+    q_comment_reset();         /* unread doc records hold this runtime's syms */
     q_duckdb_reset();          /* close DuckDB handles/dbs (suite isolation) */
     q_re2_reset();             /* no compiled pattern outlives its runtime */
     q_dbg_reset();             /* drop snapshot-retained lambdas before the env */

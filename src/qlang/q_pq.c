@@ -17,6 +17,7 @@
 #include "qlang/base/q_err.h"  /* q_err_name — the unknown-set 'name */
 #include "qlang/ops/q_sys.h"   /* q_sys_load / _load_find — the `\l` loader and its search */
 #include "qlang/q_ctx.h"       /* q_ctx_run_src / _named_src / _run_abort — THE script seam */
+#include "qlang/q_comment.h"   /* q_comment_drain — the doc records a load left, fired at the first read */
 #include "qlang/q_prim.h"      /* q_str_subject_bytes — the set name, a symbol or a string */
 #include "qlang/io/q_duckdb.h" /* q_duckdb_register — the .duckdb.c.* natives */
 #include "qlang/io/q_conn.h"   /* q_conn_pq_register — the .pq.c.conns native */
@@ -68,7 +69,7 @@ static void pq_bind(const char* nm, ray_unary_fn fn) {
 /* The builtin help DATA, split from the always-on machinery (src/qlang/help.q).
  * FIRST HELP ACCESS is the only thing that brings it in (owner 2026-09-03): not
  * bare boot, and NOT `\l pq` — every reader door calls `.help.c.loaddb`, and the
- * once-per-runtime flag makes every call after the first free.  A FAILED load is
+ * once-per-runtime flag loads it once (the drain runs every call).  A FAILED load is
  * not a load — it stays retryable, because caching an abort would starve help for
  * the life of the runtime; RUNNING is its own state so a re-entrant call (which
  * the generated block cannot make today) can never recurse. */
@@ -77,6 +78,7 @@ static int g_helpdb_state, g_pq_state;
 
 static ray_t* pq_helpdb_fn(ray_t* x) {
     (void)x;
+    q_comment_drain();   /* the user's docs land first: the db never overwrites a captured name (.help.i.r) */
     if (g_helpdb_state == LOAD_COLD) {
         g_helpdb_state = LOAD_RUNNING;
         ray_t* e = pq_run(PEACHQ_HELPDB_BOOTSTRAP);

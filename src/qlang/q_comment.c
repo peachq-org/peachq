@@ -5,8 +5,9 @@
 
 #include "qlang/q_count.h"
 #include "qlang/q_comment.h"
-#include "qlang/q_env.h"        /* q_env_get / _ctx / _fullname / _frame_depth */
+#include "qlang/q_env.h"        /* q_env_get / _ctx / _fullname / _frame_depth / _secondary */
 #include "qlang/eval/q_eval.h"  /* q_eval_apply_call_sym — the by-name apply seam */
+#include "lang/eval.h"          /* ray_eval_get_blocked — a refused write would drop a drained record */
 #include <string.h>
 
 #define COMMENT_ACC_MAX 4096
@@ -15,7 +16,7 @@ static char    g_acc[COMMENT_ACC_MAX];   /* the comment run being read */
 static size_t  g_alen;
 static ray_t*  g_pending;            /* armed header (owned): the next definition claims it */
 static int32_t g_pending_depth;      /* the frame depth the statement itself binds at */
-static ray_t*  g_claimed;            /* hook records awaiting the fire point (owned) */
+static ray_t*  g_claimed;            /* hook records awaiting the first help read, in load order (owned) */
 static int64_t g_file;
 static int64_t g_stmt_line;          /* THE one line capture: the statement being
                                       * evaluated names the doc-store row, the
@@ -55,8 +56,7 @@ static void comment_claim(int64_t fullname, int64_t ns, ray_t* header, int64_t l
 }
 
 /* A `.help.register_file[file;ns;header]` record — the leading comment run of
- * a file documents the FILE, not a value; the empty header is the script-begin
- * "begin this file" call, a no-op in the upsert-only q store. */
+ * a file documents the FILE, not a value. */
 static void comment_claim_file(const char* hdr, size_t n) {
     int64_t ctx = q_env_ctx();
     ray_t* parts[3] = { ray_sym(g_file),
@@ -83,14 +83,10 @@ q_comment_script_t q_comment_script_begin(int64_t file_sym) {
     g_seen_code = 0;
     g_file_run = 0;
     g_file_run_done = 0;
-    /* Begin-file, unconditionally: the C protocol announces every script to
-     * the hook (fired at the next statement end; dropped there if unbound). */
-    comment_claim_file("", 0);
     return saved;
 }
 
 void q_comment_script_end(q_comment_script_t saved) {
-    q_comment_stmt_end();          /* a file of comments alone still records itself */
     g_alen = 0;
     comment_drop_pending();
     g_file = saved.file;
@@ -186,9 +182,10 @@ void q_comment_on_global_set(int64_t sym, ray_t* val) {
     ray_release(hdr);
 }
 
-void q_comment_stmt_end(void) {
-    comment_drop_pending();
-    if (!g_claimed || g_firing) return;
+void q_comment_stmt_end(void) { comment_drop_pending(); }
+
+void q_comment_drain(void) {
+    if (!g_claimed || g_firing || ray_eval_get_blocked() || q_env_secondary()) return;
     ray_t* recs = g_claimed;
     g_claimed = NULL;
     g_firing = 1;
@@ -201,12 +198,17 @@ void q_comment_stmt_end(void) {
         if (!q_env_get(hook)) continue;
         ray_t* res = q_eval_apply_call_sym(hook, (ray_t**)ray_data(r),
                                            q_count(r));
-        /* A doc-store failure is never a load failure: the record is
-         * dropped and the script carries on. */
+        /* A doc-store failure is never a read failure: the record is
+         * dropped and the read carries on. */
         if (res) { if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res); }
     }
     g_firing = 0;
     ray_release(recs);
+}
+
+void q_comment_reset(void) {
+    ray_release(g_claimed);
+    g_claimed = NULL;
 }
 
 ray_t* q_comment_dry_claim(void) {
@@ -215,12 +217,10 @@ ray_t* q_comment_dry_claim(void) {
     return hdr;
 }
 
-/* Firing is held for the walk, so the file records it queues stay in hand; an enclosing statement's are set aside. */
+/* The load's records still awaiting a read are set aside, so the walk's own are the only ones in hand. */
 int q_comment_dry(const char* src, size_t n, q_ctx_stmt_fn fn, void* u, ray_t** header) {
     ray_t* outer = g_claimed;
-    int firing = g_firing;
     g_claimed = NULL;
-    g_firing = 1;
     int rc = q_ctx_file_statements(src, n, fn, u);
     *header = NULL;
     for (int64_t i = 0; g_claimed && i < q_count(g_claimed); i++) {
@@ -230,6 +230,5 @@ int q_comment_dry(const char* src, size_t n, q_ctx_stmt_fn fn, void* u, ray_t** 
     if (*header) ray_retain(*header);
     if (g_claimed) ray_release(g_claimed);
     g_claimed = outer;
-    g_firing = firing;
     return rc;
 }

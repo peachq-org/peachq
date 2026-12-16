@@ -1,12 +1,16 @@
 / help.q - the .help doc store: every doc comment the engine saw, queryable.
 / PURE q by owner ruling - no C implements the STORE; C only classifies comment
-/ runs, calls the two hooks, and delivers the deferred builtin bundle behind the
-/ .help.c.loaddb native.  Re-pointing any of them is NOT a supported contract.
-/ Schema after qstudio's man.q.  Headers are parsed ON INGEST - only the
-/ structured rows are stored, so a changed parse rule means "reload the file".
+/ runs, holds their raw records, calls the two hooks, and delivers the deferred
+/ builtin bundle behind the .help.c.loaddb native.  Re-pointing any of them is
+/ NOT a supported contract.  Schema after qstudio's man.q.
+/ CAPTURE RECORDS AT LOAD, THE STORE IS BUILT AT FIRST READ: a load only keeps
+/ each documented definition's raw record; .help.c.loaddb fires the hooks over
+/ every waiting record, in load order, before it answers - so a load pays no q
+/ work for docs.  Headers are parsed then - only the structured rows are
+/ stored, so a changed parse rule means "reload the file".
 / ALWAYS-ON: the core bootstrap loads this file (q_runtime.c), last of the
 / ordered list, so the hooks are bound before the first file a user loads -
-/ capture is a listener, and a late listener has already missed its events.
+/ an unbound hook at load time records nothing.
 / The bootstrap itself is NOT listened to: q_comment.c is inert over the core
 / list, so nothing in this file (or q.q/.h/.j) is captured and the store is
 / EMPTY after boot - this file's own public names are hand-written rows in
@@ -16,7 +20,7 @@
 / calls .help.c.loaddb (get/text/find/i.index/show/full); .help.oneline does
 / NOT, because it fires on every line typed and must never pull in a load as
 / a side effect of typing.  So the REPL hint for a builtin is dark until the
-/ session's first real lookup, and live after it.
+/ session's first real lookup, and a doc a load recorded until the next one.
 / THE C CONTRACT - renaming one of these five BREAKS C:
 /   .help.show / .help.full                q_sys.c      `\?topic` / `\??topic`
 /   .help.oneline                          q_repl.c     prompt hint, every line
@@ -77,11 +81,10 @@
 .help.i.args:{[fullname;header] r:.help.i.parse header;$[count r;((count r)#fullname;r[;0];r[;1];r[;2]);(`$();`$();`$();())]}
 .help.i.filetags:{[file;header] r:.help.i.parse header;$[count r;((count r)#file;r[;0];r[;3]);(`$();`$();())]}
 
-/ begin this file - UPSERT-ONLY: the store mirrors the SESSION, and `\l` never
+/ one file's header - UPSERT-ONLY: the store mirrors the SESSION, and `\l` never
 / removes a definition, so `file` is provenance, never a key to clear over
 / (definition rows replace per-fullname in register_definition).  This call
-/ replaces only what it re-inserts itself; with an empty header (every script
-/ begin) it is a pure no-op.
+/ replaces only what it re-inserts itself; an empty header is a no-op.
 .help.register_file:{[file;ns;header]
   if[count header;
     fl:file;
