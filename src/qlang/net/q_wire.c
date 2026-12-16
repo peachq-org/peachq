@@ -152,7 +152,7 @@ static int w_charvec(q_wire_wbuf_t* b, const char* s, int64_t n, uint8_t attrs) 
     return w_raw(b, s, (size_t)n);
 }
 
-/* ray_arena_str stores the trailing NUL for both short and long symbols,
+/* ray_arena_str_at stores the trailing NUL for both short and long symbols,
  * so one append writes the whole wire spelling. Unknown ids encode as empty. */
 static int w_sym(q_wire_wbuf_t* b, ray_t* s) {
     if (!s || RAY_IS_ERR(s)) return w_u8(b, 0);

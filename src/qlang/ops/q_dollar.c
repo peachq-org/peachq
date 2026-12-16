@@ -660,38 +660,52 @@ ray_t* q_dollar_cast(int8_t tag, ray_t* x) {
     return cast_delegate(tag, x);
 }
 
+#define TOK_SYM_PAR_MIN (32 * RAY_MORSEL_ELEMS)   /* measured at -s 8: twice the serial speed from here */
+typedef struct {
+    ray_t* x;
+    ray_t** cells;
+    int64_t* ids;
+} tok_sym_t;
+
+/* Interning is lock-free, so rows run under core/runner.h with a memo per call; 1 = out of symbol space. */
+static int tok_sym_rows(void* ctx, int64_t start, int64_t end) {
+    const tok_sym_t* t = ctx;
+    ray_sym_batch_t* batch = ray_sym_batch_new((uint64_t)(end - start));
+    int failed = 0;
+    for (int64_t i = start; i < end && !failed; i++) {
+        const char* p;
+        size_t len = 0;
+        if (t->cells) {
+            int64_t k;
+            q_str_text_bytes(t->cells[i], &p, &k);
+            len = (size_t)k;
+        } else p = ray_str_vec_get(t->x, i, &len);
+        if (!p) { p = ""; len = 0; }
+        q_tok_trim(&p, &len);
+        t->ids[i] = ray_sym_batch_intern(batch, p, len);
+        failed = t->ids[i] < 0;
+    }
+    ray_sym_batch_free(batch);
+    return failed;
+}
+
 /* A flat run of strings can fill the symbol vector directly, without boxing
  * and collapsing each ID. Nested lists follow the ordinary Tok recursion. */
 static ray_t* tok_sym_column(ray_t* x) {
     int64_t n = q_count(x);
     if (!n) return NULL;  /* keep the generic empty result */
-    ray_t** cells = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL;
-    for (int64_t i = 0; cells && i < n; i++) {
+    tok_sym_t t = {.x = x, .cells = x->type == RAY_LIST ? (ray_t**)ray_data(x) : NULL};
+    for (int64_t i = 0; t.cells && i < n; i++) {
         const char* s; int64_t k;
-        if (!q_str_text_bytes(cells[i], &s, &k)) return NULL;
+        if (!q_str_text_bytes(t.cells[i], &s, &k)) return NULL;
     }
     ray_t* v = ray_vec_new(RAY_SYM, n);
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
-    int64_t* ids = (int64_t*)ray_data(v);
-    ray_sym_batch_t* batch = ray_sym_batch_new(n);
-    for (int64_t i = 0; i < n; i++) {
-        const char* p;
-        size_t len = 0;
-        if (cells) {
-            int64_t k;
-            q_str_text_bytes(cells[i], &p, &k);
-            len = (size_t)k;
-        } else p = ray_str_vec_get(x, i, &len);
-        if (!p) { p = ""; len = 0; }
-        q_tok_trim(&p, &len);
-        ids[i] = ray_sym_batch_intern(batch, p, len);
-        if (RAY_UNLIKELY(ids[i] < 0)) {
-            ray_sym_batch_free(batch);
-            ray_release(v);
-            return q_err(QE_WSFULL);
-        }
+    t.ids = (int64_t*)ray_data(v);
+    if (ray_run_any(n, ray_pardbg_min(TOK_SYM_PAR_MIN), tok_sym_rows, &t)) {
+        ray_release(v);
+        return q_err(QE_WSFULL);
     }
-    ray_sym_batch_free(batch);
     v->len = n;
     return v;
 }

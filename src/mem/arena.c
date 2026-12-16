@@ -23,180 +23,33 @@
 
 #include "arena.h"
 #include "heap.h"
-#include "sys.h"
 #include <string.h>
 
-/* 32-byte alignment for ray_t */
-#define ARENA_ALIGN 32
-#define ARENA_ALIGN_UP(x) (((x) + ARENA_ALIGN - 1) & ~(size_t)(ARENA_ALIGN - 1))
-
-/* Each chunk is a contiguous block of memory with a bump pointer. */
-typedef struct ray_arena_chunk {
-    struct ray_arena_chunk* next;
-    size_t cap;    /* usable capacity (excluding this header) */
-    size_t used;   /* bytes used so far */
-} ray_arena_chunk_t;
-
-/* Arena header */
-struct ray_arena {
-    ray_arena_chunk_t* chunks;     /* linked list of all chunks (head = current) */
-    size_t            chunk_size; /* default chunk capacity */
-};
-
-/* Chunk data starts at aligned offset after the header */
-static inline char* chunk_data(ray_arena_chunk_t* c) {
-    size_t hdr = ARENA_ALIGN_UP(sizeof(ray_arena_chunk_t));
-    return (char*)c + hdr;
-}
-
-static ray_arena_chunk_t* arena_new_chunk(size_t min_cap) {
-    size_t hdr = ARENA_ALIGN_UP(sizeof(ray_arena_chunk_t));
-    if (min_cap > SIZE_MAX - hdr) return NULL;
-    size_t total = hdr + min_cap;
-    ray_arena_chunk_t* c = (ray_arena_chunk_t*)ray_sys_alloc(total);
-    if (!c) return NULL;
-    c->next = NULL;
-    c->cap = min_cap;
-    c->used = 0;
-    return c;
-}
-
-ray_arena_t* ray_arena_new(size_t chunk_size) {
-    if (chunk_size < 256) chunk_size = 256;
-    chunk_size = ARENA_ALIGN_UP(chunk_size);
-
-    ray_arena_t* a = (ray_arena_t*)ray_sys_alloc(sizeof(ray_arena_t));
-    if (!a) return NULL;
-
-    ray_arena_chunk_t* first = arena_new_chunk(chunk_size);
-    if (!first) {
-        ray_sys_free(a);
-        return NULL;
-    }
-
-    a->chunks = first;
-    a->chunk_size = chunk_size;
-    return a;
-}
-
-ray_t* ray_arena_alloc(ray_arena_t* arena, size_t nbytes) {
-    if (!arena) return NULL;
-    if (nbytes > SIZE_MAX - 32 - (ARENA_ALIGN - 1)) return NULL;
-    size_t block_size = ARENA_ALIGN_UP(32 + nbytes);
-
-    ray_arena_chunk_t* c = arena->chunks;
-
-    if (c->used + block_size > c->cap) {
-        size_t new_cap = arena->chunk_size;
-        if (block_size > new_cap) new_cap = ARENA_ALIGN_UP(block_size);
-
-        ray_arena_chunk_t* nc = arena_new_chunk(new_cap);
-        if (!nc) return NULL;
-
-        nc->next = arena->chunks;
-        arena->chunks = nc;
-        c = nc;
-    }
-
-    char* base = chunk_data(c);
-    ray_t* v = (ray_t*)(base + c->used);
-    c->used += block_size;
-
+static ray_t* arena_header_at(void* at, int8_t type) {
+    ray_t* v = at;
     memset(v, 0, 32);
     v->attrs = RAY_ATTR_ARENA;
     v->rc = 1;
-
+    v->type = type;
     return v;
 }
 
-ray_t* ray_arena_str(ray_arena_t* arena, const char* s, size_t len) {
+ray_t* ray_arena_str_at(void* at, const char* s, size_t len) {
     if (len < 7) {
-        /* SSO: bytes inline in the header (ray_arena_alloc zeroes it and sets
-         * RAY_ATTR_ARENA + rc=1). */
-        ray_t* v = ray_arena_alloc(arena, 0);
-        if (!v) return NULL;
-        v->type = -RAY_STR;
+        ray_t* v = arena_header_at(at, -RAY_STR);
         v->slen = (uint8_t)len;
         if (len > 0) memcpy(v->sdata, s, len);
         v->sdata[len] = '\0';
         return v;
     }
-    /* Long string: fused single allocation for the U8 data vec + the STR atom.
-     * Layout: [U8 ray_t header (32) | data (len+1) | pad to 32 | STR header (32)].
-     * One arena_alloc instead of two.  32-byte arena alignment keeps the atom's
-     * obj pointer low byte out of is_sso()'s 1..7 SSO range. */
-    size_t data_size = len + 1;
-    size_t chars_block = ((32 + data_size) + 31) & ~(size_t)31;  /* align up to 32 */
-    ray_t* chars = ray_arena_alloc(arena, chars_block);
-    if (!chars) return NULL;
-    chars->type = RAY_BYTE_ONLY;
-    chars->len  = (int64_t)len;
+    /* Layout: [U8 ray_t header (32) | data (len+1) | pad to 32 | STR header (32)].
+     * 32-byte alignment keeps the atom's obj pointer low byte out of is_sso()'s 1..7 SSO range. */
+    size_t chars_block = ray_arena_str_bytes(len) - 32;
+    ray_t* chars = arena_header_at(at, RAY_BYTE_ONLY);
+    chars->len = (int64_t)len;
     memcpy(ray_data(chars), s, len);
     ((char*)ray_data(chars))[len] = '\0';
-
-    ray_t* v = (ray_t*)((char*)chars + chars_block);
-    memset(v, 0, 32);
-    v->attrs = RAY_ATTR_ARENA;
-    ray_atomic_store(&v->rc, 1);
-    v->type  = -RAY_STR;
-    v->obj   = chars;
+    ray_t* v = arena_header_at((char*)at + chars_block, -RAY_STR);
+    v->obj = chars;
     return v;
-}
-
-bool ray_arena_reserve(ray_arena_t* arena, size_t bytes) {
-    if (!arena) return false;
-    if (bytes == 0) return true;
-    ray_arena_chunk_t* c = arena->chunks;
-    if (c && (c->cap - c->used) >= bytes) return true;
-    size_t new_cap = arena->chunk_size;
-    if (bytes > new_cap) new_cap = ARENA_ALIGN_UP(bytes);
-    ray_arena_chunk_t* nc = arena_new_chunk(new_cap);
-    if (!nc) return false;
-    nc->next = arena->chunks;
-    arena->chunks = nc;
-    return true;
-}
-
-size_t ray_arena_total_used(const ray_arena_t* arena) {
-    if (!arena) return 0;
-    size_t total = 0;
-    for (const ray_arena_chunk_t* c = arena->chunks; c; c = c->next) {
-        total += c->used;
-    }
-    return total;
-}
-
-size_t ray_arena_mapped_bytes(const ray_arena_t* arena) {
-    if (!arena) return 0;
-    size_t total = ray_sys_mapped_bytes(arena);
-    for (const ray_arena_chunk_t* c = arena->chunks; c; c = c->next)
-        total += ray_sys_mapped_bytes(c);
-    return total;
-}
-
-void ray_arena_reset(ray_arena_t* arena) {
-    if (!arena || !arena->chunks) return;
-
-    /* Keep the head chunk (most recently allocated), free the rest */
-    ray_arena_chunk_t* keep = arena->chunks;
-    ray_arena_chunk_t* c = keep->next;
-    while (c) {
-        ray_arena_chunk_t* next = c->next;
-        ray_sys_free(c);
-        c = next;
-    }
-    keep->next = NULL;
-    keep->used = 0;
-    arena->chunks = keep;
-}
-
-void ray_arena_destroy(ray_arena_t* arena) {
-    if (!arena) return;
-    ray_arena_chunk_t* c = arena->chunks;
-    while (c) {
-        ray_arena_chunk_t* next = c->next;
-        ray_sys_free(c);
-        c = next;
-    }
-    ray_sys_free(arena);
 }

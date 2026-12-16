@@ -25,47 +25,17 @@
 #define RAY_ARENA_H
 
 #include <rayforce.h>
-#include <stdbool.h>
 
-typedef struct ray_arena ray_arena_t;
+/* The bytes ray_arena_str_at writes for `len` bytes of text: one header
+ * below 7 bytes, else a U8 block of ALIGN(32 + len + 1) and the atom's header. */
+static inline size_t ray_arena_str_bytes(size_t len) {
+    return len < 7 ? 32 : 32 + ((32 + len + 1 + 31) & ~(size_t)31);
+}
 
-/* Create arena with given chunk size (bytes). Chunks allocated via ray_sys_alloc. */
-ray_arena_t* ray_arena_new(size_t chunk_size);
-
-/* Allocate ray_t* block with nbytes of data space.
- * Returns 32-byte aligned ray_t* with RAY_ATTR_ARENA set, rc=1.
- * Returns NULL on OOM. */
-ray_t* ray_arena_alloc(ray_arena_t* arena, size_t nbytes);
-
-/* Arena-backed ray_str(): build a -RAY_STR string atom for `len` bytes at `s`
- * in the arena instead of the buddy heap.  SSO for len < 7; a fused U8-vec +
- * atom block otherwise.  Atoms carry RAY_ATTR_ARENA (retain/release/free
- * no-op) and are reclaimed in bulk by ray_arena_destroy.  The sanctioned way
- * to hold immortal / domain-lifetime string atoms off the per-thread buddy
- * heap (used by the global sym table and FILE sym domains).  NULL on OOM. */
-ray_t* ray_arena_str(ray_arena_t* arena, const char* s, size_t len);
-
-/* Ensure the arena can serve subsequent allocations totalling at least
- * `bytes` without the head chunk needing to grow.  If the head chunk has
- * enough free space already, this is a no-op; otherwise a new chunk with
- * capacity >= `bytes` is allocated and becomes the head.  Returns true on
- * success, false on OOM.  Useful for making a sequence of follow-on
- * allocations infallible, which is necessary when commits to multiple
- * data structures must be atomic. */
-bool ray_arena_reserve(ray_arena_t* arena, size_t bytes);
-
-/* Total bytes currently used across every chunk in this arena.  Diagnostic
- * introspection — monotonically grows with ray_arena_alloc, resets on
- * ray_arena_reset.  Safe to call at any time. */
-size_t ray_arena_total_used(const ray_arena_t* arena);
-
-/* Live mappings for the arena and its chunks. Caller excludes growth and reset. */
-size_t ray_arena_mapped_bytes(const ray_arena_t* arena);
-
-/* Reset arena — rewind all chunks to zero. Memory retained for reuse. */
-void ray_arena_reset(ray_arena_t* arena);
-
-/* Destroy arena — free all backing memory. */
-void ray_arena_destroy(ray_arena_t* arena);
+/* Build a -RAY_STR string atom for `len` bytes at `s` in caller memory `at`
+ * (32-byte aligned, ray_arena_str_bytes(len) bytes): SSO for len < 7, a fused
+ * U8-vec + atom block otherwise.  The atom carries RAY_ATTR_ARENA, so
+ * retain/release/free are no-ops and its owner reclaims the memory in bulk. */
+ray_t* ray_arena_str_at(void* at, const char* s, size_t len);
 
 #endif /* RAY_ARENA_H */

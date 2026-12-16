@@ -21,210 +21,441 @@
  *   SOFTWARE.
  */
 
+
 #include "sym.h"
+#include "core/platform.h"
 #include "mem/sys.h"
 #include "mem/arena.h"
-#include <assert.h>
+#include "ops/hash.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdatomic.h>
-#include "ops/hash.h"
+#if defined(RAY_OS_WINDOWS)
+#  include <windows.h>
+#  define sym_yield() SwitchToThread()
+#else
+#  include <sched.h>
+#  define sym_yield() sched_yield()
+#endif
 
-/* ID generations adapted from Rayforce v3.6.0, src/table/sym.c. Writers serialize
- * the hash and arena. Each generation is installed once, its atoms and sidecars
- * live until quiescent teardown. The writer publishes the fully initialized ID
- * prefix with a single release store, so readers need no lock or per-atom fence. */
+/* Lock-free interning, after Rayforce's src/table/sym.c (MIT).
+ *
+ * Hash: open addressing over words hash32 << 32 | (ref + 2), ref naming the
+ * atom (sym_ref); 0 is an empty slot, 1 a sealed one.  A slot changes once,
+ * from empty to a word or to sealed.  An insert CASes its word into the
+ * first empty slot of the name's chain.  A table 5/8 full gets a twice
+ * larger one linked behind it; inserters then move it 256 slots at a time,
+ * sealing empties and copying words, and a search meeting a sealed slot goes
+ * on in the next table.  Replaced tables are kept until destroy.
+ *
+ * Ids: the thread whose CAS put a new name in takes the next id by
+ * fetch-add, sets the facts bits, stores the id word in the atom (aux bytes
+ * 4-7) with SYM_ID_FINAL and last strings[id].  A thread finding a name whose
+ * id is not final waits for it, and a read of the id waits for its slot.  ray_sym_count covers every id
+ * taken before the call, each with its string: it waits out a taker still
+ * storing one, so takers never wait for one another.
+ *
+ * Atoms are bumped from a chunk the thread owns (its first few from a
+ * shared one).  No path takes a lock. */
+#define SYM_LOAD(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define SYM_STORE(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define SYM_CAS(p, e, v) __atomic_compare_exchange_n((p), (e), (v), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+
 #define SYM_GEN0_LOG2 8u
-#define SYM_INIT_CAP (1u << SYM_GEN0_LOG2)
+#define SYM_INIT_CAP  (1u << SYM_GEN0_LOG2)
+#define SYM_NGEN      (32u - SYM_GEN0_LOG2)
+#define SYM_SLACK     4096u                 /* generations are made this many ids ahead */
+#define SYM_ID_FINAL  0x80000000u
+#define SYM_ID_DEAD   0x7FFFFFFFu           /* also the id limit */
+#define SYM_W_EMPTY   ((uint64_t)0)
+#define SYM_W_SEALED  ((uint64_t)1)
+#define SYM_MIG_CHUNK 256u
 enum { SYM_DOTTED, SYM_HAS_DOT, SYM_FACTS };
-typedef struct {
-    ray_t** strings;
-    _Atomic(ray_t*)* segments;       /* immutable arena block with len and IDs */
-    _Atomic(uint64_t) (*facts)[SYM_FACTS];
-} sym_gen_t;
 
-typedef struct {
-    uint64_t* buckets;               /* (hash32 << 32) | (id + 1), 0 = empty */
-    uint32_t bucket_cap;
-    uint32_t str_count;              /* writer's cursor, includes pending IDs */
-    uint32_t str_cap;
-    ray_arena_t* arena;
-    /* Keep read-mostly directory entries away from the writer's cursor. */
-    _Alignas(64) sym_gen_t gen[32 - SYM_GEN0_LOG2];
-} sym_table_t;
+typedef struct sym_tab {
+    uint32_t cap, mask, nchunks;
+    uint32_t growing;                       /* a thread is making `next` */
+    struct sym_tab* next;
+    uint8_t* moved;                         /* one byte per chunk copied whole */
+    uint32_t claim, done;
+    uint64_t slots[];
+} sym_tab_t;
 
-static sym_table_t g_sym;
-static _Alignas(64) _Atomic(uint32_t) g_visible;  /* zero until ID 0, the empty symbol, is ready */
+/* A chunk is addressed in 1 MiB windows: ref = window << 15 | offset / 32.
+ * The last window is left out, so a ref plus the word's tag stays in 32 bits. */
+typedef struct sym_chunk {
+    _Alignas(32) struct sym_chunk* next;
+    size_t bytes, used;
+    uint32_t win0;
+} sym_chunk_t;
+_Static_assert(sizeof(sym_chunk_t) == 32, "atoms stay 32-byte aligned behind the chunk header");
+#define SYM_WIN_SHIFT    20
+#define SYM_WIN_BYTES    ((size_t)1 << SYM_WIN_SHIFT)
+#define SYM_MAX_WIN      ((1u << 17) - 1)
+#define SYM_CHUNK_MAX    ((size_t)16 << 20)
+#define SYM_SHARED_FIRST 64u
+#define SYM_SHARED_MAXSZ 1024u
+static char* g_sym_win[SYM_MAX_WIN];
 
-uint32_t ray_sym_count(void) {
-    return atomic_load_explicit(&g_visible, memory_order_acquire);
+/* Generation k is one block: strings, then segment blocks, then facts. */
+static struct {
+    sym_tab_t* root;
+    sym_tab_t* first;
+    ray_t** gen[SYM_NGEN];
+    uint32_t gen_cap, gen_growing, nwin;
+    sym_chunk_t* chunks;
+    sym_chunk_t* shared;
+    _Alignas(64) uint32_t count;            /* ids taken */
+    _Atomic(uint32_t) visible;
+} g_sym;
+static uint64_t g_sym_life;                 /* tables made: ties a thread's chunk to one */
+
+static _Thread_local struct {
+    sym_chunk_t* c;
+    uint64_t life;
+    size_t next_bytes;
+    uint32_t nshared;
+} tl_sym;
+
+static inline void sym_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
 }
 
 /* Generation zero owns [0,256), then [256,512), [512,1024), ... */
 static inline uint32_t sym_gen_of(uint32_t id) {
     return 31u - (uint32_t)__builtin_clz((id >> (SYM_GEN0_LOG2 - 1)) | 1u);
 }
-
-static inline uint32_t sym_start(uint32_t k) {
-    return k ? (SYM_INIT_CAP / 2) << k : 0;
+static inline uint32_t sym_start(uint32_t k) { return k ? (SYM_INIT_CAP / 2) << k : 0; }
+static inline uint32_t sym_gen_n(uint32_t k) { return k ? sym_start(k) : SYM_INIT_CAP; }
+static inline uint64_t sym_gen_bytes(uint32_t k) {
+    uint64_t n = sym_gen_n(k);
+    return 2 * n * sizeof(ray_t*) + n / 64 * SYM_FACTS * sizeof(uint64_t);
 }
-
-static inline ray_t* sym_atom(uint32_t id) {
+static inline ray_t** sym_slot(ray_t** g, uint32_t id) { return g + (id - sym_start(sym_gen_of(id))); }
+static inline ray_t** sym_seg_slot(ray_t** g, uint32_t id) { return sym_slot(g, id) + sym_gen_n(sym_gen_of(id)); }
+static inline uint64_t* sym_fact(ray_t** g, uint32_t id, int fact) {
     uint32_t k = sym_gen_of(id);
-    return g_sym.gen[k].strings[id - sym_start(k)];
+    return (uint64_t*)(void*)(g + 2 * (size_t)sym_gen_n(k)) + ((id - sym_start(k)) >> 6) * SYM_FACTS + fact;
+}
+static inline uint32_t* sym_idw(ray_t* a) { return (uint32_t*)(void*)&a->aux[4]; }
+
+static void sym_spin(uint32_t spins) {
+    if ((spins & 255) == 255) sym_yield(); else sym_relax();
 }
 
-static inline _Atomic(ray_t*)* sym_seg_slot(uint32_t id) {
-    uint32_t k = sym_gen_of(id);
-    return &g_sym.gen[k].segments[id - sym_start(k)];
-}
-
-static inline _Atomic(uint64_t)* sym_fact(uint32_t id, int fact) {
-    uint32_t k = sym_gen_of(id);
-    return &g_sym.gen[k].facts[(id - sym_start(k)) >> 6][fact];
-}
-
-static void meta_set(uint32_t id, int fact) {
-    atomic_fetch_or_explicit(sym_fact(id, fact), (uint64_t)1 << (id & 63), memory_order_release);
-}
-
-static bool meta_get(uint32_t id, int fact) {
-    return (atomic_load_explicit(sym_fact(id, fact), memory_order_acquire) >> (id & 63)) & 1;
-}
-
-/* Keep writer lock traffic off the readers' count cache line. */
-static _Alignas(64) _Atomic(int) g_sym_lock = 0;
-static inline void sym_lock(void) {
-    while (atomic_exchange_explicit(&g_sym_lock, 1, memory_order_acquire)) {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#endif
+/* Every id taken so far, once each has its string: an id any caller holds
+ * is below it, and a taker still storing one is waited out here, not by
+ * the takers. */
+uint32_t ray_sym_count(void) {
+    uint32_t v = atomic_load_explicit(&g_sym.visible, memory_order_acquire), p = v;
+    uint32_t c = __atomic_load_n(&g_sym.count, __ATOMIC_RELAXED);
+    for (uint32_t spins = 0; p < c && p < SYM_ID_DEAD; ) {
+        ray_t** g = SYM_LOAD(&g_sym.gen[sym_gen_of(p)]);
+        if (g && SYM_LOAD(sym_slot(g, p))) p++;
+        else sym_spin(spins++);
     }
-}
-static inline void sym_unlock(void) {
-    atomic_store_explicit(&g_sym_lock, 0, memory_order_release);
-}
-
-/* Under sym_lock. Reserve each generation once. A partially successful
- * reservation leaves reusable capacity, but no newly published IDs. */
-static bool sym_grow_str_cap(uint32_t needed) {
-    while (g_sym.str_cap < needed) {
-        uint32_t base = g_sym.str_cap, k = sym_gen_of(base);
-        if (k >= sizeof g_sym.gen / sizeof g_sym.gen[0]) return false;
-        uint32_t end = SYM_INIT_CAP << k;
-        size_t n = end - base;
-        sym_gen_t* g = &g_sym.gen[k];
-        uint64_t bytes = (uint64_t)n * sizeof *g->strings + (uint64_t)n * sizeof *g->segments
-                       + (uint64_t)(n / 64) * sizeof *g->facts;
-        if (bytes > SIZE_MAX) return false;
-        g->strings = ray_sys_alloc((size_t)bytes);
-        if (!g->strings) return false;
-        g->segments = (void*)(g->strings + n);
-        g->facts = (void*)(g->segments + n);
-        for (size_t i = 0; i < n / 64; i++)
-            for (int f = 0; f < SYM_FACTS; f++) atomic_init(&g->facts[i][f], 0);
-        g_sym.str_cap = end;
-    }
-    return true;
+    while (v < p && !atomic_compare_exchange_weak_explicit(&g_sym.visible, &v, p, memory_order_acq_rel,
+                                                           memory_order_acquire)) {}
+    return v > p ? v : p;
 }
 
-static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len);
-
-static void sym_clear(void) {
-    if (g_sym.arena) ray_arena_destroy(g_sym.arena);
-    for (size_t i = 0; i < sizeof g_sym.gen / sizeof g_sym.gen[0]; i++)
-        ray_sys_free(g_sym.gen[i].strings);
-    ray_sys_free(g_sym.buckets);
-    memset(&g_sym, 0, sizeof g_sym);
-}
-
-ray_err_t ray_sym_init(void) {
-    sym_lock();
-    if (g_sym.str_count) {
-        sym_unlock();
-        return RAY_OK;
-    }
-    ray_g_sym_audit = getenv("RAY_SYM_AUDIT") != NULL;
-    g_sym.bucket_cap = SYM_INIT_CAP;
-    g_sym.buckets = ray_sys_alloc(g_sym.bucket_cap * sizeof(uint64_t));
-    g_sym.arena = ray_arena_new(1024 * 1024);
-    if (!g_sym.buckets || !g_sym.arena || sym_intern_nolock((uint32_t)ray_hash_bytes("", 0), "", 0) != 0) {
-        sym_clear();
-        sym_unlock();
-        return RAY_ERR_OOM;
-    }
-    atomic_store_explicit(&g_visible, g_sym.str_count, memory_order_release);
-    sym_unlock();
-    return RAY_OK;
-}
-
-/* Runtime shutdown has joined all workers and released borrowed pointers. */
-void ray_sym_destroy(void) {
-    atomic_store_explicit(&g_visible, 0, memory_order_release);
-    sym_clear();
-}
-
-static void ht_insert(uint64_t* buckets, uint32_t cap, uint32_t hash, uint32_t id) {
-    uint32_t mask = cap - 1;
-    uint32_t slot = hash & mask;
-    uint64_t entry = ((uint64_t)hash << 32) | ((uint64_t)(id + 1));
-
-    for (;;) {
-        if (buckets[slot] == 0) {
-            buckets[slot] = entry;
-            return;
-        }
-        slot = (slot + 1) & mask;
+/* The atom of an id, or NULL for one never taken.  A finder may hold an id
+ * whose taker has not stored the slot yet: that is waited out. */
+static ray_t* sym_get(int64_t id) {
+    if ((uint64_t)id >= SYM_ID_DEAD) return NULL;
+    for (uint32_t spins = 0;; sym_spin(spins++)) {
+        ray_t** g = SYM_LOAD(&g_sym.gen[sym_gen_of((uint32_t)id)]);
+        ray_t* e = g ? SYM_LOAD(sym_slot(g, (uint32_t)id)) : NULL;
+        if (e || (uint64_t)id >= __atomic_load_n(&g_sym.count, __ATOMIC_RELAXED)) return e;
     }
 }
 
-/* Grow hash table to new_cap (must be power of 2 and > current cap). */
-static bool ht_grow_to(uint32_t new_cap) {
-    uint64_t bytes = (uint64_t)new_cap * sizeof(uint64_t);
-    if (bytes > SIZE_MAX) return false;
-    uint64_t* new_buckets = ray_sys_alloc((size_t)bytes);
-    if (!new_buckets) return false;
-
-    /* Re-insert all existing entries */
-    for (uint32_t i = 0; i < g_sym.bucket_cap; i++) {
-        uint64_t e = g_sym.buckets[i];
-        if (e == 0) continue;
-        uint32_t h = (uint32_t)(e >> 32);
-        uint32_t id = (uint32_t)(e & 0xFFFFFFFF) - 1;
-        ht_insert(new_buckets, new_cap, h, id);
-    }
-
-    ray_sys_free(g_sym.buckets);
-    g_sym.buckets = new_buckets;
-    g_sym.bucket_cap = new_cap;
-    return true;
+/* Only for an id sym_get resolved: its generation exists. */
+static bool sym_fact_get(int64_t id, int fact) {
+    ray_t** g = SYM_LOAD(&g_sym.gen[sym_gen_of((uint32_t)id)]);
+    return (SYM_LOAD(sym_fact(g, (uint32_t)id, fact)) >> (id & 63)) & 1;
 }
 
-/* --------------------------------------------------------------------------
- * sym_probe — hash-table lookup only.  Returns sym_id for an existing
- * entry or -1 if not present.  No side effects.
- * -------------------------------------------------------------------------- */
-static int64_t sym_probe(uint32_t hash, const char* str, size_t len) {
-    uint32_t mask = g_sym.bucket_cap - 1;
-    uint32_t slot = hash & mask;
-    for (;;) {
-        uint64_t e = g_sym.buckets[slot];
-        if (e == 0) return -1;
-        uint32_t e_hash = (uint32_t)(e >> 32);
-        if (e_hash == hash) {
-            uint32_t e_id = (uint32_t)(e & 0xFFFFFFFF) - 1;
-            ray_t* existing = sym_atom(e_id);
-            if (ray_str_len(existing) == len &&
-                memcmp(ray_str_ptr(existing), str, len) == 0) {
-                return (int64_t)e_id;
+static inline uint32_t sym_ref(const sym_chunk_t* c, const void* atom) {
+    size_t off = (size_t)((const char*)atom - (const char*)c);
+    return ((c->win0 + (uint32_t)(off >> SYM_WIN_SHIFT)) << 15) |
+           (uint32_t)((off & (SYM_WIN_BYTES - 1)) >> 5);
+}
+static inline uint64_t sym_word(const sym_chunk_t* c, const void* atom, uint32_t hash) {
+    return ((uint64_t)hash << 32) | ((uint64_t)sym_ref(c, atom) + 2);
+}
+static inline ray_t* sym_word_atom(uint64_t w) {
+    uint32_t ref = (uint32_t)w - 2;
+    return (ray_t*)(void*)(__atomic_load_n(&g_sym_win[ref >> 15], __ATOMIC_RELAXED) +
+                           ((size_t)(ref & 0x7FFF) << 5));
+}
+
+static sym_chunk_t* sym_chunk_new(size_t bytes) {
+    uint32_t nw = (uint32_t)((bytes + SYM_WIN_BYTES - 1) >> SYM_WIN_SHIFT);
+    if (nw > SYM_MAX_WIN) return NULL;
+    sym_chunk_t* c = ray_sys_alloc(bytes);
+    if (!c) return NULL;
+    uint32_t w0 = __atomic_fetch_add(&g_sym.nwin, nw, __ATOMIC_SEQ_CST);
+    if (w0 > SYM_MAX_WIN - nw) {
+        __atomic_fetch_sub(&g_sym.nwin, nw, __ATOMIC_SEQ_CST);
+        ray_sys_free(c);
+        return NULL;
+    }
+    c->bytes = bytes;
+    c->used = sizeof(sym_chunk_t);
+    c->win0 = w0;
+    for (uint32_t i = 0; i < nw; i++)
+        SYM_STORE(&g_sym_win[w0 + i], (char*)c + ((size_t)i << SYM_WIN_SHIFT));
+    sym_chunk_t* head = SYM_LOAD(&g_sym.chunks);
+    do { c->next = head; } while (!SYM_CAS(&g_sym.chunks, &head, c));
+    return c;
+}
+
+static void sym_tl_check(void) {
+    uint64_t life = __atomic_load_n(&g_sym_life, __ATOMIC_RELAXED);
+    if (RAY_UNLIKELY(tl_sym.life != life)) {
+        tl_sym.c = NULL;
+        tl_sym.life = life;
+        tl_sym.next_bytes = SYM_WIN_BYTES;
+        tl_sym.nshared = 0;
+    }
+}
+
+static void* sym_bump(sym_chunk_t* c, size_t sz, sym_chunk_t** out) {
+    void* p = (char*)c + c->used;
+    c->used += sz;
+    *out = c;
+    return p;
+}
+
+static void* sym_chunk_take(sym_chunk_t* c, size_t sz, sym_chunk_t** out) {
+    tl_sym.c = c;
+    if (tl_sym.next_bytes < SYM_CHUNK_MAX) tl_sym.next_bytes *= 2;
+    return sym_bump(c, sz, out);
+}
+
+/* `sz` bytes, a multiple of 32, and the chunk holding them; NULL when out of
+ * memory or windows.  A thread that loses the race to replace the full
+ * shared chunk keeps the chunk it made as its own. */
+static void* sym_alloc(size_t sz, sym_chunk_t** out) {
+    sym_tl_check();
+    sym_chunk_t* c = tl_sym.c;
+    if (c && c->bytes - c->used >= sz) return sym_bump(c, sz, out);
+    while (!c && tl_sym.nshared < SYM_SHARED_FIRST && sz <= SYM_SHARED_MAXSZ) {
+        sym_chunk_t* s = SYM_LOAD(&g_sym.shared);
+        if (s) {
+            size_t off = __atomic_fetch_add(&s->used, sz, __ATOMIC_RELAXED);
+            if (off <= s->bytes && s->bytes - off >= sz) {
+                tl_sym.nshared++;
+                *out = s;
+                return (char*)s + off;
             }
         }
-        slot = (slot + 1) & mask;
+        sym_chunk_t* ns = sym_chunk_new(SYM_WIN_BYTES);
+        if (!ns) return NULL;
+        if (!SYM_CAS(&g_sym.shared, &s, ns)) return sym_chunk_take(ns, sz, out);
+    }
+    size_t bytes = tl_sym.next_bytes;
+    if (sz + sizeof(sym_chunk_t) > bytes / 2) bytes += (sz + sizeof(sym_chunk_t) + 31) & ~(size_t)31;
+    c = sym_chunk_new(bytes);
+    return c ? sym_chunk_take(c, sz, out) : NULL;
+}
+
+/* Give back an allocation no other thread has seen, if it is still last. */
+static void sym_alloc_undo(sym_chunk_t* c, void* p, size_t sz) {
+    if (c == tl_sym.c && (char*)c + c->used == (char*)p + sz) c->used -= sz;
+}
+
+/* The generations cover every id below `upto`; false when out of memory. */
+static bool sym_gen_reserve(uint64_t upto) {
+    if (upto > SYM_ID_DEAD) upto = SYM_ID_DEAD;
+    for (;;) {
+        uint32_t cap = SYM_LOAD(&g_sym.gen_cap);
+        if (upto <= cap) return true;
+        uint32_t k = sym_gen_of(cap);
+        ray_t** p = sym_gen_bytes(k) <= SIZE_MAX ? ray_sys_alloc((size_t)sym_gen_bytes(k)) : NULL;
+        if (!p) {
+            if (SYM_LOAD(&g_sym.gen_cap) > cap) continue;
+            return false;
+        }
+        ray_t** none = NULL;
+        if (!SYM_CAS(&g_sym.gen[k], &none, p)) ray_sys_free(p);
+        uint32_t end = sym_start(k) + sym_gen_n(k);
+        while (cap < end && !SYM_CAS(&g_sym.gen_cap, &cap, end)) {}
     }
 }
 
-/* The first component keeps a leading dot (.sys.gc starts with .sys).
- * The shape is permanent, even if a later segment allocation fails. */
+/* Room for `need` more ids after count `c`, SYM_SLACK ahead.  One thread
+ * makes the next generation; the others go on while half the slack is left. */
+static bool sym_ids_room(uint32_t c, uint32_t need) {
+    uint64_t want = (uint64_t)c + need + SYM_SLACK;
+    if (RAY_LIKELY(want <= SYM_LOAD(&g_sym.gen_cap))) return true;
+    if ((uint64_t)c + need > SYM_ID_DEAD) return false;
+    if (__atomic_exchange_n(&g_sym.gen_growing, 1, __ATOMIC_ACQ_REL) &&
+        (uint64_t)c + need + SYM_SLACK / 2 <= SYM_LOAD(&g_sym.gen_cap))
+        return true;
+    bool ok = sym_gen_reserve(want);
+    SYM_STORE(&g_sym.gen_growing, 0);
+    return ok;
+}
+
+static sym_tab_t* sym_tab_new(uint32_t cap) {
+    uint64_t want = sizeof(sym_tab_t) + (uint64_t)cap * sizeof(uint64_t) + (cap + SYM_MIG_CHUNK - 1) / SYM_MIG_CHUNK;
+    if (want > SIZE_MAX) return NULL;
+    size_t bytes = (size_t)want;
+    sym_tab_t* t = ray_sys_alloc(bytes);   /* a fresh mapping reads as zero */
+    if (!t) return NULL;
+    /* fault it in here, a sys.c page at a time: movers from many threads contend on page-table locks */
+    for (size_t off = 0; off < bytes; off += 4096) ((volatile char*)t)[off] = 0;
+    t->cap = cap;
+    t->mask = cap - 1;
+    t->nchunks = (cap + SYM_MIG_CHUNK - 1) / SYM_MIG_CHUNK;
+    t->moved = (uint8_t*)(t->slots + cap);
+    return t;
+}
+
+static sym_tab_t* sym_tab_newest(void) {
+    sym_tab_t* t = SYM_LOAD(&g_sym.root);
+    for (sym_tab_t* n; (n = SYM_LOAD(&t->next)); ) t = n;
+    return t;
+}
+
+/* The table after t, made with `cap` slots if there is none; NULL when out
+ * of memory and no thread made one. */
+static sym_tab_t* sym_tab_link(sym_tab_t* t, uint32_t cap) {
+    sym_tab_t* n = SYM_LOAD(&t->next);
+    if (n) return n;
+    sym_tab_t* nt = sym_tab_new(cap);
+    if (!nt) return SYM_LOAD(&t->next);
+    if (SYM_CAS(&t->next, &n, nt)) return nt;
+    ray_sys_free(nt);
+    return n;
+}
+
+static sym_tab_t* sym_tab_next_forced(sym_tab_t* t) {
+    return t->cap >= 0x80000000u ? SYM_LOAD(&t->next) : sym_tab_link(t, t->cap * 2);
+}
+
+/* A place in a name's chain: a lookup that ends at an empty slot leaves the
+ * insert there, since the slots it passed never change. */
+typedef struct { sym_tab_t* t; uint32_t i, home; } sym_cur_t;
+
+static inline sym_cur_t sym_cur(sym_tab_t* t, uint32_t hash) {
+    return (sym_cur_t){ t, hash & t->mask, hash & t->mask };
+}
+
+/* The atom of `str` from c on.  When there is none: NULL for a lookup
+ * (word 0), else `mine` once `word` is in the first empty slot of the chain
+ * (NULL: full table and no next one).  A sealed slot, or a chain that wraps
+ * the table, ends the table for this name: the search goes on in the next. */
+static ray_t* sym_probe(sym_cur_t* c, uint32_t hash, const char* str, size_t len, ray_t* mine, uint64_t word) {
+    for (;;) {
+        sym_tab_t* t = c->t;
+        for (;;) {
+            uint64_t w = SYM_LOAD(&t->slots[c->i]);
+            if (w == SYM_W_EMPTY) {
+                if (!word) return NULL;
+                if (SYM_CAS(&t->slots[c->i], &w, word)) return mine;
+            }
+            if (w == SYM_W_SEALED) break;
+            if ((uint32_t)(w >> 32) == hash) {
+                ray_t* e = sym_word_atom(w);
+                if (ray_str_len(e) == len && memcmp(ray_str_ptr(e), str, len) == 0) return e;
+            }
+            c->i = (c->i + 1) & t->mask;
+            if (RAY_UNLIKELY(c->i == c->home)) {
+                if (word ? !sym_tab_next_forced(t) : !SYM_LOAD(&t->next)) return NULL;
+                break;
+            }
+        }
+        *c = sym_cur(SYM_LOAD(&t->next), hash);
+    }
+}
+
+/* A moved slot's copy: any number of threads may copy the same word. */
+static bool sym_insert_word(sym_tab_t* t, uint64_t word) {
+    uint32_t hash = (uint32_t)(word >> 32);
+    for (;;) {
+        uint32_t home = hash & t->mask, i = home;
+        for (;;) {
+            uint64_t w = SYM_LOAD(&t->slots[i]);
+            if (w == SYM_W_EMPTY && SYM_CAS(&t->slots[i], &w, word)) return true;
+            if (w == word) return true;
+            if (w == SYM_W_SEALED) break;
+            i = (i + 1) & t->mask;
+            if (RAY_UNLIKELY(i == home)) {
+                if (!sym_tab_next_forced(t)) return false;
+                break;
+            }
+        }
+        t = SYM_LOAD(&t->next);
+    }
+}
+
+static void sym_migrate_chunk(sym_tab_t* t, sym_tab_t* nt, uint32_t ci) {
+    uint64_t words[SYM_MIG_CHUNK];
+    uint32_t n = 0, end = (ci + 1) * SYM_MIG_CHUNK;
+    if (end > t->cap) end = t->cap;
+    for (uint32_t i = ci * SYM_MIG_CHUNK; i < end; i++) {
+        uint64_t w = SYM_LOAD(&t->slots[i]);
+        if (w == SYM_W_EMPTY && SYM_CAS(&t->slots[i], &w, SYM_W_SEALED)) continue;
+        if (w != SYM_W_SEALED) words[n++] = w;
+    }
+    for (uint32_t j = 0; j < n; j++)
+        if (!sym_insert_word(nt, words[j])) return;   /* out of memory: a later helper copies it */
+    if (__atomic_exchange_n(&t->moved[ci], 1, __ATOMIC_ACQ_REL) == 0)
+        __atomic_fetch_add(&t->done, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Move one chunk of the root table: one no thread took, else one not done
+ * (its mover may have stalled).  The root moves on when all are done. */
+static void sym_help(void) {
+    sym_tab_t* t = SYM_LOAD(&g_sym.root);
+    sym_tab_t* nt = SYM_LOAD(&t->next);
+    if (!nt) return;
+    uint32_t ci = __atomic_load_n(&t->claim, __ATOMIC_RELAXED);
+    if (ci < t->nchunks) ci = __atomic_fetch_add(&t->claim, 1, __ATOMIC_SEQ_CST);
+    if (ci < t->nchunks) {
+        sym_migrate_chunk(t, nt, ci);
+        if (SYM_LOAD(&t->done) < t->nchunks) return;
+    } else if (SYM_LOAD(&t->done) < t->nchunks) {
+        /* every chunk marked moved is copied, even one its mover has not counted yet */
+        uint32_t j = 0;
+        while (j < t->nchunks && SYM_LOAD(&t->moved[j])) j++;
+        if (j < t->nchunks) {
+            sym_migrate_chunk(t, nt, j);
+            return;
+        }
+    }
+    (void)SYM_CAS(&g_sym.root, &t, nt);
+}
+
+/* The newest table gets a next one at 5/8 full.  One thread makes it; the
+ * others make one only when the table is nearly full. */
+static void sym_maybe_grow(uint64_t c) {
+    sym_tab_t* t = sym_tab_newest();
+    if (RAY_LIKELY(c * 8 < (uint64_t)t->cap * 5) || t->cap >= 0x80000000u) return;
+    if (__atomic_exchange_n(&t->growing, 1, __ATOMIC_ACQ_REL) && c * 16 < (uint64_t)t->cap * 15) return;
+    (void)sym_tab_link(t, t->cap * 2);
+}
+
+/* The hash holds `target` names under 5/8 full, moved over whole. */
+static bool sym_hash_reserve(uint64_t target) {
+    for (sym_tab_t* t; target * 8 >= (uint64_t)(t = sym_tab_newest())->cap * 5; ) {
+        uint32_t cap = t->cap;
+        while (target * 8 >= (uint64_t)cap * 5) {
+            if (cap >= 0x80000000u) return false;
+            cap *= 2;
+        }
+        if (!sym_tab_link(t, cap)) return false;
+    }
+    while (SYM_LOAD(&SYM_LOAD(&g_sym.root)->next)) sym_help();
+    return true;
+}
+
+/* The first component keeps a leading dot (.sys.gc starts with .sys). */
 static bool sym_dotted_shape(const char* str, size_t len) {
     if (str[len - 1] == '.') return false;
     unsigned parts = 1;
@@ -235,57 +466,97 @@ static bool sym_dotted_shape(const char* str, size_t len) {
     return parts > 1;
 }
 
-/* All capacity was reserved before committing the first component. */
-static int64_t sym_commit_new(uint32_t hash, const char* str, size_t len, bool has_dot) {
-    uint32_t new_id = g_sym.str_count;
-    assert(new_id < g_sym.str_cap);
-    ray_t* s = ray_arena_str(g_sym.arena, str, len);
-    if (!s) return -1;
-    uint32_t k = sym_gen_of(new_id);
-    g_sym.gen[k].strings[new_id - sym_start(k)] = s;
-    atomic_init(sym_seg_slot(new_id), NULL);
-    if (has_dot) {
-        meta_set(new_id, SYM_HAS_DOT);
-        if (sym_dotted_shape(str, len)) meta_set(new_id, SYM_DOTTED);
+/* The id of the name this thread's CAS put into the hash; -1 when none is left. */
+static int64_t sym_assign(ray_t* e, const char* str, size_t len) {
+    uint32_t n = __atomic_fetch_add(&g_sym.count, 1, __ATOMIC_SEQ_CST);
+    if (RAY_UNLIKELY(n >= SYM_ID_DEAD)) {
+        SYM_STORE(sym_idw(e), SYM_ID_DEAD);
+        return -1;
     }
-    g_sym.str_count++;
-
-    ht_insert(g_sym.buckets, g_sym.bucket_cap, hash, new_id);
-
-    return (int64_t)new_id;
+    ray_t** g;
+    /* sym_ids_room made it ahead, unless SYM_SLACK ids were taken since */
+    while (RAY_UNLIKELY(!(g = SYM_LOAD(&g_sym.gen[sym_gen_of(n)]))))
+        if (!sym_gen_reserve((uint64_t)n + 1)) sym_yield();
+    uint64_t bit = (uint64_t)1 << (n & 63);
+    if (len && memchr(str, '.', len)) {
+        __atomic_fetch_or(sym_fact(g, n, SYM_HAS_DOT), bit, __ATOMIC_RELEASE);
+        if (sym_dotted_shape(str, len)) __atomic_fetch_or(sym_fact(g, n, SYM_DOTTED), bit, __ATOMIC_RELEASE);
+    }
+    /* the id word first: once the slot shows the atom, nothing writes it again */
+    SYM_STORE(sym_idw(e), n | SYM_ID_FINAL);
+    SYM_STORE(sym_slot(g, n), e);
+    return (int64_t)n;
 }
 
-/* Reserve hash-table, strings-array, and arena capacity for `new_sym_count`
- * new syms plus `arena_bytes` of additional arena usage (for the segs array
- * if we're interning a dotted name).  Returns true on success; on failure
- * returns false with no commits made. */
-static bool sym_reserve_capacity(uint32_t new_sym_count, size_t arena_bytes) {
-    /* Hash table — grow if adding new_sym_count entries would exceed 70%. */
-    uint64_t new_count = (uint64_t)g_sym.str_count + new_sym_count;
-    uint32_t target = g_sym.bucket_cap;
-    while (new_count * 100 >= (uint64_t)target * 70) {
-        if (target >= (UINT32_MAX / 2 + 1)) return false;
-        target *= 2;
+/* The id of a name in the hash, waiting out the thread still giving it one. */
+static int64_t sym_entry_id(ray_t* e) {
+    for (uint32_t spins = 0;; spins++) {
+        uint32_t v = SYM_LOAD(sym_idw(e));
+        if (RAY_LIKELY(v & SYM_ID_FINAL)) return (int64_t)(v & ~SYM_ID_FINAL);
+        if (v == SYM_ID_DEAD) return -1;
+        sym_spin(spins);
     }
-    if (target > g_sym.bucket_cap) {
-        if (!ht_grow_to(target)) return false;
-    }
-
-    if (!sym_grow_str_cap((uint32_t)new_count)) return false;
-
-    /* Arena — reserve one chunk large enough for every forthcoming alloc. */
-    if (arena_bytes && !ray_arena_reserve(g_sym.arena, arena_bytes)) return false;
-
-    return true;
 }
 
-/* An existing ID may become a name without another intern. Record shape
- * here and let ray_sym_segs materialize its components on first use. */
-static int64_t sym_intern_nolock(uint32_t hash, const char* str, size_t len) {
-    int64_t existing = sym_probe(hash, str, len);
-    if (existing >= 0) return existing;
-    if (!sym_reserve_capacity(1, ray_sym_bytes_upper(len))) return -1;
-    return sym_commit_new(hash, str, len, len && memchr(str, '.', len));
+/* An atom is built whole before its word is shown; one that loses the CAS
+ * to the same name was never seen and goes back to the chunk. */
+static int64_t sym_intern_h(uint32_t hash, const char* str, size_t len) {
+    sym_cur_t cur = sym_cur(SYM_LOAD(&g_sym.root), hash);
+    ray_t* e = sym_probe(&cur, hash, str, len, NULL, 0);
+    if (e) return sym_entry_id(e);
+    size_t bytes = ray_arena_str_bytes(len);
+    sym_chunk_t* c;
+    void* at = sym_alloc(bytes, &c);
+    if (!at) return -1;
+    if (!sym_ids_room(__atomic_load_n(&g_sym.count, __ATOMIC_RELAXED), 1)) {
+        sym_alloc_undo(c, at, bytes);
+        return -1;
+    }
+    ray_t* me = ray_arena_str_at(at, str, len);
+    e = sym_probe(&cur, hash, str, len, me, sym_word(c, me, hash));
+    if (e != me) {
+        sym_alloc_undo(c, at, bytes);
+        return e ? sym_entry_id(e) : -1;
+    }
+    int64_t id = sym_assign(me, str, len);
+    if (id >= 0) {
+        sym_maybe_grow((uint64_t)id);
+        sym_help();
+    }
+    return id;
+}
+
+static void sym_clear(void) {
+    for (sym_tab_t* t = g_sym.first, *n; t; t = n) {
+        n = t->next;
+        ray_sys_free(t);
+    }
+    for (uint32_t k = 0; k < SYM_NGEN; k++) ray_sys_free(g_sym.gen[k]);
+    for (sym_chunk_t* c = g_sym.chunks, *n; c; c = n) {
+        n = c->next;
+        ray_sys_free(c);
+    }
+    memset(&g_sym, 0, sizeof g_sym);
+}
+
+/* Before any other thread uses the table, as runtime creation does. */
+ray_err_t ray_sym_init(void) {
+    if (ray_sym_count()) return RAY_OK;
+    ray_g_sym_audit = getenv("RAY_SYM_AUDIT") != NULL;
+    __atomic_fetch_add(&g_sym_life, 1, __ATOMIC_RELAXED);
+    g_sym.first = sym_tab_new(SYM_INIT_CAP);
+    SYM_STORE(&g_sym.root, g_sym.first);
+    if (!g_sym.first || sym_intern_h((uint32_t)ray_hash_bytes("", 0), "", 0) != 0) {
+        sym_clear();
+        return RAY_ERR_OOM;
+    }
+    return RAY_OK;
+}
+
+/* Runtime shutdown has joined all workers and released borrowed pointers. */
+void ray_sym_destroy(void) {
+    atomic_store_explicit(&g_sym.visible, 0, memory_order_release);
+    sym_clear();
 }
 
 /* The first byte belongs to the component even for a leading dot. */
@@ -294,50 +565,31 @@ static size_t sym_part_len(const char* p, size_t len) {
     return dot ? (size_t)(dot - p) : len;
 }
 
-static size_t sym_split_bytes(size_t payload) {
-    return (32 + payload + 31) & ~(size_t)31;
-}
-
-/* Writer lock held. Shape validation bounds the split to 2..255 nonempty
- * components. Reserve the entire split before committing any new spelling,
- * so failure leaves the slot empty for retry and no orphan components. */
-static ray_t* sym_cache_segments(uint32_t id) {
-    ray_t* name = sym_atom(id);
+/* Shape validation bounds the split to 2..255 nonempty components.  Racing
+ * threads intern the same components; the first block CASed in is kept. */
+static ray_t* sym_cache_segments(int64_t id, ray_t* name) {
     const char* p = ray_str_ptr(name);
     const char* end = p + ray_str_len(name);
-    typedef struct { const char* p; size_t len; uint32_t hash; int64_t id; } part_t;
-    part_t parts[255];
-    uint32_t n = 0, missing = 0;
-    size_t bytes = 0;
+    int64_t ids[255];
+    uint32_t n = 0;
     for (;;) {
         size_t len = sym_part_len(p, (size_t)(end - p));
-        uint32_t hash = (uint32_t)ray_hash_bytes(p, len);
-        int64_t seen = sym_probe(hash, p, len);
-        parts[n++] = (part_t){ p, len, hash, seen };
-        if (seen < 0) {
-            missing++;
-            bytes += ray_sym_bytes_upper(len);
-        }
+        if ((ids[n++] = sym_intern_h((uint32_t)ray_hash_bytes(p, len), p, len)) < 0) return NULL;
         if (p + len == end) break;
         p += len + 1;
     }
-
-    size_t payload = n * sizeof(int64_t);
-    if (!sym_reserve_capacity(missing, bytes + sym_split_bytes(payload))) return NULL;
-    ray_t* block = ray_arena_alloc(g_sym.arena, payload);
+    size_t payload = n * sizeof(int64_t), bytes = 32 + ((payload + 31) & ~(size_t)31);
+    sym_chunk_t* c;
+    ray_t* block = sym_alloc(bytes, &c);
     if (!block) return NULL;
+    memset(block, 0, 32);
     block->len = n;
-    int64_t* ids = ray_data(block);
-    for (uint32_t i = 0; i < n; i++) {
-        /* A repeated component may have just been inserted (a.a). */
-        part_t* part = &parts[i];
-        if (part->id < 0 && i) part->id = sym_probe(part->hash, part->p, part->len);
-        if (part->id < 0) part->id = sym_commit_new(part->hash, part->p, part->len, part->p[0] == '.');
-        ids[i] = part->id;
-    }
-    atomic_store_explicit(&g_visible, g_sym.str_count, memory_order_release);
-    atomic_store_explicit(sym_seg_slot(id), block, memory_order_release);
-    return block;
+    memcpy(ray_data(block), ids, payload);
+    ray_t* won = NULL;
+    if (SYM_CAS(sym_seg_slot(SYM_LOAD(&g_sym.gen[sym_gen_of((uint32_t)id)]), (uint32_t)id), &won, block))
+        return block;
+    sym_alloc_undo(c, block, bytes);
+    return won;
 }
 
 /* A name is a C string: bytes past the first NUL are not part of it. */
@@ -352,12 +604,7 @@ int64_t ray_sym_intern(const char* str, size_t len) {
 }
 
 int64_t ray_sym_intern_prehashed(uint32_t hash, const char* str, size_t len) {
-    sym_lock();
-    uint32_t before = g_sym.str_count;
-    int64_t id = before ? sym_intern_nolock(hash, str, len) : -1;
-    if (before != g_sym.str_count) atomic_store_explicit(&g_visible, g_sym.str_count, memory_order_release);
-    sym_unlock();
-    return id;
+    return SYM_LOAD(&g_sym.root) ? sym_intern_h(hash, str, len) : -1;
 }
 
 int64_t ray_sym_intern_runtime(const char* str, size_t len) {
@@ -365,67 +612,61 @@ int64_t ray_sym_intern_runtime(const char* str, size_t len) {
 }
 
 bool ray_sym_is_dotted(int64_t id) {
-    return (uint64_t)id < ray_sym_count() && meta_get((uint32_t)id, SYM_DOTTED);
+    return sym_get(id) && sym_fact_get(id, SYM_DOTTED);
 }
 
 bool ray_sym_has_dot(int64_t id) {
-    return (uint64_t)id < ray_sym_count() && meta_get((uint32_t)id, SYM_HAS_DOT);
+    return sym_get(id) && sym_fact_get(id, SYM_HAS_DOT);
+}
+
+static ray_t* sym_segs_block(int64_t id) {
+    ray_t** g = SYM_LOAD(&g_sym.gen[sym_gen_of((uint32_t)id)]);
+    return SYM_LOAD(sym_seg_slot(g, (uint32_t)id));
 }
 
 int64_t ray_sym_find_head(int64_t id) {
     if (!ray_sym_is_dotted(id)) return -1;
-    ray_t* block = atomic_load_explicit(sym_seg_slot((uint32_t)id), memory_order_acquire);
+    ray_t* block = sym_segs_block(id);
     if (block) return ((const int64_t*)ray_data(block))[0];
-    ray_t* name = sym_atom((uint32_t)id);
+    ray_t* name = sym_get(id);
     const char* p = ray_str_ptr(name);
     return ray_sym_find(p, sym_part_len(p, ray_str_len(name)));
 }
 
 int ray_sym_segs(int64_t id, const int64_t** out_segs) {
     if (!ray_sym_is_dotted(id)) return 0;
-    _Atomic(ray_t*)* slot = sym_seg_slot((uint32_t)id);
-    ray_t* block = atomic_load_explicit(slot, memory_order_acquire);
-    if (!block) {
-        sym_lock();
-        block = atomic_load_explicit(slot, memory_order_relaxed);
-        if (!block) block = sym_cache_segments((uint32_t)id);
-        sym_unlock();
-        if (!block) return 0;
-    }
+    ray_t* block = sym_segs_block(id);
+    if (!block && !(block = sym_cache_segments(id, sym_get(id)))) return 0;
     if (out_segs) *out_segs = ray_data(block);
     return (int)block->len;
 }
 
 int64_t ray_sym_find(const char* str, size_t len) {
-    if (!ray_sym_count()) return -1;
+    sym_tab_t* root = SYM_LOAD(&g_sym.root);
+    if (!root) return -1;
     len = sym_name_len(str, len);
     uint32_t hash = (uint32_t)ray_hash_bytes(str, len);
-    sym_lock();
-    int64_t id = sym_probe(hash, str, len);
-    sym_unlock();
-    return id;
+    sym_cur_t cur = sym_cur(root, hash);
+    ray_t* e = sym_probe(&cur, hash, str, len, NULL, 0);
+    return e ? sym_entry_id(e) : -1;
 }
 
 ray_t* ray_sym_str(int64_t id) {
-    return (uint64_t)id < ray_sym_count() ? sym_atom((uint32_t)id) : NULL;
+    return sym_get(id);
 }
 
 uint32_t ray_sym_stats(size_t* bytes) {
-    sym_lock();
     uint32_t count = ray_sym_count();
-    *bytes = ray_sys_mapped_bytes(g_sym.buckets) + ray_arena_mapped_bytes(g_sym.arena);
-    for (size_t k = 0; k < sizeof g_sym.gen / sizeof g_sym.gen[0]; k++)
-        *bytes += ray_sys_mapped_bytes(g_sym.gen[k].strings);
-    sym_unlock();
+    *bytes = 0;
+    if (!count) return 0;
+    for (sym_tab_t* t = SYM_LOAD(&g_sym.first); t; t = SYM_LOAD(&t->next)) *bytes += ray_sys_mapped_bytes(t);
+    for (uint32_t k = 0; k < SYM_NGEN; k++) *bytes += ray_sys_mapped_bytes(SYM_LOAD(&g_sym.gen[k]));
+    for (sym_chunk_t* c = SYM_LOAD(&g_sym.chunks); c; c = c->next) *bytes += ray_sys_mapped_bytes(c);
     return count;
 }
 
 bool ray_sym_ensure_cap(uint32_t needed) {
-    sym_lock();
-    uint32_t n = g_sym.str_count;
-    bool ok = n && (needed <= n || sym_reserve_capacity(needed - n, 0));
-    sym_unlock();
-    return ok;
+    return ray_sym_count() && sym_gen_reserve(needed) && sym_hash_reserve(needed);
 }
 
 /* IPC, casts and loaders may all supply slices that die immediately.
