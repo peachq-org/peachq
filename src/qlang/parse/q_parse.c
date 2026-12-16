@@ -24,7 +24,7 @@
 #include "qlang/base/q_type.h"
 #include "qlang/base/q_classic.h"
 #include "qlang/parse/q_tok.h"    /* q_tok_literal, q_tok_word, q_tok_word_starts — the literal scanner */
-#include "qlang/q_registry.h" /* q_registry_lookup_name, q_registry_is_infix, Q_DYADIC */
+#include "qlang/q_registry.h" /* q_registry_lookup, q_registry_is_infix, Q_DYADIC */
 #include "qlang/q_ops.h"      /* q_ops_find — the static lexical manifest */
 #include "qlang/q_prim.h"     /* q_list_collapse_atoms — a qSQL dict's constant values */
 #include "qlang/q_env.h"      /* q_env_ident_ok — a captured marker must be a q name */
@@ -32,7 +32,8 @@
 #include "qlang/eval/q_eval.h" /* q_eval_apply_is_fn(val) */
 #include "qlang/eval/q_dbg.h"  /* q_dbg_statement_origin / q_dbg_booting — the lambda's provenance */
 #include "qlang/eval/q_pattern.h"
-#include "table/sym.h"       /* ray_sym_vec_cell — qSQL dict-key/col names */
+#include "table/sym.h"       /* ray_sym_vec_cell, ray_sym_intern_prehashed */
+#include "ops/hash.h"        /* ray_hash_bytes — the interner's own hash of a spelling */
 #include <ctype.h>       /* isalpha — the `<letter>)` intake prefix */
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,47 +44,81 @@
 #include "qlang/parse/q_parse_internal.h"
 
 
-/* ===== parse-error escape =====================================================
- * kparser die()s (exit) on malformed input.  A REPL must not exit, so a
- * malformed parse longjmps back to its entry point, whose handler answers
- * die_answer().  die_err is the one longjmp; the others only stage its class
- * and payload. */
-static jmp_buf q_err_jmp;
-static q_err_e g_die_class = QE_PARSE;
+/* ===== parse state ===========================================================
+ * What one parse writes lives in g_run, one per thread, so two threads can parse at once.  What stays file static
+ * is written once, by init_class at the first parse, and only read after: the byte classes and the fixed ids. */
 
-/* a classed error whose TEXT is the payload — the handler answers q_err_signal:
- * a refused k-unary glyph AS the class (`$42` -> '$, `+d` -> '+, the
- * offending-text-itself shape of undefined names, basics/parsetrees.md) and
- * kx 4.0's `dup names for cols/groups b` (qsql.md:168) */
-static ray_t *g_die_payload = NULL;   /* owned charv across the longjmp */
+typedef struct {
+    TKind  kind;
+    int    start, len;
+    ray_t *k;      /* owned by the token until the parser lifts it (sets NULL) */
+    int    capture;   /* a sql/SELECT text literal: parse_base lowers it through text_capture */
+    int    name;      /* a name's g_run.names entry, else -1 */
+} Token;
+
+typedef struct { Token *t; int n; } Tokens;
+
+/* One of the statement's distinct spellings (a name, verb or symbol item), interned at its first sight, and what the
+ * parser asks of a name, answered once: its `.q` or registry keyword and whether it stands infix (-1 not yet asked). */
+typedef struct { int start, len; uint32_t hash, at; int64_t id; ray_t *kw; int8_t kw_known, infix; } Name;
+
+typedef struct pend { ray_t *v; struct pend *prev; int heap; } pend_t;
+struct Parser;
+
+/* the spellings a statement usually has, and the parked refs a parse usually holds, need no heap */
+enum { NAMES_INLINE = 128, PEND_INLINE = 64 };
+
+static _Thread_local struct {
+    /* kparser die()s (exit) on malformed input.  A REPL must not exit, so a malformed parse longjmps back to its entry
+     * point, whose handler answers die_answer().  die_err is the one longjmp; the others only stage its class and
+     * payload. */
+    jmp_buf jmp;
+    q_err_e die_class;
+    /* a classed error whose TEXT is the payload, owned across the longjmp — the handler answers q_err_signal: a refused
+     * k-unary glyph AS the class (`$42` -> '$, `+d` -> '+, the offending-text-itself shape of undefined names,
+     * basics/parsetrees.md) and kx 4.0's `dup names for cols/groups b` (qsql.md:168) */
+    ray_t *die_payload;
+    const char *die_msg;   /* q_die's call-site text: the error stays a bare 'parse, a tool may show why */
+    int die_at;            /* the die token's source offset when the parser knows it: the error frame's caret */
+    /* the live token buffer, so a die (which unwinds past the normal free_tokens call) can still release it */
+    Tokens toks;
+    int scan_open_str;     /* the last scan ran off the end inside a string literal */
+    int scan_open_lit;     /* … or inside a text literal: its fence length */
+    int scan_tok;          /* where the token being scanned starts: a scan die with no caret stopped there */
+    int scan_words;        /* q_parse_tokens is scanning: a number word is a span, read or not (kdb's -4!) */
+    struct {
+        Name *e; int n, cap; int32_t *slot; uint32_t mask;
+        Name e0[NAMES_INLINE]; int32_t slot0[2 * NAMES_INLINE];
+    } names;   /* the statement's spellings */
+    /* The caret table (basics/debug.md): every application node, name reference and signal built, with the source
+     * offset of its head token.  A lambda takes the entries made inside its body as it closes; the statement takes
+     * the rest. */
+    struct { ray_t **node; int *at; int n, cap; } pos;
+    pend_t *pend;               /* the die-path guard's parked refs: LIFO, the first PEND_INLINE in pend0 */
+    pend_t pend0[PEND_INLINE];
+    int pend_used;
+    struct Parser *parser;      /* parse_text's, while it runs: the token a die stopped at */
+} g_run = { .die_class = QE_PARSE, .die_at = -1 };
 
 static _Noreturn void die_err(q_err_e cls) {
-    g_die_class = cls;
-    longjmp(q_err_jmp, 1);
+    g_run.die_class = cls;
+    longjmp(g_run.jmp, 1);
 }
 
-static const char *g_die_msg;   /* q_die's call-site text: the error stays a bare 'parse, a tool may show why */
 static const char DIE_OOM[] = "out of memory";
 
 static _Noreturn void q_die(const char *msg) {
-    g_die_msg = msg;
+    g_run.die_msg = msg;
     die_err(QE_PARSE);
 }
 
 static _Noreturn void die_signal(q_err_e cls, const char *p, size_t n) {
-    g_die_payload = ray_charv(p, (int64_t)n);
+    g_run.die_payload = ray_charv(p, (int64_t)n);
     die_err(cls);
 }
 
-static int g_die_at = -1;   /* the die token's source offset when the parser knows it: the error frame's caret */
 
 /* ===== ray_t leaf builders =================================================== */
-
-/* name reference (ATTR_QUOTED clear): resolved by eval.  A verb is one too —
- * monadic vs dyadic is a valence decision, so kparser's KV1/KV2 split is gone. */
-static ray_t *i_name(const char *s, int len) {
-    return ray_sym(ray_sym_intern_runtime(s, (size_t)len));
-}
 
 /* An iterator IS a value (103h, basics/datatypes.md), so the scanner hands
  * the parser the immutable registry value rather than a name-ref marker —
@@ -104,12 +139,12 @@ static ray_t *nameref_str(const ray_t *v) {
     return sym_is_nameref(v) ? ray_sym_str(v->i64) : NULL;
 }
 
-/* True iff v is a NAME-REF sym spelled exactly s — the one home for the
- * "compare a sym to a spelling" walk the tree checks repeat (`;` statement
- * heads, `:` alias heads, the `::` token, the join `,`). */
-static int sym_name_is(const ray_t *v, const char *s) {
-    return sym_is_nameref(v) && v->i64 == ray_sym_intern_runtime(s, strlen(s));
-}
+static int sym_is_id(const ray_t *v, int64_t id) { return sym_is_nameref(v) && v->i64 == id; }
+
+/* the fixed ids (q_ops_sym) of the manifest spellings the parser tests tokens for */
+static struct { int64_t colon, comma, lt, gt, at, dot, where, distinct; } g_op_id;
+
+static int64_t op_id(const char *g) { return q_ops_sym(q_ops_find(g, (int)strlen(g))); }
 
 /* THE MONADIC MARKER, one home.  A trailing `:` on a spelling whose remainder
  * is a GLYPH manifest row is the unary-form marker (basics/variadic.md "The
@@ -131,16 +166,14 @@ static const q_op_t *marker_row(const char *nm, size_t len) {
 static ray_t *embed_sym(ray_t *sym, q_valence_t val) {
     ray_t *s = nameref_str(sym);
     if (!s) return sym;
-    const char *nm = ray_str_ptr(s);
-    size_t nl = ray_str_len(s);
     /* `::` IS the identity value wherever it lands (a tree carries values, never a `::` symbol: the global-assign
      * head, an empty call, a bare term) */
-    if (nl == 2 && nm[0] == ':' && nm[1] == ':') { ray_release(s); ray_release(sym); return RAY_NULL_OBJ; }
+    if (sym->i64 == Q_SYM_DCOLON) { ray_release(s); ray_release(sym); return RAY_NULL_OBJ; }
     /* the marker IS the valence, so it wins over whatever the SITE asked for —
      * `(*:)`, `*:[x]` and `@[|:;x]` all reach here as operands, asking dyadic */
-    if (marker_row(nm, nl)) { val = Q_MONADIC; nl--; }   /* "+:"->"+", "0::"->"0:" */
-    ray_t *hit = q_registry_lookup_name(nm, nl, val);
+    const q_op_t *marked = marker_row(ray_str_ptr(s), ray_str_len(s));   /* "+:"->"+", "0::"->"0:" */
     ray_release(s);
+    ray_t *hit = marked ? q_registry_lookup(q_ops_sym(marked), Q_MONADIC) : q_registry_lookup(sym->i64, val);
     if (!hit) hit = q_registry_keyword(sym->i64);
     /* q.q-hosted (QK_QSRC) carriers embed too: eval retains a non-sym head as a
      * value rather than re-walking it (#351) */
@@ -151,7 +184,7 @@ static ray_t *embed_sym(ray_t *sym, q_valence_t val) {
 }
 
 static ray_t *embed_glyph(const char *g, q_valence_t val) {
-    return embed_sym(i_name(g, (int)strlen(g)), val);
+    return embed_sym(ray_sym(op_id(g)), val);
 }
 
 /* Append an already-interned symbol id to a RAY_SYM vector (W64 index width:
@@ -250,6 +283,7 @@ enum {
     CL_VERB   = 1 << 2,
     CL_ADVERB = 1 << 3,
     CL_WS     = 1 << 4,
+    CL_GLYPH0 = 1 << 5,   /* the first byte of some glyph spelling */
 };
 
 static uint8_t CLASS[256];
@@ -258,12 +292,16 @@ static int g_glyph_max;   /* the longest glyph spelling in the manifest */
 /* A byte starts a verb iff the manifest spells a one-byte glyph with it (CLAUDE.md rule 3: no scanner glyph list). */
 static void init_class(void) {
     if (g_glyph_max) return;
+    g_op_id.colon = op_id(":"); g_op_id.comma = op_id(","); g_op_id.lt = op_id("<"); g_op_id.gt = op_id(">");
+    g_op_id.at = op_id("@"); g_op_id.dot = op_id("."); g_op_id.where = op_id("where");
+    g_op_id.distinct = op_id("distinct");
     int n = 0;
     const q_op_t *ops = q_ops_table(&n);
     for (int i = 0; i < n; i++) {
         if (ops[i].lex != QLEX_GLYPH) continue;
         int l = (int)strlen(ops[i].name);
         if (l == 1) CLASS[(uint8_t)ops[i].name[0]] |= CL_VERB;
+        CLASS[(uint8_t)ops[i].name[0]] |= CL_GLYPH0;
         if (l > g_glyph_max) g_glyph_max = l;
     }
     for (int c = '0'; c <= '9'; c++) CLASS[c] |= CL_DIGIT;
@@ -281,23 +319,72 @@ static void init_class(void) {
 
 /* ===== scanner =============================================================== */
 
-typedef struct {
-    TKind  kind;
-    int    start, len;
-    ray_t *k;      /* owned by the token until the parser lifts it (sets NULL) */
-    int    capture;   /* a sql/SELECT text literal: parse_base lowers it through text_capture */
-} Token;
 
-typedef struct { Token *t; int n; } Tokens;
+static void names_reset(void) {
+    for (int i = 0; i < g_run.names.n; i++) g_run.names.slot[g_run.names.e[i].at] = -1;
+    g_run.names.n = 0;
+}
 
-/* Live token buffer, kept in a static so a q_die() longjmp (which unwinds past
- * the normal free_tokens call) can still release it — otherwise a malformed
- * input leaks the token array.  Updated as the scanner emits. */
-static Tokens g_toks = { NULL, 0 };
-static int g_scan_open_str;   /* the last scan ran off the end inside a string literal */
-static int g_scan_open_lit;   /* … or inside a text literal: its fence length */
-static int g_scan_tok;        /* where the token being scanned starts: a scan die with no caret stopped there */
-static int g_scan_words;      /* q_parse_tokens is scanning: a number word is a span, read or not (kdb's -4!) */
+static void names_free(void) {
+    if (g_run.names.e == g_run.names.e0) return;
+    free(g_run.names.e);
+    free(g_run.names.slot);
+    g_run.names.e = NULL;
+    g_run.names.slot = NULL;
+    g_run.names.n = g_run.names.cap = 0;
+}
+
+static void names_grow(void) {
+    int cap = g_run.names.cap ? 2 * g_run.names.cap : NAMES_INLINE, inl = cap == NAMES_INLINE;
+    Name *e = inl ? g_run.names.e0 : malloc((size_t)cap * sizeof *e);
+    int32_t *slot = inl ? g_run.names.slot0 : malloc((size_t)cap * 2 * sizeof *slot);
+    if (!inl && (!e || !slot)) { free(e); free(slot); q_die(DIE_OOM); }
+    int n = g_run.names.n;
+    if (n) memcpy(e, g_run.names.e, (size_t)n * sizeof *e);
+    if (g_run.names.e != g_run.names.e0) { free(g_run.names.e); free(g_run.names.slot); }
+    g_run.names.e = e;
+    g_run.names.slot = slot;
+    g_run.names.cap = cap;
+    g_run.names.mask = (uint32_t)cap * 2 - 1;
+    memset(slot, 0xFF, (size_t)cap * 2 * sizeof *slot);
+    for (int i = 0; i < g_run.names.n; i++) {
+        uint32_t j = g_run.names.e[i].hash & g_run.names.mask;
+        while (slot[j] >= 0) j = (j + 1) & g_run.names.mask;
+        slot[j] = i;
+        g_run.names.e[i].at = j;
+    }
+}
+
+/* the entry for the spelling src[start..start+len) */
+static int names_entry(const char *src, int start, int len) {
+    uint32_t h = (uint32_t)ray_hash_bytes(src + start, (size_t)len), j;
+    if (g_run.names.n == g_run.names.cap) names_grow();
+    for (j = h & g_run.names.mask; g_run.names.slot[j] >= 0; j = (j + 1) & g_run.names.mask) {
+        Name *e = &g_run.names.e[g_run.names.slot[j]];
+        if (e->hash == h && e->len == len && !memcmp(src + e->start, src + start, (size_t)len)) return g_run.names.slot[j];
+    }
+    int64_t id = ray_sym_intern_prehashed(h, src + start, (size_t)len);
+    g_run.names.e[g_run.names.n] = (Name){ start, len, h, j, id, NULL, 0, -1 };
+    g_run.names.slot[j] = g_run.names.n;
+    return g_run.names.n++;
+}
+
+static int64_t names_id(const char *src, int start, int len) {
+    int i = names_entry(src, start, len);
+    return g_run.names.e[i].id;
+}
+
+static int names_infix(const char *src, int i) {
+    Name *e = &g_run.names.e[i];
+    if (e->infix < 0) e->infix = (int8_t)q_registry_is_infix(src + e->start, (size_t)e->len);
+    return e->infix;
+}
+
+static ray_t *names_keyword(int i) {
+    Name *e = &g_run.names.e[i];
+    if (!e->kw_known) { e->kw = q_registry_keyword(e->id); e->kw_known = 1; }
+    return e->kw;
+}
 
 /* Whole literals (numeric / boolean / byte / guid / temporal) are scanned and
  * BUILT by q_tok.c — the single string->value home the `$` Tok scanners already
@@ -305,7 +392,7 @@ static int g_scan_words;      /* q_parse_tokens is scanning: a number word is a 
  * malformed one (`'0Wd`). */
 static ray_t *scan_num_literal(const char *src, int *p) {
     int bad = 0;
-    if (g_scan_words) { *p = q_tok_word(src, *p); return NULL; }
+    if (g_run.scan_words) { *p = q_tok_word(src, *p); return NULL; }
     ray_t *v = q_tok_literal(src, p, &bad);
     if (!v) die_signal(QE_NAME, src + *p, (size_t)bad);
     if (RAY_IS_ERR(v)) { ray_release(v); die_err(QE_WSFULL); }
@@ -328,9 +415,9 @@ static int str_escape(const char *s, char *out) {
 static ray_t *scan_string(const char *src, int *p) {
     int s = *p + 1, e = s, dl = 0;
     while (src[e] && src[e] != '"') e += src[e] == '\\' && src[e + 1] ? 2 : 1;
-    if (src[e] != '"') { g_scan_open_str = 1; g_die_at = s - 1; q_die("unterminated string"); }
+    if (src[e] != '"') { g_run.scan_open_str = 1; g_run.die_at = s - 1; q_die("unterminated string"); }
     *p = e + 1;
-    if (g_scan_words) return NULL;
+    if (g_run.scan_words) return NULL;
     char *db = malloc((size_t)(e - s) + 1);
     if (!db) q_die(DIE_OOM);
     for (int i = s, k = 1; i < e; i += k, dl++) {
@@ -372,7 +459,7 @@ static ray_t *scan_text_literal(const char *src, int *pp, int *capture) {
     if (!s) return NULL;
     int e = s;
     for (;;) {
-        if (!src[e]) { g_scan_open_lit = n; q_die("unterminated literal"); }
+        if (!src[e]) { g_run.scan_open_lit = n; q_die("unterminated literal"); }
         if (src[e] != '`') { e++; continue; }
         int r = e;
         while (src[r] == '`') r++;
@@ -394,21 +481,22 @@ static int glyph_len(const char *s) {
 }
 
 static Tokens scan(const char *src) {
+    names_reset();
     Token *toks = NULL;
     int n = 0, cap = 0;
     int p = 0;
     int noun_pos = 0, in_sig = 0;
 
 /* KK runs FIRST: a literal payload advances p (so .len is only right after it) and may q_die (the deferred `0we`
- * float-infinity literal) before the slot exists.  g_toks.t follows every realloc so the longjmp handler frees the
- * live buffer; g_toks.n stays at the OLD count until the slot is stored. */
+ * float-infinity literal) before the slot exists.  g_run.toks.t follows every realloc so the longjmp handler frees the
+ * live buffer; g_run.toks.n stays at the OLD count until the slot is stored. */
 #define EMIT(TK, KK) do { \
         ray_t *kk_ = (KK); \
         if (n >= cap) { cap = cap ? cap * 2 : 32; toks = realloc(toks, (size_t)cap * sizeof(Token)); \
                         if (!toks) { if (kk_) ray_release(kk_); q_die(DIE_OOM); } \
-                        g_toks.t = toks; } \
-        toks[n++] = (Token){ .kind = (TK), .start = start, .len = p - start, .k = kk_ }; \
-        g_toks.n = n; \
+                        g_run.toks.t = toks; } \
+        toks[n++] = (Token){ .kind = (TK), .start = start, .len = p - start, .k = kk_, .name = -1 }; \
+        g_run.toks.n = n; \
     } while (0)
 
     for (;;) {
@@ -422,7 +510,7 @@ static Tokens scan(const char *src) {
         int leading_ws = (p == 0) || (p != ws0) || (src[p - 1] == '\n');
 
         int start = p;
-        g_scan_tok = p;
+        g_run.scan_tok = p;
         char c = src[p];
         uint8_t cl = CLASS[(uint8_t)c];
         ray_t *lit;
@@ -438,7 +526,7 @@ static Tokens scan(const char *src) {
         /* A glyph is the longest manifest spelling at p.  It may start with a digit (`0:` File Text, `1:` File
          * Binary, `2:` Dynamic Load), which can never start a clock literal: every clock needs two hour digits. */
         int name_start = ((cl & CL_ALPHA) && !q_parse_drop_lead(c)) || (c == '.' && (CLASS[(uint8_t)src[p+1]] & CL_ALPHA));
-        int g = lead || name_start ? 0 : glyph_len(src + p);
+        int g = lead || name_start || !(cl & CL_GLYPH0) ? 0 : glyph_len(src + p);
         if (g) {
             /* A trailing `:` is the MONADIC MARKER, kept in the token so the tree displays kdb-style (`+:` `0::`) and
              * the parser embeds the monadic row; `::` is also the generic null / global-assign verb, the same
@@ -447,7 +535,7 @@ static Tokens scan(const char *src) {
             int marked = src[p + g] == ':';
             p += g + marked;
             if (marked && !(g == 1 && c == ':') && src[p] == ':') p++;
-            EMIT(T_VERB, i_name(src + start, g + marked));
+            EMIT(T_VERB, ray_sym(names_id(src, start, g + marked)));
             noun_pos = 0;
         }
         else if ((cl & CL_DIGIT) || lead) {
@@ -467,14 +555,11 @@ static Tokens scan(const char *src) {
              * `a xexp' b` has): a prefix, standalone or BINDING `div` stays a name-ref noun — else the
              * reserved-name gate never sees a name to refuse, and the `:` is
              * silently discarded (`w[1] div:3` computing `2 div 3`). */
-            if ((noun_pos || (CLASS[(uint8_t)src[p]] & CL_ADVERB)) && !lone_colon_next(src, p) &&
-                q_registry_is_infix(src + start, (size_t)len)) {
-                EMIT(T_VERB, i_name(src + start, len));
-                noun_pos = 0;
-            } else {
-                EMIT(T_NOUN, i_name(src + start, len));
-                noun_pos = 1;
-            }
+            int nm = names_entry(src, start, len), verb = (noun_pos || (CLASS[(uint8_t)src[p]] & CL_ADVERB)) &&
+                                                       !lone_colon_next(src, p) && names_infix(src, nm);
+            EMIT(verb ? T_VERB : T_NOUN, ray_sym(g_run.names.e[nm].id));
+            toks[n - 1].name = nm;
+            noun_pos = !verb;
         }
         else if (c == '"') {
             EMIT(T_NOUN, scan_string(src, &p));
@@ -505,7 +590,7 @@ static Tokens scan(const char *src) {
                     while ((CLASS[(uint8_t)src[p]] & (CL_ALPHA | CL_DIGIT)) || src[p] == '.' || src[p] == ':' ||
                            (src[p] == '/' && colon))
                         colon |= src[p++] == ':';
-                int64_t id = ray_sym_intern_runtime(src + s, (size_t)(p - s));
+                int64_t id = names_id(src, s, p - s);
                 if (count == 0) {
                     first = symlit_id(id);
                 } else {
@@ -551,7 +636,7 @@ static Tokens scan(const char *src) {
             /* Unknown byte (string quote, hex, stray char, non-ASCII): error
              * rather than silently skip it — a dropped byte turns unsupported
              * q into a false "parse OK". */
-            default:  g_die_at = p; q_die("unexpected character");
+            default:  g_run.die_at = p; q_die("unexpected character");
             }
             p++;
             EMIT(kk, NULL);
@@ -560,8 +645,8 @@ static Tokens scan(const char *src) {
 
     if (n >= cap) { cap = cap ? cap * 2 : 32; toks = realloc(toks, (size_t)cap * sizeof(Token));
                     if (!toks) q_die(DIE_OOM); }
-    toks[n++] = (Token){ .kind = T_EOF, .start = p, .len = 0, .k = NULL };
-    g_toks.t = toks; g_toks.n = n;
+    toks[n++] = (Token){ .kind = T_EOF, .start = p, .len = 0, .k = NULL, .name = -1 };
+    g_run.toks.t = toks; g_run.toks.n = n;
 #undef EMIT
     return (Tokens){ toks, n };
 }
@@ -584,47 +669,44 @@ typedef enum { R_NONE, R_NOUN, R_VERB } Role;
 typedef struct { Role role; ray_t *v; int train; int glyph; int at; /* source offset of the term's head token */ } P;
 static const P EMPTY = { R_NONE, NULL, 0, 0, 0 };
 
-/* The caret table (basics/debug.md): every application node, name reference and signal built, with the source
- * offset of its head token.  A lambda takes the entries made inside its body as it closes; the statement takes
- * the rest.  Static like g_toks so a q_die unwind can drop it. */
-static struct { ray_t **node; int *at; int n, cap; } g_pos;
 
 static void pos_note(ray_t *node, int at) {
     if (!node || RAY_IS_ERR(node)) return;
-    if (g_pos.n == g_pos.cap) {
-        int cap = g_pos.cap ? 2 * g_pos.cap : 64;
-        ray_t **nd = (ray_t **)realloc(g_pos.node, (size_t)cap * sizeof *nd);
-        int *at2 = (int *)realloc(g_pos.at, (size_t)cap * sizeof *at2);
-        if (nd) g_pos.node = nd;
-        if (at2) g_pos.at = at2;
+    if (g_run.pos.n == g_run.pos.cap) {
+        int cap = g_run.pos.cap ? 2 * g_run.pos.cap : 64;
+        ray_t **nd = (ray_t **)realloc(g_run.pos.node, (size_t)cap * sizeof *nd);
+        int *at2 = (int *)realloc(g_run.pos.at, (size_t)cap * sizeof *at2);
+        if (nd) g_run.pos.node = nd;
+        if (at2) g_run.pos.at = at2;
         if (!nd || !at2) q_die(DIE_OOM);
-        g_pos.cap = cap;
+        g_run.pos.cap = cap;
     }
-    g_pos.node[g_pos.n] = node;
-    g_pos.at[g_pos.n++] = at;
+    g_run.pos.node[g_run.pos.n] = node;
+    g_run.pos.at[g_run.pos.n++] = at;
 }
 
 /* the entries from `from` on as an OWNED i64 (node; at - base) pair vector, the table truncated back to `from` */
 static ray_t *pos_take(int from, int base) {
-    int n = g_pos.n - from;
+    int n = g_run.pos.n - from;
     ray_t *v = ray_vec_new(RAY_I64, n > 0 ? 2 * n : 1);
-    for (int i = from; v && !RAY_IS_ERR(v) && i < g_pos.n; i++) {
-        int64_t ptr = (int64_t)(uintptr_t)g_pos.node[i], off = g_pos.at[i] - base;
-        v = ray_vec_append(v, &ptr);
-        if (v && !RAY_IS_ERR(v)) v = ray_vec_append(v, &off);
-    }
     if (!v || RAY_IS_ERR(v)) q_die(DIE_OOM);
-    g_pos.n = from;
+    int64_t *d = (int64_t *)ray_data(v);
+    for (int i = 0; i < n; i++) {
+        d[2 * i] = (int64_t)(uintptr_t)g_run.pos.node[from + i];
+        d[2 * i + 1] = g_run.pos.at[from + i] - base;
+    }
+    v->len = n > 0 ? 2 * n : 0;
+    g_run.pos.n = from;
     return v;
 }
 
 static void pos_drop(void) {
-    free(g_pos.node);
-    free(g_pos.at);
-    memset(&g_pos, 0, sizeof g_pos);
+    free(g_run.pos.node);
+    free(g_run.pos.at);
+    memset(&g_run.pos, 0, sizeof g_run.pos);
 }
 
-typedef struct {
+typedef struct Parser {
     const char *src;
     Tokens t;
     int    pos;
@@ -670,7 +752,7 @@ static void expect(Parser *p, TKind k, const char *msg) {
  * Brackets reset to Q_NONE structurally via parse_E — no save/restore stack. */
 typedef enum { Q_NONE, Q_SELECT, Q_BY, Q_FROM, Q_WHERE } QCtx;
 
-static int qtok_sym_is(const Token *tk, const char *s);      /* name atom == s */
+static int qtok_sym_is(const Token *tk, int64_t id);
 static int qtok_query_verb(const Token *tk);                 /* select/exec/update/delete -> QSQL_V_*, else -1 */
 static int qtok_is_join_comma(const Token *tk);              /* dyadic bare `,` only */
 
@@ -771,8 +853,8 @@ void q_ast_fill_empty_stmts(ray_t *ast) {
  * Pure token reads used by parse_base_q to decide where an ordinary-q phrase
  * must stop inside a qSQL clause.  All are inert while ctx == Q_NONE. */
 
-static int qtok_sym_is(const Token *tk, const char *s) {
-    return tk->kind == T_NOUN && sym_name_is(tk->k, s);
+static int qtok_sym_is(const Token *tk, int64_t id) {
+    return tk->kind == T_NOUN && sym_is_id(tk->k, id);
 }
 
 /* the qSQL query verbs, read off the manifest's syntax words in QSQL_V_* order: parse_base_q routes each into
@@ -784,7 +866,7 @@ static int qtok_query_verb(const Token *tk) {
 
 /* the dyadic bare join `,` verb token (NOT monadic enlist `,:`) */
 static int qtok_is_join_comma(const Token *tk) {
-    return tk->kind == T_VERB && sym_name_is(tk->k, ",");
+    return tk->kind == T_VERB && sym_is_id(tk->k, g_op_id.comma);
 }
 
 /* ===== source column names — the two shapes both column syntaxes read ========
@@ -920,7 +1002,6 @@ static ray_t *table_lit_dict(ray_t *defs, int project) {
     if (!lv) q_die("table literal: registry not initialized");
     int64_t n = q_count(defs);
     ray_t **ds = (ray_t **)ray_data(defs);
-    int64_t id_x = ray_sym_intern_runtime("x", 1);
     ray_t *keys = ray_sym_vec_new(RAY_SYM_W64, n > 0 ? n : 1);
     ray_t *vals = ray_list_new(n + 1);
     int elided = 0;
@@ -933,7 +1014,7 @@ static ray_t *table_lit_dict(ray_t *defs, int project) {
             ray_retain(ex);
         } else {
             nm = qsql_derive_alias(d);
-            nm = q_name_dedup(nm < 0 ? id_x : nm, (int64_t *)ray_data(keys), i);
+            nm = q_name_dedup(nm < 0 ? Q_SYM_ARGX : nm, (int64_t *)ray_data(keys), i);
             ex = alias_unbind(d);
         }
         keys = ray_vec_append(keys, &nm);
@@ -1043,14 +1124,14 @@ static int assign_target_at(Parser *p, int i) {
         }
     if (i >= p->t.n || p->t.t[i].kind != T_VERB) return 0;
     Token *t = &p->t.t[i];
-    if (!sym_name_is(t->k, "::") && !sym_name_is(t->k, ":") && !verb_marked(t->k)) return 0;
+    if (!sym_is_id(t->k, Q_SYM_DCOLON) && !sym_is_id(t->k, g_op_id.colon) && !verb_marked(t->k)) return 0;
     TKind after = i + 1 < p->t.n ? p->t.t[i + 1].kind : T_EOF;
     return after != T_EOF && after != T_SEMI && after != T_RPAREN && after != T_RBRACK && after != T_RBRACE &&
            after != T_ADVERB;
 }
 
 static int view_target_at(Parser *p, int i) {
-    return p->view && i == 1 && i < p->t.n && p->t.t[i].kind == T_VERB && sym_name_is(p->t.t[i].k, "::") && assign_target_at(p, i);
+    return p->view && i == 1 && i < p->t.n && p->t.t[i].kind == T_VERB && sym_is_id(p->t.t[i].k, Q_SYM_DCOLON) && assign_target_at(p, i);
 }
 
 /* ===== the parser's die-path leak guard ======================================
@@ -1060,29 +1141,30 @@ static int view_target_at(Parser *p, int i) {
  * what is still parked.  LIFO: each frame pops what it pushed before returning,
  * having moved the refs into its result or released them.
  *
- * The slot lives IN the frame, on the heap: longjmp resets the stack pointer,
- * so the handler's own calls reuse the abandoned parser frames as it walks —
- * a slot addressed into a caller's locals would be read after something else
- * had overwritten it. */
-typedef struct pend { ray_t *v; struct pend *prev; } pend_t;
-static pend_t *g_pend = NULL;
+ * The slot lives IN the frame, in g_run or on the heap: longjmp resets the stack
+ * pointer, so the handler's own calls reuse the abandoned parser frames as it
+ * walks — a slot addressed into a caller's locals would be read after something
+ * else had overwritten it. */
 
 /* the caller's handle on its in-flight ref, valid until its pop */
 static ray_t **pend_push(void) {
-    pend_t *f = (pend_t *)malloc(sizeof *f);
-    if (!f) q_die(DIE_OOM);
-    f->v = NULL; f->prev = g_pend; g_pend = f;
+    pend_t *f;
+    if (g_run.pend_used < PEND_INLINE) f = &g_run.pend0[g_run.pend_used++];
+    else if ((f = (pend_t *)malloc(sizeof *f))) f->heap = 1;
+    else q_die(DIE_OOM);
+    f->v = NULL; f->prev = g_run.pend; g_run.pend = f;
     return &f->v;
 }
-static void pend_pop(void) {                      /* success: just unlink */
-    pend_t *f = g_pend;
+static void pend_pop(void) {
+    pend_t *f = g_run.pend;
     if (!f) return;
-    g_pend = f->prev;
-    free(f);
+    g_run.pend = f->prev;
+    if (f->heap) free(f);
+    else g_run.pend_used--;
 }
 static void pend_unwind(void) {                   /* a die: release every ref */
-    while (g_pend) {
-        if (g_pend->v) ray_release(g_pend->v);
+    while (g_run.pend) {
+        if (g_run.pend->v) ray_release(g_run.pend->v);
         pend_pop();
     }
 }
@@ -1199,7 +1281,7 @@ static void parse_signature(Parser *p, ray_t **params, ray_t **pats) {
     p->xyz = xyz;
     p->globals = globals;
     p->lambda_depth = depth;
-    int64_t n = q_count(*sig), nul = ray_sym_intern_runtime("", 0), plain = 0;
+    int64_t n = q_count(*sig), nul = Q_SYM_EMPTY, plain = 0;
     if (n > 8) die_err(QE_PARAMS);   /* basics/errors.md: "Too many parameters (8 max)" */
     *params = ray_sym_vec_new(RAY_SYM_W64, 4);
     *pats = ray_list_new(n);
@@ -1236,7 +1318,7 @@ static void sig_local(int64_t id, void *ctx) {
  * globals resolve at CALL time, in the `\d` context the carrier records
  * (q_eval_apply_lambda_new's layout). */
 static ray_t *parse_lambda(Parser *p) {
-    int lb_start = cur(p)->start, mark = g_pos.n;
+    int lb_start = cur(p)->start, mark = g_run.pos.n;
     adv(p);
     ray_t **params = pend_push(), **pats = pend_push(), **body = pend_push();
     if (at(p, T_LBRACK)) parse_signature(p, params, pats);
@@ -1267,9 +1349,9 @@ static ray_t *parse_lambda(Parser *p) {
     if (!*params) {
         int hi = mine[2] > 0 ? 3 : mine[1] > 0 ? 2 : 1;
         *params = ray_sym_vec_new(RAY_SYM_W64, 4);
-        static const char *xyz[3] = { "x", "y", "z" };
+        static const int64_t xyz[3] = { Q_SYM_ARGX, Q_SYM_ARGY, Q_SYM_Z };
         for (int i = 0; i < hi; i++)
-            *params = symvec_add(*params, ray_sym_intern_runtime(xyz[i], 1));
+            *params = symvec_add(*params, xyz[i]);
     }
     int64_t bn = q_count(*body);
     ray_t **bs = (ray_t **)ray_data(*body);
@@ -1311,7 +1393,7 @@ static P parse_base(Parser *p) {
         ray_t *v = tk->k; tk->k = NULL;
         v = tk->capture ? text_capture(v, p->xyz) : noun_tree_value(v);
         adv(p);
-        ray_t *kw = sym_is_nameref(v) && !view_target_at(p, p->pos) ? q_registry_keyword(v->i64) : NULL;
+        ray_t *kw = sym_is_nameref(v) && !view_target_at(p, p->pos) ? names_keyword(tk->name) : NULL;
         if (kw && assign_target_at(p, p->pos)) {
             /* refused HERE, not at the write: dropping the entry later must not turn a parsed `k:` into a global */
             ray_release(v);
@@ -1383,7 +1465,7 @@ static ray_t *qsql_read_slots(Parser *p, int *lone) {
     ray_t **l = pend_push();
     *l = ray_list_new(2);
     do {
-        int dir = cur(p)->kind == T_VERB && (sym_name_is(cur(p)->k, "<") || sym_name_is(cur(p)->k, ">"))
+        int dir = cur(p)->kind == T_VERB && (sym_is_id(cur(p)->k, g_op_id.lt) || sym_is_id(cur(p)->k, g_op_id.gt))
                       ? p->src[cur(p)->start] : 0;
         if (dir) adv(p);
         ray_t *e = parse_e(p, Q_NONE).v;
@@ -1461,15 +1543,15 @@ static P parse_query(Parser *p, QCtx ctx) {
      * distinct as that ordinary verb; b holds 1b OR the by-dict, so only with no
      * By phrase is it lifted back off into b (wp/disaster-floods:274,
      * kb/programming-examples.md:120 write `select distinct c by g`). */
-    int dist = verb == QSQL_V_SELECT && qtok_sym_is(cur(p), "distinct") &&
+    int dist = verb == QSQL_V_SELECT && qtok_sym_is(cur(p), g_op_id.distinct) &&
                !(p->pos + 1 < p->t.n && p->t.t[p->pos + 1].kind == T_VERB &&
-                 sym_name_is(p->t.t[p->pos + 1].k, ":"));
+                 sym_is_id(p->t.t[p->pos + 1].k, g_op_id.colon));
 
     /* select-phrase list: stops at by / from */
     *a = parse_phrase_list(p, Q_SELECT);
     if (q_count(*a) > QSQL_MAXCOLS) die_err(QE_LIMIT);
-    if (dist && !qtok_sym_is(cur(p), "by")) {
-        ray_t *dv = q_registry_lookup_name("distinct", 8, Q_MONADIC), **ap = (ray_t **)ray_data(*a);
+    if (dist && !qtok_sym_is(cur(p), Q_SYM_BY)) {
+        ray_t *dv = q_registry_lookup(g_op_id.distinct, Q_MONADIC), **ap = (ray_t **)ray_data(*a);
         int64_t an = q_count(*a);
         if (ap[0] == dv) {
             ray_t *rest = ray_list_new(an > 1 ? an - 1 : 1);
@@ -1496,7 +1578,7 @@ static P parse_query(Parser *p, QCtx ctx) {
 
     /* optional by-phrase list: stops at from.  delete has NO By clause
      * (ref/delete.md's template omits it; kdb rejects at parse) */
-    if (qtok_sym_is(cur(p), "by")) {
+    if (qtok_sym_is(cur(p), Q_SYM_BY)) {
         if (verb == QSQL_V_DELETE) q_die("qsql: by is not a delete clause");
         adv(p);
         *b = parse_phrase_list(p, Q_BY);
@@ -1505,7 +1587,7 @@ static P parse_query(Parser *p, QCtx ctx) {
     }
 
     /* mandatory from + the from-expression */
-    if (!qtok_sym_is(cur(p), "from")) q_die("qsql: expected from");
+    if (!qtok_sym_is(cur(p), Q_SYM_FROM)) q_die("qsql: expected from");
     adv(p);
     P tp = parse_e(p, Q_FROM);
     if (tp.role == R_NONE) q_die("qsql: expected table after from");
@@ -1513,7 +1595,7 @@ static P parse_query(Parser *p, QCtx ctx) {
 
     /* optional where-phrase list: runs to the statement end, or to a by/from that
      * parse_base_q hands to an enclosing query */
-    if (qtok_sym_is(cur(p), "where")) {
+    if (qtok_sym_is(cur(p), g_op_id.where)) {
         adv(p);
         int open = p->by_open;
         p->by_open = ctx == Q_SELECT || (ctx == Q_WHERE && open);
@@ -1527,7 +1609,7 @@ static P parse_query(Parser *p, QCtx ctx) {
         Token *end = cur(p);
         if (end->kind != T_EOF && end->kind != T_SEMI && end->kind != T_RBRACK &&
             end->kind != T_RPAREN && end->kind != T_RBRACE &&
-            !qtok_sym_is(end, "by") && !qtok_sym_is(end, "from"))
+            !qtok_sym_is(end, Q_SYM_BY) && !qtok_sym_is(end, Q_SYM_FROM))
             q_die("qsql: unexpected token after query");
     }
 
@@ -1602,7 +1684,7 @@ static P parse_base_q(Parser *p, QCtx ctx) {
         /* reserved in every context (a syntax word; owner ruling 2026-11-08), unlike `from:` */
         if (assign_target_at(p, p->pos + 1)) die_err(QE_ASSIGN);
         P q = parse_query(p, ctx);
-        if (qtok_sym_is(cur(p), "from") && (ctx == Q_NONE || ctx == Q_FROM)) {
+        if (qtok_sym_is(cur(p), Q_SYM_FROM) && (ctx == Q_NONE || ctx == Q_FROM)) {
             ray_release(q.v);
             q_die("qsql: unexpected token after query");
         }
@@ -1611,7 +1693,7 @@ static P parse_base_q(Parser *p, QCtx ctx) {
     /* A clause word ends a phrase only where its clause can follow (ref/select.md: `select … by … from … where …`);
      * anywhere else it is the name or verb it spells: `seq where cond` before from, `select a from by b` (q 5,
      * q-lint refusals.cases:616, 1967). */
-    int is_by = qtok_sym_is(tk, "by"), is_from = qtok_sym_is(tk, "from"), is_where = qtok_sym_is(tk, "where");
+    int is_by = qtok_sym_is(tk, Q_SYM_BY), is_from = qtok_sym_is(tk, Q_SYM_FROM), is_where = qtok_sym_is(tk, g_op_id.where);
     if (ctx == Q_SELECT ? is_by || is_from : ctx == Q_BY ? is_from : ctx == Q_FROM ? is_where
                                            : ctx == Q_WHERE && ((is_by && p->by_open) || is_from))
         return EMPTY;
@@ -1731,7 +1813,7 @@ static P parse_e_body(Parser *p, QCtx ctx, int head) {
             /* kdb-published class: THE GLYPH AS SPELLED (`$42` -> '$, `+d` -> '+ — basics/parsetrees.md "//$ unary
              * form disabled in q"; `#:1 2 3` -> '#:, IsItQ 11_functions.q:67) */
             if (ak == T_NOUN || ak == T_LPAREN || ak == T_LBRACE || ak == T_VERB) {
-                g_die_at = st->start;
+                g_run.die_at = st->start;
                 die_signal(QE_NAME, &p->src[st->start], (size_t)st->len);
             }
         }
@@ -1758,20 +1840,19 @@ static int symvec_has(const ray_t *v, int64_t id) {
 
 static int lam_param(const Parser *p, int64_t id) {
     if (p->params) return symvec_has(p->params, id);
-    return id == ray_sym_intern_runtime("x", 1) || id == ray_sym_intern_runtime("y", 1) ||
-           id == ray_sym_intern_runtime("z", 1);
+    return id == Q_SYM_ARGX || id == Q_SYM_ARGY || id == Q_SYM_Z;
 }
 
 /* `a::1` then `a:1` in one lambda is a global used as a local: 'a at the local's target, at definition
  * (basics/debug.md §Errors, ChangesIn4.0.md).  Assignments are checked in evaluation order, so `a:1;a::2` (the
  * local first) stays legal — `::` on a local writes the local. */
 static void global_local_check(Parser *p, int64_t id, ray_t *verb, int at) {
-    int local = sym_name_is(verb, ":");
-    if (!p->globals || lam_param(p, id) || (!local && !sym_name_is(verb, "::"))) return;
+    int local = sym_is_id(verb, g_op_id.colon);
+    if (!p->globals || lam_param(p, id) || (!local && !sym_is_id(verb, Q_SYM_DCOLON))) return;
     ray_t *s = ray_sym_str(id);
     if (!s || !ray_str_len(s) || ray_str_ptr(s)[0] == '.') return;   /* dotted names are global by spelling */
     if (symvec_has(*p->globals, ~id)) return;                        /* a local already: `::` writes it */
-    if (local && symvec_has(*p->globals, id)) { g_die_at = at; die_signal(QE_NAME, ray_str_ptr(s), ray_str_len(s)); }
+    if (local && symvec_has(*p->globals, id)) { g_run.die_at = at; die_signal(QE_NAME, ray_str_ptr(s), ray_str_len(s)); }
     *p->globals = symvec_add(*p->globals, local ? ~id : id);
 }
 
@@ -1788,12 +1869,12 @@ static void pattern_local_check(int64_t id, void *ctx) {
  * outside a lambda).  An application such as `[`$"test"]` is no target (Dlnkjq).  The caller keeps both parked. */
 static void assign_check(Parser *p, ray_t *lhs, ray_t *verb, int at) {
     q_assign_target_t k = q_parse_assign_target(lhs);
-    int colon = sym_name_is(verb, ":") || verb_marked(verb);
+    int colon = sym_is_id(verb, g_op_id.colon) || verb_marked(verb);
     if (k == Q_TARGET_NONE ||
         (k == Q_TARGET_NAME && colon && p->lambda_depth > 0 && q_registry_is_reserved(lhs->i64)))
         die_err(QE_ASSIGN);
     if (k == Q_TARGET_NAME) global_local_check(p, lhs->i64, verb, at);
-    else if (sym_name_is(verb, ":"))
+    else if (sym_is_id(verb, g_op_id.colon))
         q_pattern_names(lhs, pattern_local_check, &(pattern_check_t){ p, verb, at });
 }
 
@@ -1803,7 +1884,7 @@ static P parse_infix(Parser *p, P t, P u, QCtx ctx) {
     park(u.v);
     P e = parse_e_at(p, ctx, 0);
     park(e.v);
-    int assign = verb_marked(u.v) || sym_name_is(u.v, ":") || sym_name_is(u.v, "::");
+    int assign = verb_marked(u.v) || sym_is_id(u.v, g_op_id.colon) || sym_is_id(u.v, Q_SYM_DCOLON);
     if (assign && e.v) assign_check(p, t.v, u.v, t.at);
     pend_pop();
     pend_pop();
@@ -1829,7 +1910,7 @@ static P parse_infix(Parser *p, P t, P u, QCtx ctx) {
     ray_t **d = root != u.v ? (ray_t **)ray_data(u.v) : NULL;
     int fuse = !e.v && !assign && q_eval_apply_is_fnval(t.v) &&
                (d ? q_eval_apply_is_fn(root) : sym_glyph_form(u.v) != GF_NONE) &&
-               !sym_name_is(u.v, "@") && !sym_name_is(u.v, ".");
+               !sym_is_id(u.v, g_op_id.at) && !sym_is_id(u.v, g_op_id.dot);
     u.v = embed_sym(u.v, Q_DYADIC);      /* the dyadic row; an `op:` marker selects the monad, kdb's assign-through head */
     if (fuse && !d) return compose_node(t.v, u.v);
     if (fuse) {
@@ -1861,7 +1942,7 @@ static P parse_juxt(P t, P e) {
         ray_release(t.v);
         ray_release(s);
         ray_release(e.v);
-        g_die_at = t.at;
+        g_run.die_at = t.at;
         die_signal(QE_NAME, &g, 1);
     }
     ray_release(s);
@@ -1931,7 +2012,7 @@ static P parse_e_from_body(Parser *p, P t, QCtx ctx) {
         if (t.role == R_VERB && t.v && t.v->type == RAY_LIST) t.train = 1;
         /* an infix name standing last is written as a verb too, so `-8!union` composes as `-8!~` does */
         Token *last = &p->t.t[p->pos - 1];
-        if (t.role == R_NOUN && last->kind == T_NOUN && q_registry_is_infix(p->src + last->start, (size_t)last->len))
+        if (t.role == R_NOUN && last->kind == T_NOUN && last->name >= 0 && names_infix(p->src, last->name))
             t.train = 1;
         return t;
     }
@@ -2094,7 +2175,7 @@ static ray_t *qsql_convert_expr(ray_t *x) {
 static ray_t *qsql_alias_dedup(int64_t id, ray_t **aliases, int na) {
     int64_t used[QSQL_MAXCOLS];
     for (int j = 0; j < na; j++) used[j] = aliases[j]->i64;
-    if (id < 0) id = ray_sym_intern_runtime("x", 1);
+    if (id < 0) id = Q_SYM_ARGX;
     return symlit_id(q_name_dedup(id, used, na));
 }
 
@@ -2277,25 +2358,27 @@ static ray_t *parse_phrase_list(Parser *p, QCtx ctx) {
  * the staged class (and payload) answered as the error. */
 static void parse_begin(void) {
     init_class();
-    g_die_at = -1;
-    g_die_msg = NULL;
-    g_scan_words = 0;
-    g_toks.t = NULL;
-    g_toks.n = 0;
+    g_run.die_at = -1;
+    g_run.die_msg = NULL;
+    g_run.scan_words = 0;
+    g_run.toks.t = NULL;
+    g_run.toks.n = 0;
 }
 
+/* a parse ends holding no heap: the state is per thread, and a thread may never parse again */
 static void drop_tokens(void) {
-    free_tokens(g_toks);
-    g_toks.t = NULL;
-    g_toks.n = 0;
+    free_tokens(g_run.toks);
+    g_run.toks.t = NULL;
+    g_run.toks.n = 0;
     pos_drop();
+    names_free();
 }
 
 static ray_t *die_error(void) {
-    q_err_e cls = g_die_class; g_die_class = QE_PARSE;
-    if (!g_die_payload) return q_err(cls);
-    ray_t *e = q_err_signal(cls, g_die_payload);
-    ray_release(g_die_payload); g_die_payload = NULL;
+    q_err_e cls = g_run.die_class; g_run.die_class = QE_PARSE;
+    if (!g_run.die_payload) return q_err(cls);
+    ray_t *e = q_err_signal(cls, g_run.die_payload);
+    ray_release(g_run.die_payload); g_run.die_payload = NULL;
     return e;
 }
 
@@ -2313,7 +2396,7 @@ ray_t *q_qsql_normalize_probe(const char *src, int ctx, int verb) {
     if (!q_registry_ready())
         return q_err(QE_INIT);
     parse_begin();
-    if (setjmp(q_err_jmp)) return die_answer();
+    if (setjmp(g_run.jmp)) return die_answer();
     Parser p = { .src = src, .t = scan(src) };
     /* pend-held across normalize: qsql_norm_delete_a can q_die on a non-name
      * phrase (parse_query prevalidates; this probe does not) */
@@ -2368,7 +2451,7 @@ static ray_t *parse_E(Parser *p, ray_t **spans) {
 /* `(name; text)` — a keyword head (`system`, `value`) is its value, as anywhere in a tree; a handler head is a NAME
  * ref, so an undefined one fails as ordinary resolution (`'.g.e`).  Consumes `arg`. */
 static ray_t *intake_tree(const char *name, size_t nl, ray_t *arg) {
-    ray_t *xs[2] = { embed_sym(i_name(name, (int)nl), Q_MONADIC), arg };
+    ray_t *xs[2] = { embed_sym(ray_sym(ray_sym_intern_runtime(name, nl)), Q_MONADIC), arg };
     return q_list(xs, 2);
 }
 
@@ -2425,7 +2508,7 @@ ray_t *q_parse_lang_tree(char letter, const char *p, int64_t n) {
     }
     if (letter == 's') {
         parse_begin();
-        if (setjmp(q_err_jmp)) return die_answer();
+        if (setjmp(g_run.jmp)) return die_answer();
         return intake_tree(nm, 4, text_capture(ray_charv(p, n), NULL));
     }
     return intake_tree(nm, 4, ray_charv(p, n));
@@ -2496,26 +2579,25 @@ static ray_t *parse_door(const char *text, ray_t **pos, int view) {
 }
 
 /* shift: how far the intake moved src past the caller's text, so the statement's caret offsets index THAT text */
-static Parser *g_parser;   /* parse_text's, while it runs: the token a die stopped at */
 
 static ray_t *parse_text(const char *src, ray_t **pos, int shift, int view) {
     parse_begin();
-    g_parser = NULL;
-    if (setjmp(q_err_jmp)) {
-        if (g_die_at < 0 && g_parser) {   /* unwitnessed column: the first token the parser could not take */
-            int k = g_parser->pos < g_parser->t.n ? g_parser->pos : g_parser->t.n - 1;
+    g_run.parser = NULL;
+    if (setjmp(g_run.jmp)) {
+        if (g_run.die_at < 0 && g_run.parser) {   /* unwitnessed column: the first token the parser could not take */
+            int k = g_run.parser->pos < g_run.parser->t.n ? g_run.parser->pos : g_run.parser->t.n - 1;
             int n = (int)strlen(src);
-            g_die_at = k >= 0 && g_parser->t.t[k].start < n ? g_parser->t.t[k].start : n - 1;
+            g_run.die_at = k >= 0 && g_run.parser->t.t[k].start < n ? g_run.parser->t.t[k].start : n - 1;
         }
-        g_parser = NULL;
-        int64_t die[2] = { 0, g_die_at + shift };   /* node NULL: the die token, frame [0]'s caret */
-        if (pos && g_die_at >= 0) *pos = ray_vec_from_raw(RAY_I64, die, 2);
+        g_run.parser = NULL;
+        int64_t die[2] = { 0, g_run.die_at + shift };   /* node NULL: the die token, frame [0]'s caret */
+        if (pos && g_run.die_at >= 0) *pos = ray_vec_from_raw(RAY_I64, die, 2);
         return die_answer();
     }
     Parser p = { .src = src, .t = scan(src), .view = view };
-    g_parser = &p;
+    g_run.parser = &p;
     ray_t *e = parse_E(&p, NULL);
-    g_parser = NULL;
+    g_run.parser = NULL;
     int whole = at(&p, T_EOF);
     int stop = !whole && p.pos < p.t.n ? p.t.t[p.pos].start : -1;   /* the token after the whole expression */
     if (pos && whole) *pos = pos_take(0, -shift);
@@ -2576,8 +2658,8 @@ ray_t *q_parse_tokens(const char *src, int64_t n) {
     if (n > INT_MAX - 1) return q_err(QE_DOMAIN);
     if (!q_registry_ready()) return q_err(QE_INIT);
     parse_begin();
-    if (setjmp(q_err_jmp)) return die_answer();
-    g_scan_words = 1;
+    if (setjmp(g_run.jmp)) return die_answer();
+    g_run.scan_words = 1;
     Tokens ts = scan(src);
     if (!nests(ts.t, ts.n)) q_die("unbalanced bracket");
     ray_t *l = ray_list_new(ts.n > 1 ? ts.n * 2 : 1);
@@ -2594,16 +2676,16 @@ ray_t *q_parse_tokens(const char *src, int64_t n) {
 
 static void open_scan(q_parse_open_t *st, const char *src) {
     parse_begin();
-    g_scan_open_str = 0;
-    g_scan_open_lit = 0;
-    if (setjmp(q_err_jmp)) {
+    g_run.scan_open_str = 0;
+    g_run.scan_open_lit = 0;
+    if (setjmp(g_run.jmp)) {
         ray_error_free(die_answer());
     } else {
         scan(src);
         drop_tokens();
     }
-    st->in_string = g_scan_open_str;
-    st->in_literal = g_scan_open_lit;
+    st->in_string = g_run.scan_open_str;
+    st->in_literal = g_run.scan_open_lit;
 }
 
 void q_parse_open_feed(q_parse_open_t *st, const char *piece, size_t n) {
@@ -2644,10 +2726,10 @@ int q_parse_is_assign(const ray_t *cast) {
     return asg && q_parse_assign_target(e[1]) != Q_TARGET_NONE;
 }
 
-const char *q_parse_die_msg(void) { return g_die_msg; }
+const char *q_parse_die_msg(void) { return g_run.die_msg; }
 
 int q_parse_lacked_memory(ray_t *err) {
-    return g_die_msg == DIE_OOM || q_err_is(err, QE_WSFULL) || q_err_is(err, QE_OOM);
+    return g_run.die_msg == DIE_OOM || q_err_is(err, QE_WSFULL) || q_err_is(err, QE_OOM);
 }
 
 ray_t *q_parse_state(void) {
@@ -2687,9 +2769,9 @@ static int scan_gap(q_scan_t *s, int *cap, const char *src, int a, int b) {
 
 /* The live tokens up to stop, each after the comments before it. */
 static int scan_spans(q_scan_t *s, const char *src, int stop) {
-    int m = s->err ? g_toks.n : g_toks.n - 1, cap = 0, at = 0;   /* a whole scan ends in its T_EOF */
+    int m = s->err ? g_run.toks.n : g_run.toks.n - 1, cap = 0, at = 0;   /* a whole scan ends in its T_EOF */
     for (int i = 0; i < m; i++) {
-        const Token *t = &g_toks.t[i];
+        const Token *t = &g_run.toks.t[i];
         int8_t e = t->kind == T_NOUN ? q_type_elem_tag(t->k) : 0;
         int noun = t->kind != T_NOUN ? Q_NOUN_NONE : sym_is_nameref(t->k) ? Q_NOUN_NAME
                  : e == -RAY_CHARV ? Q_NOUN_STR : e == -RAY_SYM ? Q_NOUN_SYM : Q_NOUN_NUM;
@@ -2704,13 +2786,13 @@ int q_parse_scan(const char *src, q_scan_t *s) {
     *s = (q_scan_t){ NULL, 0, NULL, -1, 0 };
     if (!q_registry_ready()) return -1;
     parse_begin();
-    g_scan_open_str = g_scan_open_lit = 0;
+    g_run.scan_open_str = g_run.scan_open_lit = 0;
     int stop = (int)strlen(src);
-    if (setjmp(q_err_jmp)) {
-        stop = s->err_at = g_die_at >= 0 ? g_die_at : g_scan_tok;
+    if (setjmp(g_run.jmp)) {
+        stop = s->err_at = g_run.die_at >= 0 ? g_run.die_at : g_run.scan_tok;
         int e = stop + 1;
         while (src[e] && !(CLASS[(uint8_t)src[e]] & CL_WS) && !strchr(";()[]{}", src[e])) e++;
-        s->err_len = g_scan_open_str || g_scan_open_lit ? -1 : g_die_payload ? (int)g_die_payload->len : e - stop;
+        s->err_len = g_run.scan_open_str || g_run.scan_open_lit ? -1 : g_run.die_payload ? (int)g_run.die_payload->len : e - stop;
         s->err = die_error();
     } else scan(src);
     int ok = scan_spans(s, src, stop);

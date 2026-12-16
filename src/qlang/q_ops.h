@@ -226,7 +226,8 @@ int q_lex_is_kw_infix(const char* s, int len);
 #define Q_SYM_NAMES(X) \
     X(DO, "do") X(IF, "if") X(WHILE, "while") X(SELECT, "select") X(EXEC, "exec") X(UPDATE, "update") \
     X(DELETE, "delete") X(SEMI, ";") X(SELF, ".z.s") X(ZVS, ".z.vs") X(DOTQ, ".q") X(PQ, "pq") X(Z, "z") X(Q, "q") \
-    X(ZPO, ".z.po") X(ZPC, ".z.pc") X(ZPG, ".z.pg") X(ZPS, ".z.ps") X(ZPW, ".z.pw") X(ZBM, ".z.bm")
+    X(ZPO, ".z.po") X(ZPC, ".z.pc") X(ZPG, ".z.pg") X(ZPS, ".z.ps") X(ZPW, ".z.pw") X(ZBM, ".z.bm") \
+    X(ARGX, "x") X(ARGY, "y") X(DCOLON, "::") X(BY, "by") X(FROM, "from")
 #define Q_SYM_ENUM(name, spelling) Q_SYM_##name,
 enum { Q_SYM_EMPTY, Q_SYM_NAMES(Q_SYM_ENUM) Q_SYM_OPS0 };
 

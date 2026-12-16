@@ -698,13 +698,13 @@ static void lam_scan_con(ray_t* n, lam_scan_t* s) {
 static void lam_scan(ray_t* n, lam_scan_t* s) {
     if (!n || s->oom) return;
     if (q_eval_fn_value(n)) {
-        if (q_builtins_type_num(n) == 100) lam_scan_con(n, s);
+        if (s->con && q_builtins_type_num(n) == 100) lam_scan_con(n, s);
         return;
     }
     if (nameref(n)) {
         /* a keyword head is a verb, not a free global: the registry owns the
          * name (assignment to it is 'assign), so it can never be a user's; `.z.s` is the lambda itself */
-        if (!q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64) && n->i64 != Q_SYM_SELF)
+        if (s->glb && !q_eval_ctl_sym(n->i64) && !q_registry_is_reserved(n->i64) && n->i64 != Q_SYM_SELF)
             sym_add(&s->glb, n->i64, &s->oom);
         return;
     }
@@ -744,8 +744,8 @@ static void lam_scan(ray_t* n, lam_scan_t* s) {
         for (int64_t i = 2; i + 1 < k; i += 2) q_pattern_names(e[i], lam_scan_local, s);
     /* an operator is a primitive of two operands (102h) or an assignment head: a keyword one counts (`in`, truth.json
      * 619, 867), a keyword lambda (`each`) and a composition (284) are applications */
-    int op = asg != Q_HEAD_NONE || (q_builtins_type_num(e[0]) == 102 && q_registry_row_of(e[0], Q_DYADIC));
-    if (k != 3 || !op) {
+    int op = k == 3 && (asg != Q_HEAD_NONE || (q_registry_row_of(e[0], Q_DYADIC) && q_builtins_type_num(e[0]) == 102));
+    if (!op) {
         for (int64_t i = k - 1; i >= 0; i--) lam_scan(e[i], s);
         return;
     }
