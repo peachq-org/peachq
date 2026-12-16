@@ -20,6 +20,8 @@
 #include "qlang/q_env.h"        /* the native table — wire fn names resolve in q, never rayfall */
 #include "qlang/io/q_io.h"       /* q_io_pread_all, q_io_zipfd_pread */
 #include "core/platform.h"       /* ray_vm_release */
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1034,6 +1036,65 @@ static ray_t* rd_lambda_text(rcur_t* c, int64_t ns, const char* sp, size_t n) {
     return rd_value_err(c, lam);
 }
 
+#define WIRE_SYM_PAR_MIN (32 * RAY_MORSEL_ELEMS)   /* measured at -s 8: below this one thread interns faster */
+#define WIRE_SYM_BLOCK   (1024 * RAY_MORSEL_ELEMS)
+
+/* Name i is base[offs[i] .. offs[i+1]-1), its NUL excluded. */
+typedef struct { const char* base; const int64_t* offs; int64_t* ids; } wire_syms_t;
+
+static int wire_syms_rows(void* ctx, int64_t start, int64_t end) {
+    const wire_syms_t* w = ctx;
+    ray_sym_batch_t* batch = ray_sym_batch_new((uint64_t)(end - start));
+    int failed = 0;
+    for (int64_t i = start; i < end && !failed; i++) {
+        w->ids[i] = ray_sym_batch_name(batch, w->base + w->offs[i], (size_t)(w->offs[i + 1] - w->offs[i] - 1));
+        failed = w->ids[i] < 0;
+    }
+    ray_sym_batch_free(batch);
+    return failed;
+}
+
+/* A large vector on the pool, a block of names at a time: each block bounded in one pass over the window, then
+ * interned in tasks, so the window never moves under a pending name and a disposable input is dropped per block;
+ * a name crossing the window is read alone.  *done = the names read, 0 when it declines; NULL or the error. */
+static ray_t* rd_sym_vec_par(rcur_t* c, int64_t* ids, int64_t count, int64_t* done) {
+    *done = 0;
+    if (count < ray_pardbg_min(WIRE_SYM_PAR_MIN) || ray_run_plan(count, 1).tasks < 2) return NULL;
+    int64_t cap = count < WIRE_SYM_BLOCK ? count : WIRE_SYM_BLOCK;
+    int64_t* offs = (int64_t*)ray_alloc_raw((size_t)(cap + 1) * sizeof(int64_t));
+    if (!offs) return NULL;
+    int64_t i = 0;
+    ray_t* bad = NULL;
+    while (i < count && !bad) {
+        const uint8_t* p = c->p;
+        const uint8_t* end = c->p + c->rem;
+        int64_t b = 0;
+        for (const uint8_t* q = p; b < cap && b < count - i; b++) {
+            while (q < end && *q) q++;
+            if (q == end) break;
+            offs[b] = p - c->p;
+            p = ++q;
+            offs[b + 1] = p - c->p;
+        }
+        wire_syms_t w = {(const char*)c->p, offs, ids + i};
+        if (b) {
+            if (ray_run_any(b, 1, wire_syms_rows, &w)) bad = q_err(QE_WSFULL);
+            c->rem -= (size_t)(p - c->p);
+            c->p = p;
+        } else {
+            const char* s; size_t n;
+            if (r_cstr(c, &s, &n, 0)) bad = trunc_err("sym vector cell");
+            else if ((ids[i] = ray_sym_batch_name(NULL, s, n)) < 0) bad = q_err(QE_WSFULL);
+            b = 1;
+        }
+        i += b;
+        if (RAY_UNLIKELY(c->mode == Q_WIRE_DISPOSABLE)) r_drop(c);
+    }
+    ray_free_raw(offs);
+    *done = i;
+    return bad;
+}
+
 static ray_t* rd_sym_vec(rcur_t* c) {
     if (!r_need(c, 5)) return trunc_err("sym vector header");
     uint8_t wattrs = r_u8(c);
@@ -1043,9 +1104,11 @@ static ray_t* rd_sym_vec(rcur_t* c) {
     ray_t* v = ray_vec_new(RAY_SYM, count);   /* W64 runtime-domain */
     if (!v || RAY_IS_ERR(v)) return v ? v : q_err(QE_WSFULL);
     int64_t* ids = (int64_t*)ray_data(v);
-    ray_sym_batch_t* batch = count ? ray_sym_batch_new(count) : NULL;
+    int64_t i;
+    ray_t* bad = rd_sym_vec_par(c, ids, count, &i);
+    if (bad) { ray_release(v); return bad; }
+    ray_sym_batch_t* batch = count > i ? ray_sym_batch_new(count - i) : NULL;
     bool drop = c->mode == Q_WIRE_DISPOSABLE;
-    int64_t i = 0;
     for (; i < count; i++) {
         const char* s; size_t n;
         if (r_cstr(c, &s, &n, 0)) break;

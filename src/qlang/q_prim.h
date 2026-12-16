@@ -132,8 +132,11 @@ ray_t* q_str_subject_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx
 ray_t* q_str_sym_domain_map(ray_t* x, ray_t* (*one)(ray_t* e, void* ctx), void* ctx);
 
 /* read0's lines from bytes: split on '\n', a trailing '\r' stripped from each, a single trailing empty line
- * dropped; -RAY_STR atoms (q_str_charv_out gives the q form). */
+ * dropped; -RAY_STR atoms (q_str_charv_out gives the q form).  The spans form is the same lines in place, in a
+ * malloc'd *out: their count, -1 out of memory. */
+typedef struct { const char* p; size_t n; } q_str_span;
 ray_t* q_str_split_lines(const char* y, size_t yl);
+int64_t q_str_line_spans(const char* y, size_t yl, q_str_span** out);
 
 /* Boundary-out walk: CONSUMES r, returns owned.  -RAY_STR atom -> charv;
  * RAY_STR vector -> 0h list of charv; LIST/DICT values converted (in place

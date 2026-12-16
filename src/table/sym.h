@@ -34,6 +34,7 @@
 #include <rayforce.h>
 #include "core/types.h"
 #include <stdbool.h>
+#include <string.h>
 
 /* Symbol width encoding (lower 2 bits of attrs when type == RAY_SYM).
  * RAY_SYM_W{8,16,32,64} are now declared in <rayforce.h> for embedders. */
@@ -84,6 +85,47 @@ static inline void ray_write_sym(void* data, int64_t row, uint64_t val, int8_t t
         case RAY_SYM_W32: ((uint32_t*)data)[row] = (uint32_t)val; break;
         case RAY_SYM_W64: ((int64_t*)data)[row]  = (int64_t)val;  break;
     }
+}
+
+/* Output attrs for a flat vector gathered/flattened from parted segments:
+ * the MAX SYM index width across segments (width bits only).  Partitions
+ * legitimately carry different widths — each partition's width tracked
+ * the shared vocabulary size at ITS save time, so partitions written
+ * after the vocabulary crossed the 255/65535 boundaries are wider than
+ * older ones.  The flat output must hold the widest segment's ids. */
+static inline uint8_t parted_sym_max_attrs(ray_t** segs, int64_t n_segs) {
+    uint8_t w = 0;
+    for (int64_t i = 0; i < n_segs; i++)
+        if (segs[i] && (segs[i]->attrs & RAY_SYM_W_MASK) > w)
+            w = segs[i]->attrs & RAY_SYM_W_MASK;
+    return w;
+}
+
+/* Copy n cells from flat source vec `src` [src_off..src_off+n) into the raw
+ * output buffer `out_data` at [dst_off..), where the output was created
+ * with element type `base` and attrs `out_attrs`.  Equal element size
+ * (always true for non-SYM bases, and for SYM segments saved at the
+ * output's width) takes the memcpy fast path.  A SYM source at a
+ * different index width takes the per-cell conversion loop — ids are
+ * positions in the shared domain, so widening preserves them verbatim.
+ * The loop only runs for genuinely mixed-width parted tables. */
+static inline void parted_copy_cells(void* out_data, int8_t base,
+                                     uint8_t out_attrs, int64_t dst_off,
+                                     ray_t* src, int64_t src_off, int64_t n) {
+    uint8_t out_esz = ray_sym_elem_size(base, out_attrs);
+    if (base != RAY_SYM ||
+        ((src->attrs ^ out_attrs) & RAY_SYM_W_MASK) == 0) {
+        memcpy((char*)out_data + (size_t)dst_off * out_esz,
+               (const char*)ray_data(src) + (size_t)src_off * out_esz,
+               (size_t)n * out_esz);
+        return;
+    }
+    const void* src_data = ray_data(src);
+    for (int64_t i = 0; i < n; i++)
+        ray_write_sym(out_data, dst_off + i,
+                      (uint64_t)ray_read_sym(src_data, src_off + i,
+                                             RAY_SYM, src->attrs),
+                      RAY_SYM, out_attrs);
 }
 
 /* ---- Domain-aware cell resolution (sym-domain architecture, Phase 2) ----

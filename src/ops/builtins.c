@@ -2892,32 +2892,37 @@ ray_t* ray_concat_fn(ray_t* a, ray_t* b) {
     return ray_error("type", "concat: cannot concatenate %s and %s", ray_type_name(a->type), ray_type_name(b->type));
 }
 
-/* Items all vectors of one fixed-width, null-free primitive type (no SYM/STR/GUID/LIST): one pre-sized output and
- * a memcpy per item, O(total) instead of the pairwise concat loop's O(N²).  NULL when x is not that shape. */
+/* Items all vectors of one type — fixed-width, runtime-domain SYM, or general lists of neither atoms nor rows — razed
+ * into one pre-sized output, O(total) instead of the pairwise concat loop's O(N²).  Nulls are sentinels, so HAS_NULLS is
+ * only carried; SYM takes the widest width.  NULL when x is not that shape. */
 ray_t* ray_raze_presized(ray_t* x) {
     if (x->type != RAY_LIST || x->len == 0) return NULL;
     ray_t** items = (ray_t**)ray_data(x);
     int64_t n = x->len;
-    if (!ray_is_vec(items[0])) return NULL;
     int8_t t = items[0]->type;
-    if (t == RAY_LIST || t == RAY_STR || t == RAY_SYM || t == RAY_GUID) return NULL;
+    if (!(ray_is_vec(items[0]) || t == RAY_LIST) || t == RAY_STR || t == RAY_GUID) return NULL;
     int64_t total = 0;
+    uint8_t nulls = 0;
     for (int64_t i = 0; i < n; i++) {
         ray_t* it = items[i];
-        if (!ray_is_vec(it) || it->type != t || (it->attrs & RAY_ATTR_HAS_NULLS)) return NULL;
+        if (it->type != t || (it->attrs & RAY_ATTR_SLICE)) return NULL;
+        if (t == RAY_SYM && ray_sym_vec_domain(it) != ray_sym_runtime_domain()) return NULL;
+        for (int64_t r = 0; t == RAY_LIST && r < it->len; r++) {   /* atoms or rows could collapse: the join's own law */
+            ray_t* e = ((ray_t**)ray_data(it))[r];
+            if (!e || ray_is_atom(e) || e->type == RAY_DICT) return NULL;
+        }
+        if (t != RAY_SYM && t != RAY_LIST) nulls |= it->attrs & RAY_ATTR_HAS_NULLS;
         total += it->len;
     }
-    ray_t* out = ray_vec_new(t, total);
+    ray_t* out = t == RAY_LIST ? ray_list_new(total)
+               : t == RAY_SYM  ? ray_sym_vec_new(parted_sym_max_attrs(items, n), total)
+               : ray_vec_new(t, total);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->attrs |= nulls;
     out->len = total;
-    uint8_t esz = ray_elem_size(t);
-    char* dst = (char*)ray_data(out);
-    int64_t pos = 0;
-    for (int64_t i = 0; i < n; i++) {
-        int64_t k = items[i]->len;
-        if (k > 0) memcpy(dst + pos * esz, ray_data(items[i]), (size_t)k * esz);
-        pos += k;
-    }
+    for (int64_t i = 0, pos = 0; i < n; pos += items[i++]->len)
+        parted_copy_cells(ray_data(out), t, out->attrs, pos, items[i], 0, items[i]->len);
+    for (int64_t r = 0; t == RAY_LIST && r < total; r++) ray_retain(((ray_t**)ray_data(out))[r]);
     return out;
 }
 

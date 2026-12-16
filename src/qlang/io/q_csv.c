@@ -34,6 +34,8 @@
 #include "lang/cal.h"           /* ts_to_datetime — the z cell */
 #include "ops/hash.h"           /* ray_hash_bytes — the cardinality sample */
 #include "table/sym.h"          /* ray_sym_intern_runtime / ray_sym_str */
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include <rayforce.h>
 #include <math.h>
 #include <stdint.h>
@@ -44,6 +46,7 @@
 #define CSV_DEF_SAMPLE 20480          /* sniff rows (header included) */
 #define CSV_DEF_BUFFER (1 << 20)      /* read-chunk bytes */
 #define CSV_CARD_CAP   100            /* distinct-sample cap per column */
+#define CSV_PAR_MIN    (16 * RAY_MORSEL_ELEMS)  /* measured at -s 8: from two runner tasks of rows the split pays */
 
 /* reject classes, DuckDB's reject_errors error_type vocabulary folded to syms */
 #define CSV_RJ_CAST     "cast"
@@ -61,6 +64,7 @@ typedef struct q_csv_card {
 } card_t;
 
 typedef struct { const char* p; size_t n; char* dyn; int quoted; } csv_fld;
+typedef struct { const char* p; size_t n; int64_t line; } csv_row;
 
 static ray_t* csv_typed_empty(char c);
 
@@ -92,7 +96,10 @@ typedef struct csv_st {
     char*    kchars;
     int64_t  nkept;
     ray_sym_batch_t** symbols;    /* per kept column, optional */
-    ray_t**  acc;                 /* per kept column: RAY_LIST of parsed atoms */
+    ray_t**  acc;                 /* per kept column: RAY_LIST of parsed atoms, rows not yet in parts */
+    ray_t**  parts;               /* per kept column: the batch's earlier rows as columns in row order (NULL = none) */
+    csv_row* rows;                /* frozen-phase rows bounded but not yet parsed */
+    int64_t  nrows, rcap;
     int64_t  pend, rows_total, batches;
     q_loader_sink sink;           /* the target: schema oracle + batch sink */
     ray_t*   types_arg;           /* borrowed */
@@ -868,7 +875,7 @@ static ray_t* csv_reject_note(csv_st* st, int64_t line, int64_t col, const char*
     for (int i = 0; i < 4; i++) {
         if (!vs[i] || RAY_IS_ERR(vs[i])) {
             if (!bad) bad = vs[i] ? vs[i] : q_err(QE_OOM);
-            else if (vs[i]) ray_release(vs[i]);      /* a SECOND failure is still an owned value */
+            else ray_error_free(vs[i]);               /* a SECOND failure is still an owned value */
             continue;
         }
         if (!bad) {
@@ -970,9 +977,148 @@ static ray_t* csv_parse_row(csv_st* st, const char* p, size_t n) {
             st->rowvals[k] = NULL;
         }
     if (bad && st->rej_class && (st->ignore_err || st->store_rej)) {
-        ray_release(bad);
+        ray_error_free(bad);
         return csv_reject_note(st, st->line_cur, badcol, st->rej_class, p, n);
     }
+    return bad;
+}
+
+/* ---- the frozen-phase rows: bounded serially, parsed in tasks ------------------ */
+
+static ray_t* csv_row_push(csv_st* st, const char* p, size_t n) {
+    if (st->nrows == st->rcap) {
+        int64_t cap = st->rcap ? st->rcap * 2 : 1024;
+        csv_row* nr = (csv_row*)realloc(st->rows, (size_t)cap * sizeof(csv_row));
+        if (!nr) return q_err(QE_WSFULL);
+        st->rows = nr;
+        st->rcap = cap;
+    }
+    st->rows[st->nrows++] = (csv_row){p, n, st->line_cur};
+    return NULL;
+}
+
+/* A task's private parse state: everything csv_parse_row writes, over the loader's shared, read-only rest. */
+static void csv_part_free(csv_st* c) {
+    csv_fields_free(c);
+    free(c->fields);
+    for (int64_t k = 0; k < c->nkept; k++) {
+        if (c->acc && c->acc[k]) ray_release(c->acc[k]);
+        if (c->rowvals && c->rowvals[k]) ray_release(c->rowvals[k]);
+        if (c->symbols) ray_sym_batch_free(c->symbols[k]);
+    }
+    free(c->acc);
+    free(c->rowvals);
+    free(c->symbols);
+    for (int i = 0; i < 4; i++) if (c->rj[i]) ray_release(c->rj[i]);
+    memset(c, 0, sizeof *c);
+}
+
+typedef struct {
+    csv_st* st;
+    csv_st* part;   /* per task */
+    ray_t** err;    /* per task: the first row fault that stops the load */
+} csv_job;
+
+static void csv_rows_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    csv_job* j = ctx;
+    csv_st* c = &j->part[task];
+    ray_error_free(j->err[task]);
+    csv_part_free(c);
+    *c = *j->st;
+    c->parts = NULL;
+    c->fields = NULL;
+    c->nfields = c->fcap = 0;
+    memset(c->rj, 0, sizeof c->rj);
+    c->rej_total = c->rows_total = c->pend = 0;
+    c->acc = (ray_t**)calloc((size_t)c->nkept, sizeof(ray_t*));
+    c->rowvals = (ray_t**)calloc((size_t)c->nkept, sizeof(ray_t*));
+    c->symbols = calloc((size_t)c->nkept, sizeof *c->symbols);
+    ray_t* bad = c->acc && c->rowvals && c->symbols ? NULL : q_err(QE_WSFULL);
+    for (int64_t k = 0; k < c->nkept && !bad; k++) {
+        if (c->kchars[k] == 's') c->symbols[k] = ray_sym_batch_new((uint64_t)(end - start));
+        c->acc[k] = ray_list_new(end - start);
+        if (RAY_IS_ERR(c->acc[k])) { bad = c->acc[k]; c->acc[k] = NULL; }
+    }
+    for (int64_t i = start; i < end && !bad; i++) {
+        c->line_cur = j->st->rows[i].line;
+        bad = csv_parse_row(c, j->st->rows[i].p, j->st->rows[i].n);
+    }
+    for (int64_t k = 0; k < c->nkept && !bad; k++) {
+        ray_t* col = q_count(c->acc[k]) ? q_list_collapse(c->acc[k]) : NULL;
+        if (col && RAY_IS_ERR(col)) bad = col;
+        else { ray_release(c->acc[k]); c->acc[k] = col; }
+    }
+    j->err[task] = bad;
+}
+
+/* y borrowed onto the list *px, made on first use. */
+static ray_t* csv_grow(ray_t** px, ray_t* y) {
+    if (!y) return NULL;
+    if (!*px) *px = ray_list_new(8);
+    if (!RAY_IS_ERR(*px)) *px = ray_list_append(*px, y);
+    if (!RAY_IS_ERR(*px)) return NULL;
+    ray_t* e = *px;
+    *px = NULL;
+    return e;
+}
+
+/* The serial rows' atoms, collapsed, onto the parts, so task columns that follow keep row order. */
+static ray_t* csv_acc_fold(csv_st* st) {
+    ray_t* bad = NULL;
+    for (int64_t k = 0; k < st->nkept && !bad; k++) {
+        if (!q_count(st->acc[k])) continue;
+        ray_t* col = q_list_collapse(st->acc[k]);
+        if (!col || RAY_IS_ERR(col)) return col ? col : q_err(QE_OOM);
+        bad = csv_grow(&st->parts[k], col);
+        ray_release(col);
+        if (bad) break;
+        ray_release(st->acc[k]);
+        st->acc[k] = ray_list_new(64);
+        if (RAY_IS_ERR(st->acc[k])) bad = st->acc[k], st->acc[k] = NULL;
+    }
+    return bad;
+}
+
+/* The pending rows parsed as a serial load would parse them: one task parses onto the batch's atoms; more parse in
+ * tasks whose columns join the parts in row order, their rejects onto the record, stopping at the first that faulted. */
+static ray_t* csv_rows_run(csv_st* st) {
+    if (!st->nrows) return NULL;
+    ray_run_plan_t plan = ray_run_plan(st->nrows, ray_pardbg_min(CSV_PAR_MIN));
+    ray_t* bad = NULL;
+    if (plan.tasks == 1) {
+        int64_t live_line = st->line_cur;
+        for (int64_t i = 0; i < st->nrows && !bad; i++) {
+            st->line_cur = st->rows[i].line;
+            bad = csv_parse_row(st, st->rows[i].p, st->rows[i].n);
+        }
+        st->line_cur = live_line;
+        st->nrows = 0;
+        return bad;
+    }
+    csv_job j = {st, calloc(plan.tasks, sizeof(csv_st)), calloc(plan.tasks, sizeof(ray_t*))};
+    bad = j.part && j.err ? csv_acc_fold(st) : q_err(QE_WSFULL);
+    if (!bad) ray_run(&plan, csv_rows_task, &j);
+    for (uint32_t t = 0; t < plan.tasks && !bad; t++) {
+        csv_st* c = &j.part[t];
+        for (int i = 0; i < 4 && !bad && c->rj[i]; i++) {
+            if (!st->rj[i]) ray_retain(st->rj[i] = c->rj[i]);
+            else for (int64_t r = 0; r < q_count(c->rj[i]) && !RAY_IS_ERR(st->rj[i]); r++)
+                st->rj[i] = ray_list_append(st->rj[i], ((ray_t**)ray_data(c->rj[i]))[r]);
+            if (RAY_IS_ERR(st->rj[i])) bad = st->rj[i], st->rj[i] = NULL;
+        }
+        st->rej_total += c->rej_total;
+        for (int64_t k = 0; k < st->nkept && !bad && !j.err[t]; k++) bad = csv_grow(&st->parts[k], c->acc[k]);
+        st->rows_total += c->rows_total;
+        st->pend += c->pend;
+        if (!bad && j.err[t]) bad = j.err[t], j.err[t] = NULL;
+    }
+    for (uint32_t t = 0; j.part && j.err && t < plan.tasks; t++) {
+        csv_part_free(&j.part[t]);
+        ray_error_free(j.err[t]);
+    }
+    free(j.part);
+    free(j.err);
+    st->nrows = 0;
     return bad;
 }
 
@@ -989,7 +1135,7 @@ static ray_t* csv_row_detect(csv_st* st, const char* p, size_t n) {
     int tol = st->ignore_err || st->store_rej;
     if (bad) {
         if (!(st->rej_class && tol)) return bad;
-        ray_release(bad);
+        ray_error_free(bad);
         return NULL;
     }
     if (cnt != st->ncols && !(cnt < st->ncols && st->null_pad)) {
@@ -1314,8 +1460,9 @@ static ray_t* csv_freeze(csv_st* st) {
     }
     if (st->nkept == 0) return q_err(QE_DOMAIN);   /* a schema of nothing but skips */
     st->acc = (ray_t**)calloc((size_t)st->nkept, sizeof(ray_t*));
+    st->parts = (ray_t**)calloc((size_t)st->nkept, sizeof(ray_t*));
     st->rowvals = (ray_t**)calloc((size_t)st->nkept, sizeof(ray_t*));
-    if (!st->acc || !st->rowvals) return q_err(QE_WSFULL);
+    if (!st->acc || !st->parts || !st->rowvals) return q_err(QE_WSFULL);
     if (!st->info_only) st->symbols = calloc((size_t)st->nkept, sizeof *st->symbols);
     for (int64_t k = 0; k < st->nkept; k++) {
         /* Reaching the sniff limit gives no upper bound on rows still to come. */
@@ -1331,13 +1478,13 @@ static ray_t* csv_freeze(csv_st* st) {
     st->frozen = 1;
     if (!st->info_only) {
         int64_t live_line = st->line_cur;          /* the replay borrows the counter */
-        for (int64_t i = first; i < m; i++) {
+        for (int64_t i = first; i < m && !bad; i++) {
             st->line_cur = st->sniff_lines[i];
-            bad = csv_parse_row(st, (const char*)ray_data(rows[i]),
-                                (size_t) q_count(rows[i]));
-            if (bad) return bad;
+            bad = csv_row_push(st, (const char*)ray_data(rows[i]), (size_t)q_count(rows[i]));
         }
         st->line_cur = live_line;
+        if (!bad) bad = csv_rows_run(st);
+        if (bad) return bad;
     }
     ray_release(st->sniff);
     st->sniff = NULL;
@@ -1360,7 +1507,7 @@ static ray_t* csv_line(csv_st* st, const char* p, size_t n) {
     if (st->skip_left) { st->skip_left--; return NULL; }   /* the placement IS the law: blanks count
                                                             * toward skip, comments do not */
     if (n == 0) return NULL;                       /* empty lines are skipped */
-    if (st->frozen) return st->info_only ? NULL : csv_parse_row(st, p, n);
+    if (st->frozen) return st->info_only ? NULL : csv_row_push(st, p, n);
     if (!st->sniff) {
         st->sniff = ray_list_new(64);
         if (RAY_IS_ERR(st->sniff)) {
@@ -1415,7 +1562,15 @@ static ray_t* csv_drain(csv_st* st, int at_eof) {
     size_t rs = 0, i = st->scan;
     int fs = st->scan_fs, ct = st->scan_ct;
     ray_t* bad = NULL;
+    unsigned char stop[256] = {0};                 /* the bytes the walk acts on; any other only moves fs */
+    stop['\n'] = stop['\r'] = 1;
+    if (!st->quote_off) stop[(unsigned char)st->quote] = 1;
+    if (st->cmt) stop[(unsigned char)st->cmt] = 1;
     while (i < st->clen && !bad) {
+        size_t run = i;
+        while (i < st->clen && !stop[(unsigned char)st->carry[i]]) i++;
+        if (i > run) fs = csv_scan_delim(st, st->carry[i - 1]);
+        if (i == st->clen) break;
         char c = st->carry[i];
         if (c == '\n' || c == '\r') {
             if (c == '\r' && i + 1 == st->clen && !at_eof) break;  /* CRLF may straddle the feed */
@@ -1468,10 +1623,11 @@ static ray_t* csv_drain(csv_st* st, int at_eof) {
             fs = 0;
             continue;
         }
-        if (csv_scan_delim(st, c)) { fs = 1; i++; continue; }
         fs = 0;
         i++;
     }
+    if (!bad) bad = csv_rows_run(st);              /* the rows point into the carry, so they parse before it moves */
+    st->nrows = 0;
     st->scan_fs = fs;
     st->scan_ct = ct;
     if (rs) memmove(st->carry, st->carry + rs, st->clen - rs);
@@ -1501,6 +1657,8 @@ static ray_t* csv_finish(csv_st* st) {
     if (st->clen) {                                /* the last row needs no terminator */
         st->line_cur = st->row_line;
         bad = csv_line(st, st->carry, st->clen);
+        if (!bad) bad = csv_rows_run(st);
+        st->nrows = 0;
         if (bad) return bad;
         st->clen = st->scan = 0;
     }
@@ -1517,10 +1675,17 @@ static ray_t* csv_typed_empty(char c) {
 
 /* the pending rows as an OWNED table; accumulators reset for the next batch */
 static ray_t* csv_flush_tbl(csv_st* st) {
+    ray_t* bad = csv_acc_fold(st);
+    if (bad) return bad;
     ray_t* tbl = ray_table_new(st->nkept);
     if (RAY_IS_ERR(tbl)) return tbl;
     for (int64_t k = 0; k < st->nkept; k++) {
-        ray_t* col = q_count(st->acc[k]) ? q_list_collapse(st->acc[k]) : csv_typed_empty(st->kchars[k]);
+        ray_t* parts = st->parts[k];
+        st->parts[k] = NULL;
+        ray_t* one = parts && q_count(parts) == 1 ? ((ray_t**)ray_data(parts))[0] : NULL;
+        if (one) ray_retain(one);
+        ray_t* col = one ? one : parts ? q_raze_wrap(parts) : csv_typed_empty(st->kchars[k]);
+        if (parts) ray_release(parts);
         if (!col || RAY_IS_ERR(col)) {
             ray_release(tbl);
             return col ? col : q_err(QE_OOM);
@@ -1528,14 +1693,6 @@ static ray_t* csv_flush_tbl(csv_st* st) {
         tbl = ray_table_add_col(tbl, st->knames[k], col);
         ray_release(col);
         if (RAY_IS_ERR(tbl)) return tbl;
-        ray_release(st->acc[k]);
-        st->acc[k] = ray_list_new(64);
-        if (RAY_IS_ERR(st->acc[k])) {
-            ray_t* e = st->acc[k];
-            st->acc[k] = NULL;
-            ray_release(tbl);
-            return e;
-        }
     }
     st->pend = 0;
     st->batches++;
@@ -1692,6 +1849,7 @@ static void csv_free(csv_st* st) {
     free(st->kidx);
     free(st->knames);
     free(st->kchars);
+    free(st->rows);
     if (st->symbols) {
         for (int64_t k = 0; k < st->nkept; k++) ray_sym_batch_free(st->symbols[k]);
         free(st->symbols);
@@ -1712,6 +1870,9 @@ static void csv_free(csv_st* st) {
             if (st->rowvals[k]) ray_release(st->rowvals[k]);
         free(st->rowvals);
     }
+    for (int64_t k = 0; st->parts && k < st->nkept; k++)
+        if (st->parts[k]) ray_release(st->parts[k]);
+    free(st->parts);
     if (st->acc) {
         for (int64_t k = 0; k < st->nkept; k++)
             if (st->acc[k]) ray_release(st->acc[k]);

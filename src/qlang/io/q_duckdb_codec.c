@@ -801,6 +801,8 @@ typedef struct {
 } qd_co_acc_t;
 typedef struct {
     ray_sym_batch_t* symbols;  /* borrowed from the result column across chunks and LIST cells */
+    int64_t*   enum_ids;       /* a flat ENUM column's dictionary entry -> its symbol, -1 until a row first uses it */
+    duck_idx_t enum_n;
     qd_co_acc_t co[QD_NCOS];   /* co[QD_CO_NONE] is never wanted: the slot a carrier with no companion asks for */
 } qd_cos_t;
 
@@ -810,6 +812,16 @@ static void qd_cos_drop(qd_cos_t* c) {
 
 static ray_t* qd_store_companions(int slot, duck_result* res, int64_t ncols, const qd_colmap_t* cms, ray_t** cols,
                                   qd_cos_t* cos, bool* taken);
+
+/* A flat ENUM column fetches and interns each dictionary entry once, not once a row, so it needs no memo. */
+static void qd_enum_ids_new(duck_vector dv, qd_cos_t* cos) {
+    duck_logical_type lt = NULL;
+    if (QAPI.vector_get_logical_type(dv, &lt, NULL) != QDuckSuccess) return;
+    cos->enum_n = q_duckdb_codec_type_nparams(lt);
+    QAPI.logical_type_destroy(&lt);
+    cos->enum_ids = cos->enum_n ? (int64_t*)malloc(cos->enum_n * sizeof(int64_t)) : NULL;
+    if (cos->enum_ids) memset(cos->enum_ids, 0xff, cos->enum_n * sizeof(int64_t));
+}
 
 /* A long companion born on the first row that needs it, over a column already holding that row.  The rows before
  * it: a raw's absent marker is 0N; a hi's is the high word a fitting row has — its low word's sign extension, or 0N
@@ -1147,10 +1159,15 @@ static ray_t* qd_read_cells_1(int slot, ray_t* col, const qd_tmap_t* tm, duck_ve
                 int64_t id;
                 if (!ok) id = 0;
                 else if (enum_lt) {
-                    char* v = q_duckdb_codec_type_param_text(enum_lt, qd_enum_index(data, ewidth, r));
-                    if (!v) return qd_read_fail(slot, col, tm, "index outside the enum dictionary");
-                    id = ray_sym_batch_intern(cos->symbols, v, strlen(v));
-                    free(v);
+                    duck_idx_t ix = qd_enum_index(data, ewidth, r);
+                    id = cos->enum_ids && ix < cos->enum_n ? cos->enum_ids[ix] : -1;
+                    if (id < 0) {
+                        char* v = q_duckdb_codec_type_param_text(enum_lt, ix);
+                        if (!v) return qd_read_fail(slot, col, tm, "index outside the enum dictionary");
+                        id = ray_sym_batch_intern(cos->symbols, v, strlen(v));
+                        free(v);
+                        if (cos->enum_ids && ix < cos->enum_n) cos->enum_ids[ix] = id;
+                    }
                 } else {
                     const duck_string_t* s = &((const duck_string_t*)data)[r];
                     id = ray_sym_batch_intern(cos->symbols, q_duckdb_string_data(s), q_duckdb_string_len(s));
@@ -1760,8 +1777,10 @@ ray_t* q_duckdb_codec_result_to_table(int slot, duck_result* res, const qd_desc_
             if (taken[c]) continue;
             if (QAPI.data_chunk_get_vector(res->chunks[k], (duck_idx_t)c, &dv, NULL) != QDuckSuccess) { err = q_err(QE_DUCKDB); break; }
             if (accs[c]) { err = qd_read_rec(slot, accs[c], &cms[c], dv, 0, n); continue; }
-            if (k == 0 && !cms[c].rec && cms[c].leaf->ray_type == RAY_SYM)
-                cos[c].symbols = ray_sym_batch_new(n * res->nchunks);
+            if (k == 0 && !cms[c].rec && cms[c].leaf->ray_type == RAY_SYM) {
+                if (!cms[c].depth && cms[c].leaf->dk_type == QDUCK_TYPE_ENUM) qd_enum_ids_new(dv, &cos[c]);
+                if (!cos[c].enum_ids) cos[c].symbols = ray_sym_batch_new(n * res->nchunks);
+            }
             cols[c] = qd_read_col(slot, cols[c], &cms[c], dv, 0, n, &cos[c]);
             if (!cols[c] || RAY_IS_ERR(cols[c])) { err = cols[c] ? cols[c] : q_err(QE_WSFULL); cols[c] = NULL; }
         }
@@ -1854,6 +1873,7 @@ ray_t* q_duckdb_codec_result_to_table(int slot, duck_result* res, const qd_desc_
         q_duckdb_codec_map_free(&cms[c]);
         ray_release(cols[c]);
         ray_sym_batch_free(cos[c].symbols);
+        free(cos[c].enum_ids);
         qd_cos_drop(&cos[c]);
     }
     q_duckdb_schema_desc_free(rows, rows ? ncols : 0);

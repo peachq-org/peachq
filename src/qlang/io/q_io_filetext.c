@@ -15,7 +15,7 @@
  * byte core owns both the access and the restricted-mode gate. */
 #define _POSIX_C_SOURCE 200809L
 #include "qlang/q_count.h"
-#include "qlang/q_registry_internal.h" /* q_str_split_lines, q_list_collapse */
+#include "qlang/q_registry_internal.h" /* q_str_line_spans, q_raze_wrap, q_list_collapse */
 #include "qlang/base/q_err.h"
 #include "qlang/io/q_io.h"  /* the byte core: paths, the slice read, the write */
 #include "qlang/ops/q_dollar.h" /* q_cast_designator, q_dollar_tok — Tok column parses */
@@ -23,6 +23,8 @@
 #include "qlang/q_builtins.h" /* q_string_fn — Prepare Text cell text; q_io_filetext_csv_quote decl */
 #include "lang/eval.h"      /* ray_at_fn */
 #include "table/sym.h"      /* ray_sym_str */
+#include "core/pardbg.h"
+#include "core/runner.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,39 +277,70 @@ static int8_t ft_tag(char c, int* is_str, int* is_skip) {
     return is_tok ? tag : 0;
 }
 
-/* A file slice as its rows.  The byte core streams just the slice, so the
- * chunk form costs O(chunk) per call and not O(file). */
-static ray_t* ft_lines_of(ray_t* path, int64_t off, int64_t want) {
-    ray_t* b = q_io_read_slice(path, off, want, NULL);
-    if (!b || RAY_IS_ERR(b)) return b;
-    int64_t n = q_count(b);
-    ray_t* rows = q_str_split_lines(n ? (const char*)ray_data(b) : "", (size_t)n);
-    ray_release(b);
-    return rows;
+/* The rows of a Load CSV / Load Fixed operand: each a byte run inside `hold`, which owns them. */
+typedef q_str_span ft_line;
+typedef struct { ray_t* hold; ft_line* ln; int64_t n; } ft_text;
+
+static void ft_text_free(ft_text* t) {
+    if (t->hold) ray_release(t->hold);
+    free(t->ln);
 }
 
-/* Normalize the RIGHT operand of Load CSV / Load Fixed into an OWNED
- * RAY_LIST of row strings.  *single = 1 for the one-string-no-newline form
- * (kdb returns a list of parsed ATOMS for it, not columns). */
-static ray_t* ft_rows(ray_t* y, int* single) {
+/* Takes hold; rows are its bytes split as read0 splits them. */
+static ray_t* ft_text_bytes(ft_text* t, ray_t* hold, const char* p, size_t n) {
+    t->hold = hold;
+    t->n = q_str_line_spans(p, n, &t->ln);
+    return t->n < 0 ? q_err(QE_OOM) : NULL;
+}
+
+/* Takes rows, a list of row strings; a row that is no string is 'type. */
+static ray_t* ft_text_rows(ft_text* t, ray_t* rows) {
+    t->hold = rows;
+    t->n = q_count(rows);
+    t->ln = (ft_line*)malloc((size_t)(t->n ? t->n : 1) * sizeof(ft_line));
+    if (!t->ln) return q_err(QE_OOM);
+    ray_t** e = (ray_t**)ray_data(rows);
+    for (int64_t i = 0; i < t->n; i++) {
+        int64_t n;
+        if (!q_str_text_bytes(e[i], &t->ln[i].p, &n)) return q_err(QE_TYPE);
+        t->ln[i].n = (size_t)n;
+    }
+    return NULL;
+}
+
+/* A file slice as its rows.  The byte core streams just the slice, so the
+ * chunk form costs O(chunk) per call and not O(file). */
+static ray_t* ft_lines_of(ft_text* t, ray_t* path, int64_t off, int64_t want) {
+    ray_t* b = q_io_read_slice(path, off, want, NULL);
+    if (!b || RAY_IS_ERR(b)) return b ? b : q_err(QE_OOM);
+    int64_t n = q_count(b);
+    return ft_text_bytes(t, b, n ? (const char*)ray_data(b) : "", (size_t)n);
+}
+
+/* The RIGHT operand of Load CSV / Load Fixed as its rows.  *single = 1 for the one-string-no-newline form
+ * (kdb returns a list of parsed ATOMS for it, not columns).  On error t holds what to free. */
+static ray_t* ft_rows(ft_text* t, ray_t* y, int* single) {
     *single = 0;
     if (!y) return q_err(QE_TYPE);
-    if (y->type == -RAY_STR) {
-        const char* p = ray_str_ptr(y);
-        size_t n = ray_str_len(y);
-        if (memchr(p, '\n', n)) return q_str_split_lines(p, n);
+    const char* p;
+    int64_t n;
+    if (q_str_text_bytes(y, &p, &n)) {
+        ray_retain(y);
+        if (memchr(p, '\n', (size_t)n)) return ft_text_bytes(t, y, p, (size_t)n);
         *single = 1;
-        ray_t* out = ray_list_new(1);
-        if (RAY_IS_ERR(out)) return out;
-        out = ray_list_append(out, y);                     /* retains y */
-        return out;
+        t->hold = y;
+        t->n = 1;
+        t->ln = (ft_line*)malloc(sizeof(ft_line));
+        if (!t->ln) return q_err(QE_OOM);
+        t->ln[0] = (ft_line){p, (size_t)n};
+        return NULL;
     }
     if (y->type == -RAY_SYM) {
         ray_t* path = q_io_path_operand(y);
         if (!path) return q_err(QE_TYPE);
-        ray_t* rows = ft_lines_of(path, 0, -1);
+        ray_t* bad = ft_lines_of(t, path, 0, -1);
         ray_release(path);
-        return rows;
+        return bad;
     }
     if (y->type == RAY_LIST || y->type == RAY_STR) {
         int64_t n = q_count(y);
@@ -319,69 +352,57 @@ static ray_t* ft_rows(ray_t* y, int* single) {
             int64_t off, want;
             ray_t* bad = q_io_file_triple(e[0], e[1], n == 3 ? e[2] : NULL, 1, &path, &off, &want);
             if (bad) return bad;
-            ray_t* rows = ft_lines_of(path, off, want);
+            bad = ft_lines_of(t, path, off, want);
             ray_release(path);
-            return rows;
+            return bad;
         }
-        /* list / str-vector of row strings */
-        ray_t* out = ray_list_new(n > 0 ? n : 1);
-        if (RAY_IS_ERR(out)) return out;
+        if (e) {                             /* a list of row strings: the rows are its items */
+            ray_retain(y);
+            return ft_text_rows(t, y);
+        }
+        ray_retain(t->hold = y);                 /* a str-vector's rows */
+        t->n = n;
+        t->ln = (ft_line*)malloc((size_t)(n ? n : 1) * sizeof(ft_line));
+        if (!t->ln) return q_err(QE_OOM);
         for (int64_t i = 0; i < n; i++) {
-            ray_t* ia = ray_i64(i);
-            ray_t* it = ray_at_fn(y, ia);
-            ray_release(ia);
-            if (!it || RAY_IS_ERR(it)) { ray_release(out); return it ? it : q_err(QE_OOM); }
-            if (it->type != -RAY_STR) {
-                ray_release(it); ray_release(out);
-                return q_err(QE_TYPE);
-            }
-            out = ray_list_append(out, it);
-            ray_release(it);
-            if (RAY_IS_ERR(out)) return out;
+            t->ln[i].p = ray_str_vec_get(y, i, &t->ln[i].n);
+            if (!t->ln[i].p) t->ln[i].p = "";
         }
-        return out;
+        return NULL;
     }
     return q_err(QE_TYPE);
 }
 
 /* flag=1 (embedded line returns): merge physical rows whose quotes are
- * unbalanced with the following row, restoring the '\n'.  Owns+returns. */
-static ray_t* ft_merge_quoted(ray_t* rows) {
-    int64_t n = q_count(rows);
-    ray_t* out = ray_list_new(n > 0 ? n : 1);
-    if (RAY_IS_ERR(out)) { ray_release(rows); return out; }
-    ray_t** e = (ray_t**)ray_data(rows);
+ * unbalanced with the following row, restoring the '\n'.  t's rows become the merged ones. */
+static ray_t* ft_merge_quoted(ft_text* t) {
+    ray_t* out = ray_list_new(t->n > 0 ? t->n : 1);
+    if (RAY_IS_ERR(out)) return out;
     char* acc = NULL;                        /* pending logical row */
     size_t used = 0;                         /* bytes of acc in use */
     size_t quotes = 0;                       /* running '"' parity  */
-    for (int64_t i = 0; i < n; i++) {
-        const char* p = ray_str_ptr(e[i]);
-        size_t l = ray_str_len(e[i]);
+    for (int64_t i = 0; i < t->n; i++) {
+        const char* p = t->ln[i].p;
+        size_t l = t->ln[i].n;
         char* na = (char*)realloc(acc, used + l + 2);
-        if (!na) { free(acc); ray_release(out); ray_release(rows); return q_err(QE_OOM); }
+        if (!na) { free(acc); ray_release(out); return q_err(QE_OOM); }
         acc = na;
         if (used) acc[used++] = '\n';        /* rejoin BEFORE the copy — the '\n'
                                               * must not land on memcpy's target */
         memcpy(acc + used, p, l);
         used += l;
         for (size_t k = 0; k < l; k++) if (p[k] == '"') quotes++;
-        if ((quotes & 1) == 0) {
+        if ((quotes & 1) == 0 || i + 1 == t->n) {   /* balanced, or the unterminated tail row */
             ray_t* s = ray_str(acc, used);
             out = ray_list_append(out, s);
             ray_release(s);
             free(acc); acc = NULL; used = 0; quotes = 0;
-            if (RAY_IS_ERR(out)) { ray_release(rows); return out; }
+            if (RAY_IS_ERR(out)) return out;
         }
     }
-    if (acc) {                               /* unterminated tail row */
-        ray_t* s = ray_str(acc, used);
-        out = ray_list_append(out, s);
-        ray_release(s);
-        free(acc);
-        if (RAY_IS_ERR(out)) { ray_release(rows); return out; }
-    }
-    ray_release(rows);
-    return out;
+    ft_text_free(t);
+    *t = (ft_text){0};
+    return ft_text_rows(t, out);
 }
 
 /* Split one row into fields on a delimiter; '"'-opened fields are
@@ -444,6 +465,124 @@ static ray_t* ft_finish_col(ray_t* colacc, int8_t tag, int is_str) {
     return v;
 }
 
+#define FT_PAR_MIN (16 * RAY_MORSEL_ELEMS)   /* measured at -s 8: from two runner tasks of rows the split pays */
+
+/* The data rows of a delimited (widths NULL) or fixed-width load, cut into tasks of rows, each parsed to its own columns. */
+typedef struct {
+    const ft_line* ln;
+    int64_t first;
+    const char* ts;
+    size_t nt;
+    const int8_t* tags;
+    const int* fstr;
+    const int* fskip;
+    int64_t nout;
+    char delim;
+    ray_t* widths;
+    ray_t** cols;      /* per task: its rows' kept columns, owned */
+} ft_job;
+
+/* One row's kept cells appended onto acc. */
+static ray_t* ft_row_cells(const ft_job* j, ray_t** acc, const ft_line* row, ray_t* empty) {
+    const char* p = row->p;
+    int64_t n = (int64_t)row->n;
+    int64_t c = 0;
+    if (j->widths) {
+        int64_t pos = 0;
+        for (size_t t = 0; t < j->nt; t++) {
+            int64_t w = q_type_ivec_get(j->widths, (int64_t)t);
+            int64_t s = pos > n ? n : pos;
+            int64_t e = pos + w > n ? n : pos + w;
+            pos += w;
+            if (j->fskip[t]) continue;
+            ray_t* f = ray_str(p + s, (size_t)(e - s));
+            if (!f || RAY_IS_ERR(f)) return f ? f : q_err(QE_OOM);
+            acc[c] = ray_list_append(acc[c], f);
+            ray_release(f);
+            if (RAY_IS_ERR(acc[c])) return acc[c];
+            c++;
+        }
+        return NULL;
+    }
+    ray_t* fields = ray_list_new((int64_t)j->nt);
+    if (!RAY_IS_ERR(fields)) fields = ft_fields(fields, p, (size_t)n, j->delim);
+    if (RAY_IS_ERR(fields)) return fields;
+    ray_t** fp = (ray_t**)ray_data(fields);
+    int64_t nf = q_count(fields);
+    for (size_t t = 0; t < j->nt; t++) {
+        if (j->fskip[t]) continue;
+        acc[c] = ray_list_append(acc[c], ft_cell((int64_t)t < nf ? fp[t] : empty, j->ts[t], empty));
+        if (RAY_IS_ERR(acc[c])) break;
+        c++;
+    }
+    ray_release(fields);
+    return c < j->nout ? acc[c] : NULL;
+}
+
+/* Rows [a, b) as an owned list of the kept columns. */
+static ray_t* ft_cols(const ft_job* j, int64_t a, int64_t b) {
+    ray_t** acc = (ray_t**)calloc((size_t)(j->nout > 0 ? j->nout : 1), sizeof(ray_t*));
+    if (!acc) return q_err(QE_OOM);
+    ray_t* bad = NULL;
+    for (int64_t z = 0; z < j->nout && !bad; z++) {
+        acc[z] = ray_list_new(b > a ? b - a : 1);
+        if (RAY_IS_ERR(acc[z])) { bad = acc[z]; acc[z] = NULL; }
+    }
+    ray_t* empty = ray_str("", 0);
+    for (int64_t i = a; i < b && !bad; i++) bad = ft_row_cells(j, acc, &j->ln[i], empty);
+    ray_release(empty);
+    ray_t* cols = bad ? bad : ray_list_new(j->nout > 0 ? j->nout : 1);
+    for (size_t t = 0, z = 0; t < j->nt && !RAY_IS_ERR(cols); t++) {
+        if (j->fskip[t]) continue;
+        ray_t* col = ft_finish_col(acc[z++], j->tags[t], j->fstr[t]);
+        if (!col || RAY_IS_ERR(col)) {
+            ray_release(cols);
+            cols = col ? col : q_err(QE_OOM);
+            break;
+        }
+        cols = ray_list_append(cols, col);
+        ray_release(col);
+    }
+    for (int64_t z = 0; z < j->nout; z++) if (acc[z] && !RAY_IS_ERR(acc[z])) ray_release(acc[z]);
+    free(acc);
+    return cols;
+}
+
+static void ft_cols_task(void* ctx, uint32_t task, int64_t start, int64_t end) {
+    ft_job* j = ctx;
+    if (j->cols[task] && RAY_IS_ERR(j->cols[task])) ray_error_free(j->cols[task]);
+    else if (j->cols[task]) ray_release(j->cols[task]);
+    j->cols[task] = ft_cols(j, j->first + start, j->first + end);
+}
+
+/* The data rows' kept columns, owned: each task's columns razed in row order, or the first task's error. */
+static ray_t* ft_load_rows(ft_job* j, int64_t ndata) {
+    ray_run_plan_t plan = ray_run_plan(ndata, ray_pardbg_min(FT_PAR_MIN));
+    j->cols = (ray_t**)calloc(plan.tasks, sizeof(ray_t*));
+    if (!j->cols) return q_err(QE_OOM);
+    ray_run(&plan, ft_cols_task, j);
+    ray_t* out = NULL;
+    for (uint32_t t = 0; t < plan.tasks && !out; t++)
+        if (!j->cols[t] || RAY_IS_ERR(j->cols[t])) out = j->cols[t] ? j->cols[t] : q_err(QE_OOM), j->cols[t] = NULL;
+    if (!out && plan.tasks == 1) out = j->cols[0], j->cols[0] = NULL;
+    if (!out) out = ray_list_new(j->nout > 0 ? j->nout : 1);
+    for (int64_t z = 0; plan.tasks > 1 && z < j->nout && !RAY_IS_ERR(out); z++) {
+        ray_t* parts = ray_list_new((int64_t)plan.tasks);
+        for (uint32_t t = 0; t < plan.tasks && !RAY_IS_ERR(parts); t++)
+            parts = ray_list_append(parts, ((ray_t**)ray_data(j->cols[t]))[z]);
+        ray_t* col = RAY_IS_ERR(parts) ? parts : q_raze_wrap(parts);
+        if (!RAY_IS_ERR(parts)) ray_release(parts);
+        if (!col || RAY_IS_ERR(col)) { ray_release(out); out = col ? col : q_err(QE_OOM); break; }
+        out = ray_list_append(out, col);
+        ray_release(col);
+    }
+    for (uint32_t t = 0; t < plan.tasks; t++)
+        if (j->cols[t] && RAY_IS_ERR(j->cols[t])) ray_error_free(j->cols[t]);
+        else if (j->cols[t]) ray_release(j->cols[t]);
+    free(j->cols);
+    return out;
+}
+
 static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y) {
     const char* ts = ray_str_ptr(types);
     size_t nt = ray_str_len(types);
@@ -493,20 +632,17 @@ static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y)
         }
     }
     int single = 0;
-    ray_t* rows = ft_rows(y, &single);
-    if (!rows || RAY_IS_ERR(rows)) { free(tags); free(fstr); free(fskip); return rows; }
-    if (embed_nl) {
-        rows = ft_merge_quoted(rows);
-        if (!rows || RAY_IS_ERR(rows)) { free(tags); free(fstr); free(fskip); return rows; }
-    }
-    ray_t** rp = (ray_t**)ray_data(rows);
-    int64_t nrows = q_count(rows);
-    ray_t* result = NULL;
+    ft_text text = {0};
+    ray_t* result = ft_rows(&text, y, &single);
+    if (!result && embed_nl) result = ft_merge_quoted(&text);
+    if (result) goto done;
+    const ft_line* rp = text.ln;
+    int64_t nrows = text.n;
     if (single) {
         /* one delimited string -> list of parsed atoms */
         ray_t* fields = ray_list_new((int64_t)nt);
         if (RAY_IS_ERR(fields)) { result = fields; goto done; }
-        fields = ft_fields(fields, ray_str_ptr(rp[0]), ray_str_len(rp[0]), delim);
+        fields = ft_fields(fields, rp[0].p, rp[0].n, delim);
         if (RAY_IS_ERR(fields)) { result = fields; goto done; }
         ray_t** fp = (ray_t**)ray_data(fields);
         int64_t nf = q_count(fields);
@@ -527,74 +663,17 @@ static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y)
         goto done;
     }
     {
-        /* rows mode: per-column accumulators over the data rows */
         int64_t first = header ? 1 : 0;
-        int64_t ndata = nrows - first;
-        if (ndata < 0) ndata = 0;
         int64_t nout = 0;
         for (size_t j = 0; j < nt; j++) if (!fskip[j]) nout++;
-        ray_t** acc = (ray_t**)calloc((size_t)(nout > 0 ? nout : 1), sizeof(ray_t*));
-        if (!acc) { result = q_err(QE_OOM); goto done; }
-        int64_t k = 0;
-        for (size_t j = 0; j < nt; j++) {
-            if (fskip[j]) continue;
-            acc[k] = ray_list_new(ndata > 0 ? ndata : 1);
-            if (RAY_IS_ERR(acc[k])) {
-                result = acc[k];
-                for (int64_t z = 0; z < k; z++) ray_release(acc[z]);
-                free(acc);
-                goto done;
-            }
-            k++;
-        }
-        ray_t* empty = ray_str("", 0);
-        for (int64_t i = first; i < nrows; i++) {
-            ray_t* fields = ray_list_new((int64_t)nt);
-            if (!RAY_IS_ERR(fields))
-                fields = ft_fields(fields, ray_str_ptr(rp[i]), ray_str_len(rp[i]), delim);
-            if (RAY_IS_ERR(fields)) {
-                for (int64_t z = 0; z < nout; z++) ray_release(acc[z]);
-                free(acc); ray_release(empty);
-                result = fields;
-                goto done;
-            }
-            ray_t** fp = (ray_t**)ray_data(fields);
-            int64_t nf = q_count(fields);
-            int64_t c = 0;
-            for (size_t j = 0; j < nt; j++) {
-                if (fskip[j]) continue;
-                ray_t* f = ft_cell((int64_t)j < nf ? fp[j] : empty, ts[j], empty);
-                acc[c] = ray_list_append(acc[c], f);
-                c++;
-            }
-            ray_release(fields);
-        }
-        ray_release(empty);
-        /* finish columns */
-        ray_t* cols = ray_list_new(nout > 0 ? nout : 1);
-        for (int64_t z = 0; z < nout && !RAY_IS_ERR(cols); z++) {
-            int64_t j = -1, seen = -1;
-            for (size_t t = 0; t < nt; t++) {
-                if (fskip[t]) continue;
-                if (++seen == z) { j = (int64_t)t; break; }
-            }
-            ray_t* col = ft_finish_col(acc[z], tags[j], fstr[j]);
-            if (!col || RAY_IS_ERR(col)) {
-                ray_release(cols);
-                cols = col ? col : q_err(QE_OOM);
-                break;
-            }
-            cols = ray_list_append(cols, col);
-            ray_release(col);
-        }
-        for (int64_t z = 0; z < nout; z++) ray_release(acc[z]);
-        free(acc);
+        ft_job job = {rp, first, ts, nt, tags, fstr, fskip, nout, delim, NULL, NULL};
+        ray_t* cols = ft_load_rows(&job, nrows > first ? nrows - first : 0);
         if (RAY_IS_ERR(cols)) { result = cols; goto done; }
         if (!header) { result = cols; goto done; }
         /* header: first row = column names -> table */
         ray_t* nmf = ray_list_new((int64_t)nt);
         if (!RAY_IS_ERR(nmf) && nrows > 0)
-            nmf = ft_fields(nmf, ray_str_ptr(rp[0]), ray_str_len(rp[0]), delim);
+            nmf = ft_fields(nmf, rp[0].p, rp[0].n, delim);
         if (RAY_IS_ERR(nmf)) { ray_release(cols); result = nmf; goto done; }
         ray_t** np = (ray_t**)ray_data(nmf);
         int64_t nn = q_count(nmf);
@@ -617,7 +696,7 @@ static ray_t* ft_load_csv(ray_t* types, ray_t* delimspec, ray_t* flag, ray_t* y)
         result = tbl;
     }
 done:
-    ray_release(rows);
+    ft_text_free(&text);
     free(tags); free(fstr); free(fskip);
     return result;
 }
@@ -644,67 +723,13 @@ static ray_t* ft_load_fixed(ray_t* types, ray_t* widths, ray_t* y) {
         }
     }
     int single = 0;
-    ray_t* rows = ft_rows(y, &single);
-    if (!rows || RAY_IS_ERR(rows)) { free(tags); free(fstr); free(fskip); return rows; }
-    ray_t** rp = (ray_t**)ray_data(rows);
-    int64_t nrows = q_count(rows);
+    ft_text text = {0};
+    ray_t* result = ft_rows(&text, y, &single);
     int64_t nout = 0;
     for (size_t j = 0; j < nt; j++) if (!fskip[j]) nout++;
-    ray_t* result = NULL;
-    ray_t** acc = (ray_t**)calloc((size_t)(nout > 0 ? nout : 1), sizeof(ray_t*));
-    if (!acc) { result = q_err(QE_OOM); goto done; }
-    for (int64_t z = 0; z < nout; z++) {
-        acc[z] = ray_list_new(nrows > 0 ? nrows : 1);
-        if (RAY_IS_ERR(acc[z])) {
-            result = acc[z];
-            for (int64_t q = 0; q < z; q++) ray_release(acc[q]);
-            free(acc);
-            goto done;
-        }
-    }
-    for (int64_t i = 0; i < nrows; i++) {
-        const char* p = ray_str_ptr(rp[i]);
-        int64_t n = (int64_t)ray_str_len(rp[i]);
-        int64_t pos = 0, c = 0;
-        for (size_t j = 0; j < nt; j++) {
-            int64_t w = q_type_ivec_get(widths, (int64_t)j);
-            int64_t s = pos > n ? n : pos;
-            int64_t e = pos + w > n ? n : pos + w;
-            pos += w;
-            if (fskip[j]) continue;
-            ray_t* f = ray_str(p + s, (size_t)(e - s));
-            if (!f || RAY_IS_ERR(f)) {
-                for (int64_t z = 0; z < nout; z++) ray_release(acc[z]);
-                free(acc);
-                result = f ? f : q_err(QE_OOM);
-                goto done;
-            }
-            acc[c] = ray_list_append(acc[c], f);
-            ray_release(f);
-            c++;
-        }
-    }
-    {
-        ray_t* cols = ray_list_new(nout > 0 ? nout : 1);
-        int64_t z = 0;
-        for (size_t j = 0; j < nt && !RAY_IS_ERR(cols); j++) {
-            if (fskip[j]) continue;
-            ray_t* col = ft_finish_col(acc[z], tags[j], fstr[j]);
-            if (!col || RAY_IS_ERR(col)) {
-                ray_release(cols);
-                cols = col ? col : q_err(QE_OOM);
-                break;
-            }
-            cols = ray_list_append(cols, col);
-            ray_release(col);
-            z++;
-        }
-        for (int64_t q = 0; q < nout; q++) ray_release(acc[q]);
-        free(acc);
-        result = cols;
-    }
-done:
-    ray_release(rows);
+    ft_job job = {text.ln, 0, ts, nt, tags, fstr, fskip, nout, 0, widths, NULL};
+    if (!result) result = ft_load_rows(&job, text.n);
+    ft_text_free(&text);
     free(tags); free(fstr); free(fskip);
     return result;
 }
@@ -842,23 +867,14 @@ static ray_t* ft_norm_x(ray_t* x) {
     return x;
 }
 ray_t* q_io_filetext_wrap(ray_t* x, ray_t* y) {
-    ray_t* xs = ft_norm_x(x); ray_t* ys = q_str_in(y);
-    ray_t* r = io_filetext_impl(xs, ys);
-    ray_release(xs); ray_release(ys);
+    ray_t* xs = ft_norm_x(x);
+    ray_t* r = io_filetext_impl(xs, y);
+    ray_release(xs);
     return q_str_charv_out(r);              /* parsed strings cross as charv */
 }
+/* The loads read y's text as it stands; the other forms take it in the legacy string form. */
 static ray_t* io_filetext_impl(ray_t* x, ray_t* y) {
     if (!x) return q_err(QE_TYPE);
-    if (x->type == -RAY_SYM) return ft_save_text(x, y);
-    if (x->type == -RAY_STR) {
-        const char* s = ray_str_ptr(x);
-        size_t n = ray_str_len(x);
-        if (n == 1) return ft_prepare(s[0], y);
-        char k = (char)toupper((unsigned char)s[0]);
-        if ((n == 3 || n == 4) && (k == 'S' || k == 'I' || k == 'J'))
-            return ft_kv(s, n, y);
-        return q_err(QE_TYPE);
-    }
     if (x->type == RAY_LIST && (q_count(x) == 2 || q_count(x) == 3)) {
         ray_t** e = (ray_t**)ray_data(x);
         if (e[0] && e[0]->type == -RAY_STR) {
@@ -867,5 +883,15 @@ static ray_t* io_filetext_impl(ray_t* x, ray_t* y) {
             return ft_load_csv(e[0], e[1], q_count(x) == 3 ? e[2] : NULL, y);
         }
     }
-    return q_err(QE_TYPE);
+    if (x->type != -RAY_SYM && x->type != -RAY_STR) return q_err(QE_TYPE);
+    ray_t* ys = q_str_in(y);
+    const char* s = x->type == -RAY_STR ? ray_str_ptr(x) : NULL;
+    size_t n = s ? ray_str_len(x) : 0;
+    char k = s && n ? (char)toupper((unsigned char)s[0]) : 0;
+    ray_t* r = !s ? ft_save_text(x, ys)
+             : n == 1 ? ft_prepare(s[0], ys)
+             : (n == 3 || n == 4) && (k == 'S' || k == 'I' || k == 'J') ? ft_kv(s, n, ys)
+             : q_err(QE_TYPE);
+    if (ys) ray_release(ys);
+    return r;
 }

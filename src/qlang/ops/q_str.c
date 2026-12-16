@@ -821,31 +821,31 @@ ray_t* q_ssr_wrap(ray_t** args, int64_t n) {
     return out;
 }
 
-/* newline / host-line-separator split: split on '\n', strip a trailing '\r'
- * from each line, drop a single trailing empty line (kdb ` vs read-lines). */
-ray_t* q_str_split_lines(const char* y, size_t yl) {
-    ray_t* out = ray_list_new(4);
-    if (RAY_IS_ERR(out)) return out;
+int64_t q_str_line_spans(const char* y, size_t yl, q_str_span** out) {
+    int64_t cnt = 1;
+    for (const char* q = y; (q = memchr(q, '\n', (size_t)(y + yl - q))); q++) cnt++;
+    q_str_span* ln = (q_str_span*)malloc((size_t)cnt * sizeof *ln);
+    if (!(*out = ln)) return -1;
     size_t seg = 0;
-    for (size_t i = 0; i <= yl; i++) {
-        if (i == yl || y[i] == '\n') {
-            size_t end = i;
-            if (end > seg && y[end - 1] == '\r') end--;   /* strip CR */
-            ray_t* s = ray_str(y + seg, end - seg);
-            out = ray_list_append(out, s); ray_release(s);
-            if (RAY_IS_ERR(out)) return out;
-            seg = i + 1;
-            if (i == yl) break;
-        }
+    for (int64_t i = 0; i < cnt; i++) {
+        const char* nl = i + 1 < cnt ? memchr(y + seg, '\n', yl - seg) : y + yl;
+        size_t end = (size_t)(nl - y);
+        ln[i] = (q_str_span){y + seg, end - seg - (end > seg && y[end - 1] == '\r')};
+        seg = end + 1;
     }
-    /* drop a single trailing empty produced by a terminal '\n' */
-    int64_t n = q_count(out);
-    if (n >= 1) {
-        ray_t** e = (ray_t**)ray_data(out);
-        if (e[n - 1]->type == -RAY_STR && ray_str_len(e[n - 1]) == 0) {
-            ray_release(e[n - 1]);
-            out->len = n - 1;
-        }
+    return cnt - (ln[cnt - 1].n == 0);
+}
+
+ray_t* q_str_split_lines(const char* y, size_t yl) {
+    q_str_span* ln;
+    int64_t n = q_str_line_spans(y, yl, &ln);
+    if (n < 0) return q_err(QE_OOM);
+    ray_t* out = ray_list_new(n > 4 ? n : 4);
+    for (int64_t i = 0; i < n && !RAY_IS_ERR(out); i++) {
+        ray_t* s = ray_str(ln[i].p, ln[i].n);
+        out = ray_list_append(out, s);
+        ray_release(s);
     }
+    free(ln);
     return out;
 }
